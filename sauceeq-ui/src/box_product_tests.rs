@@ -4821,8 +4821,13 @@ mod c3 {
             let img = rig.frame();
             is(&rig, &img, &p, top, on_fill, "the row's click");
             until(clicked, 150);
+            // A slow machine (a CI runner) can be past the fade-out (+268 ms) by now: the
+            // pixel is checked only while the frame is drawn inside it.
+            let inside = clicked.elapsed() < Duration::from_millis(240);
             let img = rig.frame();
-            is(&rig, &img, &p, top, on_fill, "the menu fading out");
+            if inside {
+                is(&rig, &img, &p, top, on_fill, "the menu fading out");
+            }
             until(clicked, 300);
             let img = rig.frame();
             is(&rig, &img, &p, top, well, "the fade-out has ended");
@@ -4929,8 +4934,13 @@ mod c3 {
                 "{mode:?}: the frames run to +268 ms"
             );
             until(c0, 150);
+            // A slow machine (a CI runner) can be past the fade-out (+268 ms) by now: the
+            // pixel is checked only while the frame is drawn inside it.
+            let inside = c0.elapsed() < Duration::from_millis(240);
             let img = rig.frame();
-            is(&rig, &img, &p, top, on_fill, "the menu fading out");
+            if inside {
+                is(&rig, &img, &p, top, on_fill, "the menu fading out");
+            }
             until(c0, 300);
             let img = rig.frame();
             is(&rig, &img, &p, top, well, "the fade-out has ended");

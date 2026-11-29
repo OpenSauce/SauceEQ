@@ -46,8 +46,14 @@ pub enum KeyCommand {
 #[must_use]
 pub fn command(key: &Key, modifiers: Modifiers, repeat: bool) -> Option<KeyCommand> {
     let (ctrl, shift) = (modifiers.command(), modifiers.shift());
-    // Super (logo) excludes the shortcuts as Alt does (Linux: the command key is Ctrl).
-    let alt = modifiers.alt() || modifiers.logo();
+    // The platform's other key excludes the shortcuts as Alt does: Super (logo) on Linux and
+    // Windows, where the command key is Ctrl; Control on macOS, where it is Cmd (logo).
+    let other = if cfg!(target_os = "macos") {
+        modifiers.control()
+    } else {
+        modifiers.logo()
+    };
+    let alt = modifiers.alt() || other;
     let letter = match key.as_ref() {
         Key::Named(Named::Delete | Named::Backspace) => {
             let plain = !(ctrl || modifiers.control() || shift || alt);
@@ -118,8 +124,14 @@ mod tests {
     // (logo), with Shift on A / C / V, or without Ctrl, nothing.
     #[test]
     fn the_command_table() {
-        let (none, ctrl) = (Modifiers::empty(), Modifiers::CTRL);
-        let (shift, alt, logo) = (Modifiers::SHIFT, Modifiers::ALT, Modifiers::LOGO);
+        // `ctrl` is the platform's command key (Cmd on macOS), `logo` the other one (Ctrl there).
+        let (none, ctrl) = (Modifiers::empty(), Modifiers::COMMAND);
+        let logo = if cfg!(target_os = "macos") {
+            Modifiers::CTRL
+        } else {
+            Modifiers::LOGO
+        };
+        let (shift, alt) = (Modifiers::SHIFT, Modifiers::ALT);
         let (del, back) = (Key::Named(Named::Delete), Key::Named(Named::Backspace));
         let ch = |c: &str| Key::Character(c.into());
         let table = [

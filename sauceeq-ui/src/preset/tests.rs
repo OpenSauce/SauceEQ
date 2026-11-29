@@ -463,9 +463,15 @@ fn the_default_marker_is_set_read_cleared_and_ignored_for_a_missing_preset() {
 fn the_user_directory_comes_from_xdg_config_home_else_home() {
     let os = |s: &'static str| Some(OsStr::new(s));
     let want = |p: &str| Some(PathBuf::from(p));
+    // An absolute XDG_CONFIG_HOME on this platform (Windows needs a drive).
+    let x = if cfg!(windows) {
+        "C:/x/conf"
+    } else {
+        "/x/conf"
+    };
     assert_eq!(
-        user_dir(os("/x/conf"), os("/home/u")),
-        want("/x/conf/sauceeq/presets")
+        user_dir(os(x), os("/home/u")),
+        want(&format!("{x}/sauceeq/presets"))
     );
     assert_eq!(
         user_dir(None, os("/home/u")),
@@ -480,10 +486,7 @@ fn the_user_directory_comes_from_xdg_config_home_else_home() {
         want("/home/u/.config/sauceeq/presets"),
         "a relative XDG_CONFIG_HOME is ignored"
     );
-    assert_eq!(
-        user_dir(os("/x/conf"), None),
-        want("/x/conf/sauceeq/presets")
-    );
+    assert_eq!(user_dir(os(x), None), want(&format!("{x}/sauceeq/presets")));
     assert_eq!(user_dir(None, None), None);
     assert_eq!(user_dir(None, os("")), None);
     // The marker sits beside the presets directory: `<config>/sauceeq/default-preset`.

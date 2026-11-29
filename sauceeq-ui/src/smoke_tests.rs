@@ -1354,7 +1354,7 @@ fn a_dimmed_q_knob_ignores_drag_wheel_and_clicks_through_the_app() {
     let id = rig.app.state().used_bands()[0];
     let knob = |rig: &Rig, k: KnobId| knob_centre(rig, k);
     let ctrl_click = |rig: &mut Rig| {
-        rig.send_event(Event::Keyboard(ModifiersChanged(Modifiers::CTRL)));
+        rig.send_event(Event::Keyboard(ModifiersChanged(Modifiers::COMMAND)));
         rig.press();
         rig.release();
         rig.send_event(Event::Keyboard(ModifiersChanged(Modifiers::empty())));

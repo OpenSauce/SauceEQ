@@ -1775,7 +1775,7 @@ mod part_b1 {
                 assert_near(b.o(out), p.bar_chip, 1, &format!("{m}: drag released"));
 
                 // The Ctrl reset acts on the press, which shows pressed while held.
-                b.modifiers(Modifiers::CTRL);
+                b.modifiers(Modifiers::COMMAND);
                 b.to(gain);
                 b.press();
                 assert_eq!(b.drive.last(), (Some("Output(Reset)"), true));
@@ -5517,7 +5517,7 @@ mod b2_routing {
         d.to(up(100.0));
         d.mouse(mouse::Event::ButtonReleased(Button::Left));
         // The Ctrl reset, and a Ctrl press on 100%.
-        d.modifiers(Modifiers::CTRL);
+        d.modifiers(Modifiers::COMMAND);
         d.click(gain);
         d.click(hit(Content::Readout(Readout::GainScale)));
         d.modifiers(Modifiers::empty());

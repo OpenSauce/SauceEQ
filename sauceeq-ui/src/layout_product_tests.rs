@@ -1535,7 +1535,7 @@ fn the_output_gain_drag_and_ctrl_reset_on_b1s_press_rect() {
     let db = d.app.state().snapshot.output.gain_db;
     near(db, -3.0, 1e-9, "the gain after 30 px down");
     near(d.mock.snapshot().output.gain_db, -3.0, 1e-9, "the host's");
-    d.modifiers(keyboard::Modifiers::CTRL);
+    d.modifiers(keyboard::Modifiers::COMMAND);
     d.click_at(x, y);
     d.modifiers(keyboard::Modifiers::empty());
     assert_eq!(

@@ -1161,7 +1161,7 @@ mod tests {
     fn chords_type_nothing_but_ctrl_a_selects_all() {
         use iced::event::Status::Captured;
         let mut ui = ui(FieldId::Frequency, "1000.0 Hz");
-        let (ctrl, alt) = (keyboard::Modifiers::CTRL, keyboard::Modifiers::ALT);
+        let (ctrl, alt) = (keyboard::Modifiers::COMMAND, keyboard::Modifiers::ALT);
         let status = ui.simulate([
             typed("1"),
             typed("2"),

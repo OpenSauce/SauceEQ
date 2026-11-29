@@ -190,7 +190,7 @@ fn a_group_drag_from_a_dot_over_the_closed_range_button_moves_both() {
     let mut d = Driven::product_at(snapshot, LONG);
     d.click_at(bx, by);
     assert_eq!(d.app.state().selection.bands(), [B2], "B2 selected");
-    d.modifiers(keyboard::Modifiers::CTRL);
+    d.modifiers(keyboard::Modifiers::COMMAND);
     d.click_at(x, y);
     d.modifiers(keyboard::Modifiers::empty());
     let selection = &d.app.state().selection;

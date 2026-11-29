@@ -150,9 +150,15 @@ fn the_folder_is_the_preset_stores_parent() {
     let at = |xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>| {
         folder(xdg.as_deref(), home.as_deref())
     };
+    // An absolute XDG_CONFIG_HOME on this platform (Windows needs a drive).
+    let x = if cfg!(windows) {
+        "C:/x/config"
+    } else {
+        "/x/config"
+    };
     assert_eq!(
-        at(os("/x/config"), os("/home/u")),
-        Some(PathBuf::from("/x/config/sauceeq"))
+        at(os(x), os("/home/u")),
+        Some(PathBuf::from(format!("{x}/sauceeq")))
     );
     assert_eq!(
         at(os("relative"), os("/home/u")),
@@ -370,6 +376,9 @@ fn nothing_non_finite_is_written() {
 /// Two processes: a writer waits while another process holds the folder lock
 /// between its read and its rename, then reads the other's write: both fields survive.
 #[test]
+// Unix only: on Windows a folder cannot be opened as a file, so there is no folder lock and
+// writers rely on the process lock alone (the test below).
+#[cfg(unix)]
 fn fix_kept_lock_a_writer_waits_for_another_processs_write() {
     let t = TempFolder::new("other-process");
     let dir = t.made();
@@ -410,6 +419,9 @@ fn fix_kept_lock_a_writer_waits_for_another_processs_write() {
 /// process, or not a folder at all — never fails the write: it lands, unlocked, after at most
 /// the wait.
 #[test]
+// Unix only: on Windows a folder cannot be opened as a file, so there is no folder lock and
+// writers rely on the process lock alone (the test below).
+#[cfg(unix)]
 fn fix_kept_lock_an_unavailable_lock_still_lets_the_write_land() {
     assert_eq!(LOCK_WAIT, Duration::from_millis(200), "the pinned wait");
     let t = TempFolder::new("unlocked");
@@ -444,7 +456,12 @@ fn fix_kept_lock_without_the_folder_lock_one_process_still_takes_turns() {
     let a = chosen(1.0, 1400.0, 800.0, step(150));
     let b = chosen(2.0, 1200.0, 700.0, step(100));
     // Another process keeps the folder locked: both writers go ahead without it after the wait.
-    let held = lock_folder(&dir).expect("the temp file system takes locks");
+    // On Windows there is no folder lock at all (above), so the writers have only the process lock.
+    let held = lock_folder(&dir);
+    assert!(
+        held.is_some() || cfg!(windows),
+        "the temp file system takes locks"
+    );
     let first = {
         let file = t.file.clone();
         std::thread::spawn(move || {

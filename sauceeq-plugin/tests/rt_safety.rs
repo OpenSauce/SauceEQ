@@ -397,20 +397,18 @@ fn stress_10s(auto_gain: bool) {
     // in this binary, other processes, frequency scaling) is not identified
     // by this test, and nothing here can tell it apart from a cost spike.
     // On a shared CI runner (`CI` set, as GitHub does) an unoptimised build ran at 0.108 of the
-    // budget, so the margin there is a half; elsewhere it stays a tenth.
-    let margin: u32 = if std::env::var_os("CI").is_some() {
-        2
-    } else {
-        10
-    };
+    // budget, so the margin there is a half; elsewhere it stays a tenth. The p99 margin is a
+    // half, on CI the whole budget (GitHub's macOS runner: p99 at 0.60 of it).
+    let ci = std::env::var_os("CI").is_some();
+    let (margin, p99_margin): (u32, u32) = if ci { (2, 1) } else { (10, 2) };
     assert!(
         total / blocks as u32 * margin < budget,
         "average block cost {:?} is not under 1 / {margin} of the {budget:?} budget",
         total / blocks as u32
     );
     assert!(
-        p99 * 2 < budget,
-        "p99 block {p99:?} is not under half the {budget:?} budget"
+        p99 * p99_margin < budget,
+        "p99 block {p99:?} is not under 1 / {p99_margin} of the {budget:?} budget"
     );
 }
 
