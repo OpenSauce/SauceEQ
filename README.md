@@ -98,7 +98,8 @@ Each archive holds `SauceEQ.clap` and `SauceEQ.vst3`. Copy them to your plug-in 
 Planned next:
 - **Presets:** saving a preset, the preset menu, and choosing a default preset. The ‹ › arrows in the bar
   already step through any preset files in `~/.config/sauceeq/presets` (or
-  `$XDG_CONFIG_HOME/sauceeq/presets`), starting from "Flat", but the plug-in can't write them yet.
+  `$XDG_CONFIG_HOME/sauceeq/presets`; on Windows `%APPDATA%\sauceeq\presets`), starting from "Flat",
+  but the plug-in can't write them yet.
 - **Analyzer settings:** the analyzer runs at its default speed, resolution, tilt and range. The panel
   that will change these, and turn the pre / post spectra on or off, has no controls yet.
 - **Output panel controls:** Depth, auto gain and phase invert work as host parameters and the bar

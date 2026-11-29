@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sauceeq_dsp::band::{BandParams, MAX_BANDS, Shape, Slope};
 
-use super::store::{DEFAULT_MARKER, user_dir, valid_name};
+use super::store::{DEFAULT_MARKER, config_base, user_dir, valid_name};
 use super::{BUILT_IN, Preset, PresetError, Store, file};
 
 /// A fresh directory under the system temp dir holding a store at `<dir>/presets` (the marker
@@ -495,6 +495,27 @@ fn the_user_directory_comes_from_xdg_config_home_else_home() {
     assert_eq!(
         marker,
         PathBuf::from("/home/u/.config/sauceeq/default-preset")
+    );
+}
+
+/// Windows: an absolute `%APPDATA%` stands where `$XDG_CONFIG_HOME` does, so a host started from
+/// the desktop (no `HOME`) still has a folder; without it, the XDG rule.
+#[test]
+fn appdata_stands_for_xdg_config_home_when_it_is_absolute() {
+    let os = |s: &'static str| Some(OsStr::new(s));
+    let (a, x) = if cfg!(windows) {
+        ("C:/Users/u/AppData/Roaming", "C:/x/conf")
+    } else {
+        ("/users/u/appdata", "/x/conf")
+    };
+    assert_eq!(config_base(os(a), os(x)), os(a));
+    assert_eq!(config_base(os(a), None), os(a));
+    assert_eq!(config_base(os("relative"), os(x)), os(x));
+    assert_eq!(config_base(os(""), None), None);
+    assert_eq!(config_base(None, os(x)), os(x));
+    assert_eq!(
+        user_dir(config_base(os(a), None), None),
+        Some(PathBuf::from(format!("{a}/sauceeq/presets")))
     );
 }
 

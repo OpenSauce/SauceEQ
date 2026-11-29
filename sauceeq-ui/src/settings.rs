@@ -149,13 +149,15 @@ pub struct SettingsFile {
 }
 
 impl SettingsFile {
-    /// The user's file ([`folder`] from the process environment); `None` without
-    /// `$XDG_CONFIG_HOME` and `$HOME`: then nothing is read or written.
+    /// The user's file: the folder of the user's preset store
+    /// (`crate::preset::store::user_dir_of_env`, `%APPDATA%\sauceeq` on Windows); `None` when no
+    /// variable gives one: then nothing is read or written.
     #[must_use]
     pub fn user() -> Option<SettingsFile> {
-        let xdg = std::env::var_os("XDG_CONFIG_HOME");
-        let home = std::env::var_os("HOME");
-        folder(xdg.as_deref(), home.as_deref()).map(SettingsFile::in_folder)
+        let presets = crate::preset::store::user_dir_of_env()?;
+        presets
+            .parent()
+            .map(|dir| SettingsFile::in_folder(dir.to_path_buf()))
     }
 
     /// The file `<dir>/settings.json`. Nothing is created until the first write.

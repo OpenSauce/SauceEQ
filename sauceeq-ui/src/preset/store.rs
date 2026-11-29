@@ -45,6 +45,27 @@ pub fn user_dir(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option
     Some(config.join("sauceeq").join("presets"))
 }
 
+/// What stands for `$XDG_CONFIG_HOME` in [`user_dir`]: `appdata` (`%APPDATA%`, passed on Windows
+/// only, where a host started from the desktop has no `HOME`) if it is absolute, else `xdg`.
+/// Pure; [`user_dir_of_env`] passes the process environment.
+#[must_use]
+pub fn config_base<'a>(appdata: Option<&'a OsStr>, xdg: Option<&'a OsStr>) -> Option<&'a OsStr> {
+    appdata.filter(|a| Path::new(a).is_absolute()).or(xdg)
+}
+
+/// [`user_dir`] of the process environment: on Windows `%APPDATA%\sauceeq\presets`; elsewhere,
+/// and on Windows without `%APPDATA%`, the XDG rule.
+#[must_use]
+pub fn user_dir_of_env() -> Option<PathBuf> {
+    let var = std::env::var_os;
+    let appdata = if cfg!(windows) { var("APPDATA") } else { None };
+    let xdg = var("XDG_CONFIG_HOME");
+    user_dir(
+        config_base(appdata.as_deref(), xdg.as_deref()),
+        var("HOME").as_deref(),
+    )
+}
+
 /// `name` trimmed, if it is a valid preset name: 1–[`NAME_MAX_CHARS`] characters, no `/`, `\`,
 /// NUL or control character, no leading `.`.
 ///
@@ -73,12 +94,11 @@ impl Store {
         Store { dir: dir.into() }
     }
 
-    /// The user's store ([`user_dir`] of the process environment); `None` when neither variable
-    /// gives a directory. Only the plug-in's editor calls it.
+    /// The user's store ([`user_dir_of_env`]); `None` when no variable gives a directory. Only
+    /// the plug-in's editor calls it.
     #[must_use]
     pub fn user() -> Option<Self> {
-        let var = std::env::var_os;
-        user_dir(var("XDG_CONFIG_HOME").as_deref(), var("HOME").as_deref()).map(Store::at)
+        user_dir_of_env().map(Store::at)
     }
 
     /// The presets directory.
