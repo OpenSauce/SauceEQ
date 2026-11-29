@@ -6,11 +6,6 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
-### Fixed
-- macOS: Cmd+Z, Cmd+Shift+Z / Cmd+Y, Cmd+A, Cmd+C and Cmd+V did nothing.
-- Windows: the window size, scaling and theme were not kept, and presets were not found, when the
-  host was started from the desktop; they now live in `%APPDATA%\sauceeq`.
-
 ## [0.1.0] - 2026-11-29
 
 The first public build.
