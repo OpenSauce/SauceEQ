@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sauceeq_dsp::band::{BandParams, MAX_BANDS, Shape, Slope};
 
-use super::store::{DEFAULT_MARKER, config_base, listed_name, temp_path, user_dir, valid_name};
+use super::store::{DEFAULT_MARKER, config_base, temp_path, user_dir, valid_name};
 use super::{BUILT_IN, Preset, PresetError, Store, file};
 
 /// A fresh directory under the system temp dir holding a store at `<dir>/presets` (the marker
@@ -674,6 +674,8 @@ fn a_save_name_follows_one_portable_rule() {
 #[cfg(unix)]
 #[test]
 fn listing_and_loading_keep_names_the_save_rule_refuses() {
+    use super::store::listed_name;
+
     let t = TempStore::new("old-names");
     let p = Preset {
         gain_db: -4.5,
@@ -859,7 +861,13 @@ fn a_save_onto_a_case_variant_writes_over_that_file_under_its_spelling() {
             ["Bass.json", "KEYS.json", "Keys.json", "Vocal.json"]
         );
     } else {
-        eprintln!("case-blind file system: the two-spellings case skipped");
+        // A case-blind file system (APFS's default, NTFS): the second write kept the first
+        // file and its spelling, so there is one preset and a save keeps that spelling.
+        assert_eq!(file_names(&dir), ["Bass.json", "Keys.json", "Vocal.json"]);
+        p.gain_db = -4.0;
+        assert_eq!(t.store.save_under("KEYS", &p), Ok("Keys".to_owned()));
+        assert_eq!(t.store.load("Keys"), Ok(p.clone()));
+        assert_eq!(t.store.list().names, [BUILT_IN, "Bass", "Keys", "Vocal"]);
     }
 }
 

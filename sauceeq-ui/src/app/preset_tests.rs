@@ -1953,7 +1953,8 @@ mod save_field {
         assert_eq!(drawn(&mut rig).map(|s| s.mark), Some(Mark::Caret(2)));
     }
 
-    /// P-24: with the field open every key goes to it: Ctrl+Z neither types nor undoes (the
+    /// P-24: with the field open every key goes to it: Ctrl+Z and the platform's command+Z
+    /// (Cmd on macOS, Ctrl elsewhere) neither type nor undo (the field's chord rule and the
     /// shortcut gate, `keyboard_taken`), and a shortcut that reaches the app does nothing.
     #[test]
     fn p24_keys_go_to_the_field_and_shortcuts_do_nothing() {
@@ -1962,8 +1963,11 @@ mod save_field {
         let before = untouched(&rig.app, &rig.mock);
         click_save(&mut rig);
         type_text(&mut rig, "a");
-        let (status, _) = send_status(&mut rig, char_key("z", keyboard::Modifiers::CTRL));
-        assert_eq!(status, Captured);
+        for modifiers in [keyboard::Modifiers::CTRL, keyboard::Modifiers::COMMAND] {
+            let (status, messages) = send_status(&mut rig, char_key("z", modifiers));
+            assert_eq!((status, messages), (Captured, vec![]), "{modifiers:?}");
+            assert_eq!(text(&rig.app).as_deref(), Some("a"), "{modifiers:?}");
+        }
         rig.app.update(Message::Key(crate::keys::KeyCommand::Undo));
         assert_eq!(text(&rig.app).as_deref(), Some("a"), "nothing typed");
         assert_eq!(untouched(&rig.app, &rig.mock), before, "nothing undone");
@@ -2352,13 +2356,17 @@ mod list {
     }
 
     /// P-3: the saved presets by name without regard to case, then by bytes; `Flat` first and
-    /// the two actions last.
+    /// the two actions last. Two spellings of one name are two files only on a case-sensitive
+    /// file system; on a case-blind one (APFS's default, NTFS) the second write keeps the first
+    /// file and its spelling, so the list has the one row (P-32: one preset).
     #[test]
     fn p3_the_order_is_case_blind_then_by_bytes() {
         let temp = TempStore::new("list-order");
         // Written as files: a save would take `Alpha` as `alpha`'s spelling (P-32).
         let text = crate::preset::file::write(&Preset::of(&start()));
-        for n in ["beta", "alpha", "Alpha", "Gamma"] {
+        temp.put("alpha.json", &text);
+        let case_blind = temp.store.dir().join("Alpha.json").exists();
+        for n in ["beta", "Alpha", "Gamma"] {
             temp.put(&format!("{n}.json"), &text);
         }
         let backend = Arc::new(MockBackend::new(start()));
@@ -2368,19 +2376,15 @@ mod list {
             .map(|r| r.label().map(str::to_owned))
             .collect();
         let s = |l: &str| Some(l.to_owned());
-        let want = [
-            s("Flat"),
-            None,
-            s("Alpha"),
-            s("alpha"),
-            s("beta"),
-            s("Gamma"),
-            None,
-            s("Save"),
-            s("Save as"),
-            s("Set as default"),
-        ];
-        assert_eq!(labels, want);
+        let names: &[Option<String>] = if case_blind {
+            &[s("alpha"), s("beta"), s("Gamma")]
+        } else {
+            &[s("Alpha"), s("alpha"), s("beta"), s("Gamma")]
+        };
+        let mut want = vec![s("Flat"), None];
+        want.extend_from_slice(names);
+        want.extend([None, s("Save"), s("Save as"), s("Set as default")]);
+        assert_eq!(labels, want, "case-blind file system: {case_blind}");
     }
 
     /// P-4: a name wider than its row's room (134 px at 180) shows its longest fitting start

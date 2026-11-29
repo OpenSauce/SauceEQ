@@ -26,7 +26,7 @@
 //! open and is drawn as it was.
 //!
 //! Chords: with the field focused, a key press that carries a character with
-//! Ctrl, Alt or Super held is dropped (captured, nothing typed) unless
+//! Ctrl, the platform's command modifier (Cmd on macOS), Alt or Super held is dropped (captured, nothing typed) unless
 //! `text_input` acts on it itself
 //! ([`entry_logic::drops_chord`](super::entry_logic::drops_chord)): baseview
 //! gives such a press its character as text, so Ctrl+Z would type "z".
@@ -826,6 +826,7 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> Widget<Message, Theme, Ren
                 ..
             }) = event
             && entry_logic::drops_chord(
+                modifiers.control(),
                 modifiers.command(),
                 modifiers.alt(),
                 modifiers.logo(),

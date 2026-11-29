@@ -13,7 +13,7 @@
 //! - moves and the wheel go on to the layers beneath;
 //! - the window losing focus changes nothing: the field stays open with its text (VERIFIED: a
 //!   click outside the plug-in leaves the field open, value unchanged);
-//! - chords: the field drops Ctrl / Alt / Super with a character unless `text_input` acts on it
+//! - chords: the field drops Ctrl / Cmd / Alt / Super with a character unless `text_input` acts on it
 //!   (`entry_logic::drops_chord`), and the app's shortcuts are off while a field is open
 //!   (`SauceApp::keyboard_taken`).
 //!
