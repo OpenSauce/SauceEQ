@@ -951,10 +951,10 @@ fn a_failed_save_changes_nothing_and_reports_once() {
 }
 
 /// A loaded name the save rule refuses — a hand-made file the list takes under its wider rule
-/// (`Mix: vocals`, `CON`) — opens the save field instead: nothing is written and nothing changes.
+/// (`Mix vocals.`, `CON`) — opens the save field instead: nothing is written and nothing changes.
 #[test]
 fn save_with_a_loaded_name_a_save_refuses_opens_the_save_field() {
-    for hand_made in ["Mix: vocals", "CON"] {
+    for hand_made in ["Mix vocals.", "CON"] {
         let (temp, mock, mut app) = rig();
         let dir = temp.store.dir().to_owned();
         let file = dir.join(format!("{hand_made}.json"));
@@ -1799,17 +1799,17 @@ mod save_field {
         assert_eq!(placeholder(&mut rig), None, "opened on a name");
     }
 
-    /// P-23 with C10: a loaded name the save rule refuses (a hand-made `Mix: vocals.json`) opens
+    /// P-23 with C10: a loaded name the save rule refuses (a hand-made `Mix vocals..json`) opens
     /// the field on that name, wholly selected.
     #[test]
     fn p23_a_refused_loaded_name_opens_the_field_on_it_selected() {
         let (temp, mut rig) = ui_rig();
         let dir = temp.store.dir().to_owned();
-        std::fs::copy(dir.join("Low.json"), dir.join("Mix: vocals.json")).expect("hand-made");
-        rig.app.load_named("Mix: vocals");
+        std::fs::copy(dir.join("Low.json"), dir.join("Mix vocals..json")).expect("hand-made");
+        rig.app.load_named("Mix vocals.");
         click_save(&mut rig);
-        assert_eq!(text(&rig.app).as_deref(), Some("Mix: vocals"));
-        assert_eq!(drawn(&mut rig), Some(selected("Mix: vocals")));
+        assert_eq!(text(&rig.app).as_deref(), Some("Mix vocals."));
+        assert_eq!(drawn(&mut rig), Some(selected("Mix vocals.")));
     }
 
     /// P-24, P-27 from the field: a name typed, Enter: the live slot written as that file, the

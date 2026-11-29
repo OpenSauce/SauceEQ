@@ -109,14 +109,16 @@ pub fn user_dir_of_env() -> Option<PathBuf> {
 }
 
 /// `name` trimmed, if a preset may be read under it: 1–[`NAME_MAX_CHARS`] characters, no `/`,
-/// `\`, NUL or control character, no leading `.`. The rule of listing, loading, the marker and
-/// delete — wider than [`valid_name`], so no older or hand-made file is hidden.
+/// `\`, `:`, NUL or control character, no leading `.`. The rule of listing, loading, the marker
+/// and delete — wider than [`valid_name`], so no older or hand-made file is hidden. `:` is
+/// refused on every OS: on Windows `dir.join("C:x.json")` leaves the folder and `a:b` names an
+/// alternate data stream.
 ///
 /// # Errors
 /// [`PresetError::InvalidName`] otherwise.
 pub fn listed_name(name: &str) -> Result<&str, PresetError> {
     let name = name.trim();
-    let bad_char = |c: char| matches!(c, '/' | '\\') || c.is_control();
+    let bad_char = |c: char| matches!(c, '/' | '\\' | ':') || c.is_control();
     let len = name.chars().count();
     if (1..=NAME_MAX_CHARS).contains(&len) && !name.starts_with('.') && !name.contains(bad_char) {
         Ok(name)
@@ -151,8 +153,8 @@ pub enum NameRule {
     TrailingDot,
     /// [`BUILT_IN`] in any case (text 8; [`PresetError::BuiltIn`]).
     Flat,
-    /// A Windows device name: `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, any case,
-    /// with or without an extension (text 9).
+    /// A Windows device name: `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `COM¹`–`COM³`,
+    /// `LPT1`–`LPT9`, `LPT¹`–`LPT³`, any case, with or without an extension (text 9).
     DeviceName,
 }
 
@@ -189,8 +191,8 @@ pub fn name_rule(name: &str) -> Option<NameRule> {
 /// `name` trimmed, if a save takes it — one rule on every platform: [`listed_name`]'s, and at
 /// most [`NAME_MAX_BYTES`] bytes, none of `: * ? " < > |`, no trailing `.`, not [`BUILT_IN`] in
 /// any case, not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
-/// `LPT1`–`LPT9`, any case, with or without an extension). [`name_rule`] names the rule a
-/// refused name broke.
+/// `COM¹`–`COM³`, `LPT1`–`LPT9`, `LPT¹`–`LPT³`, any case, with or without an extension).
+/// [`name_rule`] names the rule a refused name broke.
 ///
 /// # Errors
 /// [`PresetError::BuiltIn`] for the built-in's name, [`PresetError::InvalidName`] otherwise.
@@ -203,14 +205,19 @@ pub fn valid_name(name: &str) -> Result<&str, PresetError> {
 }
 
 /// Whether Windows takes `name` for a device: its part before the first `.`, without trailing
-/// spaces (Windows drops them), is a device name in any case.
+/// spaces (Windows drops them), is a device name in any case. The numbered ones end in `1`–`9`
+/// or a superscript `¹`, `²`, `³` (Windows reserves those too).
 fn is_windows_device(name: &str) -> bool {
     let base = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let numbered = |prefix: &str| {
-        base.len() == 4
-            && base.is_char_boundary(3)
-            && base[..3].eq_ignore_ascii_case(prefix)
-            && matches!(base.as_bytes()[3], b'1'..=b'9')
+        let mut digit = base.get(3..).unwrap_or("").chars();
+        base.get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            && matches!(
+                digit.next(),
+                Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+            )
+            && digit.next().is_none()
     };
     WINDOWS_DEVICES.iter().any(|d| base.eq_ignore_ascii_case(d))
         || numbered("COM")

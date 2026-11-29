@@ -645,6 +645,93 @@ fn call_1_focus_loss_closes() {
     assert!(shell.app.about().is_none());
 }
 
+/// A press inside closes the view and its release is lost (Alt+Tab, a host dialog): the next
+/// press, a drag of a band's dot, ends on its own release — the dot stays where the release left
+/// it (the hidden layer takes only the release of a press it took, as the light menus' shield).
+/// PR #11 review, should-fix.
+#[test]
+fn a_lost_release_of_a_closing_press_does_not_hold_the_next_drag() {
+    let b1 = BandParams {
+        gain_db: -3.0,
+        ..bell(0.0)
+    };
+    let snapshot = with_bands(&[b1]);
+    let at = dot_of(&b1, &layout_of(&snapshot, REF));
+    assert!(
+        holds(place(REF, 286.0), at),
+        "the dot under the view: {at:?}"
+    );
+    let gain = |s: &Shell| s.app.state().snapshot.bands[0].params.gain_db;
+    let mut shell = Shell::product(snapshot, REF);
+    shell.open_about();
+    shell.move_to(at);
+    shell.press(mouse::Button::Left);
+    assert!(shell.app.about().is_none(), "the press inside closes");
+    // Its release never comes. The dot is dragged up 40 px and released.
+    shell.press(mouse::Button::Left);
+    shell.move_to(Point::new(at.x, at.y - 40.0));
+    let dragged = gain(&shell);
+    assert!(dragged > -3.0 + 1.0, "the drag moves the dot: {dragged}");
+    shell.release(mouse::Button::Left);
+    shell.move_to(Point::new(at.x, at.y - 80.0));
+    assert_eq!(gain(&shell), dragged, "the drag ended on its release");
+}
+
+/// One pass of `events` through the about layer alone (`shown`; hidden: `None`) over `eq` in a
+/// [`REF`] window with the pointer at `cursor`: each event's status.
+fn layer_pass(
+    eq: &EqState,
+    shown: Option<Shown>,
+    (cursor, events): (Point, &[IcedEvent]),
+    cache: &mut Cache,
+    renderer: &mut Renderer,
+) -> Vec<iced::event::Status> {
+    let (layer, _) = view(shown, eq, &Regions::PRODUCT, None, 1.0);
+    let mut ui = UserInterface::build(layer, REF, std::mem::take(cache), renderer);
+    let mut messages = Vec::new();
+    let cursor = mouse::Cursor::Available(cursor);
+    let (_, statuses) = ui.update(
+        events,
+        cursor,
+        renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    *cache = ui.into_cache();
+    statuses
+}
+
+/// The window losing focus ends the release a press inside still owes, also once the view has
+/// closed on that press (the release may never come): a later release goes on to the layers
+/// beneath. Without the focus loss the hidden layer takes it (the control).
+#[test]
+fn focus_loss_ends_an_owed_release_also_while_hidden() {
+    use iced::event::Status;
+    theme::load_fonts();
+    let eq = EqState::new(EqSnapshot::default());
+    let inside = Point::new(600.0, 330.0);
+    assert!(holds(place(REF, 286.0), inside));
+    let press = [IcedEvent::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    ))];
+    let release = [IcedEvent::Mouse(mouse::Event::ButtonReleased(
+        mouse::Button::Left,
+    ))];
+    let unfocused = [IcedEvent::Window(window::Event::Unfocused)];
+    let run = |lose_focus: bool| {
+        let (mut r, mut cache) = (headless(), Cache::default());
+        let shown = Some(Shown::measure());
+        let pressed = layer_pass(&eq, shown, (inside, &press), &mut cache, &mut r);
+        assert_eq!(pressed, [Status::Captured], "the press inside is taken");
+        if lose_focus {
+            layer_pass(&eq, None, (inside, &unfocused), &mut cache, &mut r);
+        }
+        layer_pass(&eq, None, (inside, &release), &mut cache, &mut r)
+    };
+    assert_eq!(run(false), [Status::Captured], "the control: still owed");
+    assert_eq!(run(true), [Status::Ignored], "focus loss ended it");
+}
+
 // ---- calls 2 and 3 --------------------------------------------------------------------------
 
 /// Call 2: choosing `About SauceEQ` closes the menu, not an open analyzer panel.

@@ -668,8 +668,96 @@ fn a_save_name_follows_one_portable_rule() {
     assert!(!t.store.dir().exists(), "nothing written");
 }
 
+/// `:` is refused on every OS by the save rule and the listing rule alike (on Windows
+/// `dir.join("C:x.json")` leaves the folder; `a:b` names an alternate data stream): a save gets
+/// the refused-character message, a load, delete or default under it is no preset, and no file
+/// is touched.
+#[test]
+fn a_colon_is_refused_by_the_save_rule_and_the_listing_rule() {
+    use super::store::{NameRule, listed_name, name_rule};
+    use crate::bar::message::Failure;
+
+    let t = TempStore::new("colon");
+    let p = Preset::default();
+    for name in ["C:x", "a:b", ":", "Mix: vocals", " C: "] {
+        assert_eq!(name_rule(name), Some(NameRule::ReservedChar), "{name:?}");
+        assert_eq!(
+            Failure::refused(name).text(),
+            "Not saved. No / \\ : * ? \" < > | in a name.",
+            "{name:?}"
+        );
+        assert_eq!(t.store.save(name, &p), Err(PresetError::InvalidName));
+        assert_eq!(listed_name(name), Err(PresetError::InvalidName), "{name:?}");
+        assert_eq!(
+            t.store.load(name),
+            Err(PresetError::InvalidName),
+            "{name:?}"
+        );
+        assert_eq!(t.store.delete(name), Err(PresetError::InvalidName));
+        assert_eq!(
+            t.store.set_default(Some(name)),
+            Err(PresetError::InvalidName)
+        );
+    }
+    assert!(!t.store.dir().exists(), "nothing written");
+}
+
+/// A file named with `:` (which only a non-Windows file system holds) is not listed, and a
+/// marker naming it gives no default.
+#[cfg(unix)]
+#[test]
+fn a_file_named_with_a_colon_is_not_a_preset() {
+    let t = TempStore::new("colon-file");
+    let text = file::write(&Preset::default());
+    t.put("Mix: vocals.json", &text);
+    t.put("Vocals.json", &text);
+    let marker = t.store.dir().with_file_name(DEFAULT_MARKER);
+    std::fs::write(marker, "Mix: vocals\n").expect("marker");
+    let listing = t.store.list();
+    assert_eq!(listing.names, [BUILT_IN, "Vocals"]);
+    assert_eq!(listing.entries.len(), 1, "{listing:?}");
+    assert_eq!(t.store.default_name(), None);
+}
+
+/// The Windows device names with a superscript digit — `COM¹ COM² COM³ LPT¹ LPT² LPT³`, any case,
+/// with or without an extension — get the device-name message, as `COM1` does; `COM⁴` and
+/// `COM¹¹` are no device names.
+#[test]
+fn superscript_com_and_lpt_are_device_names() {
+    use super::store::{NameRule, name_rule};
+    use crate::bar::message::Failure;
+
+    let t = TempStore::new("superscript");
+    let p = Preset::default();
+    for name in [
+        "COM\u{b9}",
+        "COM\u{b2}",
+        "COM\u{b3}",
+        "LPT\u{b9}",
+        "LPT\u{b2}",
+        "LPT\u{b3}",
+        "com\u{b9}",
+        "Lpt\u{b3}.mix",
+        "COM\u{b2} .txt",
+    ] {
+        assert_eq!(name_rule(name), Some(NameRule::DeviceName), "{name:?}");
+        assert_eq!(
+            Failure::refused(name).text(),
+            "Not saved. Windows keeps this name for itself.",
+            "{name:?}"
+        );
+        assert_eq!(valid_name(name), Err(PresetError::InvalidName), "{name:?}");
+        assert_eq!(t.store.save(name, &p), Err(PresetError::InvalidName));
+    }
+    assert!(!t.store.dir().exists(), "nothing written");
+    for name in ["COM\u{2074}", "COM\u{b9}\u{b9}", "COM\u{b9}1", "CO\u{b9}"] {
+        assert_eq!(name_rule(name), None, "{name:?}");
+    }
+}
+
 /// A file a hand made under the older, wider rule is still a preset: it is listed, loads, and
-/// can be the default. Only a name the older rule refuses (hidden, too long) is not a preset.
+/// can be the default. Only a name the older rule refuses (hidden, too long, with `:`) is not a
+/// preset.
 /// Unix only: Windows cannot hold the files this test makes.
 #[cfg(unix)]
 #[test]
@@ -682,7 +770,7 @@ fn listing_and_loading_keep_names_the_save_rule_refuses() {
         ..Preset::default()
     };
     let text = file::write(&p);
-    let stems = ["Mix: vocals", "CON", "what?", "ends.", "a|b"];
+    let stems = ["Mix* vocals", "CON", "what?", "ends.", "a|b"];
     for stem in stems {
         t.put(&format!("{stem}.json"), &text);
     }
@@ -692,15 +780,15 @@ fn listing_and_loading_keep_names_the_save_rule_refuses() {
     let listing = t.store.list();
     assert_eq!(
         listing.names,
-        [BUILT_IN, "a|b", "CON", "ends.", "Mix: vocals", "what?"]
+        [BUILT_IN, "a|b", "CON", "ends.", "Mix* vocals", "what?"]
     );
     assert_eq!(listing.entries.len(), 5, "{listing:?}");
     for stem in stems {
         assert_eq!(t.store.load(stem), Ok(p.clone()), "{stem:?}");
         assert_eq!(listed_name(stem), Ok(stem));
     }
-    t.store.set_default(Some("Mix: vocals")).expect("set");
-    assert_eq!(t.store.default_name().as_deref(), Some("Mix: vocals"));
+    t.store.set_default(Some("Mix* vocals")).expect("set");
+    assert_eq!(t.store.default_name().as_deref(), Some("Mix* vocals"));
     assert_eq!(
         t.store.load(&too_long),
         Err(PresetError::InvalidName),

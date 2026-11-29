@@ -103,8 +103,13 @@ fn spawn_system_opener(url: &str) {
     use std::process::{Command, Stdio};
     #[cfg(target_os = "windows")]
     let mut command = {
+        use std::os::windows::process::CommandExt as _;
+        // `CREATE_NO_WINDOW`: `cmd` runs without flashing a console window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]).arg(url);
+        c.args(["/C", "start", ""])
+            .arg(url)
+            .creation_flags(CREATE_NO_WINDOW);
         c
     };
     #[cfg(target_os = "macos")]
@@ -371,8 +376,19 @@ impl Widget<Message, Theme, Renderer> for AboutLayer<'_> {
         let laid = self
             .shown
             .map(|s| laid(place(window, s.width), s.link_advance));
-        if let IcedEvent::Mouse(mouse::Event::ButtonPressed(_)) = event {
+        // A new press of a button ends any release still owed for it (one lost to a focus change
+        // or a host dialog), as the light menus' shield does: the layer takes only the release
+        // of a press it took. A new left press also ends a held link press.
+        if let IcedEvent::Mouse(mouse::Event::ButtonPressed(b)) = event {
             self.passed.set(false);
+            state.owed &= !bit(*b);
+            if *b == mouse::Button::Left {
+                state.link_held = false;
+            }
+        }
+        // Focus loss ends every owed release, shown or hidden (the release may never come).
+        if let IcedEvent::Window(window::Event::Unfocused) = event {
+            state.owed = 0;
         }
         // The release of a press taken inside, also after the view closed on it.
         if let IcedEvent::Mouse(mouse::Event::ButtonReleased(b)) = event
