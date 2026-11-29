@@ -1698,6 +1698,60 @@ mod part_b1 {
 
         const UNDO: Content = Content::Icon(Icon::Undo);
 
+        /// `Save` through the product `SauceApp`: a press on it draws its block
+        /// `bar_item_open_fill` and publishes nothing; moved off its block with the press held →
+        /// `bar_chip` at once, released there → nothing published; a press on it released on it →
+        /// `SavePreset` (on the release, as the arrows); with `Flat` loaded that opens the save
+        /// field, the block drawn open until Escape closes it, then back at rest. With nothing
+        /// to undo, redo or copy (a fresh app) it takes the press: never dim. Both modes.
+        #[test]
+        fn the_save_button_pressed_and_released() {
+            const SAVE: Content = crate::bar::layout::SAVE;
+            for mode in MODES {
+                let p = pal(mode);
+                let m = format!("{mode:?}");
+                let mut b = Both::new(Shell::product(mode, 1.0));
+                assert!(!b.shell.app.bar_state().can_undo, "{m}: fresh");
+                assert_near(b.o(SAVE), p.bar_chip, 1, &format!("{m}: at rest"));
+                b.to(on(SAVE));
+                b.press();
+                assert_eq!(
+                    b.drive.last(),
+                    (None, true),
+                    "{m}: the press publishes nothing"
+                );
+                assert_eq!(b.shown(), Some(SAVE), "{m}: pressed");
+                assert_near(b.o(SAVE), p.bar_item_open_fill, 1, &format!("{m}: pressed"));
+                // Off its block (one column left of it, on the ground between › and `Save`).
+                let block = item(SAVE).block_rect(REF);
+                b.to(Point::new(block.x - 0.5, block.center_y()));
+                assert_eq!(b.shown(), None, "{m}: moved off");
+                assert_near(b.o(SAVE), p.bar_chip, 1, &format!("{m}: moved off"));
+                b.release();
+                assert_eq!(
+                    b.drive.last(),
+                    (None, true),
+                    "{m}: released off it: nothing"
+                );
+                b.to(on(SAVE));
+                b.press();
+                b.release();
+                assert_eq!(
+                    b.drive.last(),
+                    (Some("SavePreset"), true),
+                    "{m}: released on it"
+                );
+                assert_eq!(b.shown(), None);
+                // `Flat` loaded: the click opened the save field, `Save` drawn open
+                // until Escape closes the field.
+                assert!(b.shell.app.save_field().is_some(), "{m}: the save field");
+                let open = format!("{m}: the save field open");
+                assert_near(b.o(SAVE), p.bar_item_open_fill, 1, &open);
+                b.shell.key(iced::keyboard::key::Named::Escape);
+                assert_near(b.o(SAVE), p.bar_chip, 1, &format!("{m}: released"));
+            }
+        }
+
         /// Through the product `SauceApp`: a press on lit undo draws its
         /// block `bar_item_open_fill` (the press publishes nothing: `NextFrame` with `Captured`);
         /// moved off its press area with the press held → `bar_chip` in the next frame, back on
@@ -1808,9 +1862,14 @@ mod part_b1 {
                 b.release();
                 b.to(on(Content::PresetName));
                 b.press();
-                assert_eq!(b.shown(), None, "{m}: the name");
+                assert_eq!(b.shown(), Some(Content::PresetName), "{m}: the name");
                 let name = Content::PresetName;
-                assert_near(b.o(name), p.bar_chip, 1, &format!("{m}: the name pressed"));
+                assert_near(
+                    b.o(name),
+                    p.bar_item_open_fill,
+                    1,
+                    &format!("{m}: the name pressed"),
+                );
                 b.release();
             }
         }
@@ -2132,8 +2191,8 @@ mod part_b1 {
             preset_name_width, slot_copy, wedge_origin,
         };
         use crate::bar::layout::{
-            AB_SEGMENT, COPY, COPY_ARROW_BOX, COPY_GAP, Content, GLYPH_BOX, Icon, SEGMENT_INSET,
-            ab_segments, fit_name, on_preset_name, preset_group, preset_name_room,
+            AB_SEGMENT, COPY, COPY_ARROW_BOX, COPY_GAP, Content, GLYPH_BOX, Icon, SAVE,
+            SEGMENT_INSET, ab_segments, fit_name, on_preset_name, preset_group, preset_name_room,
         };
         use crate::bar::{BarLook, BarState, Bars, BarsState, Output, Surface};
         use crate::glyphs::{self, GLYPH_STROKE, GLYPH_UNITS, Glyph, OWN_STROKE, Op, StrokeRule};
@@ -2795,6 +2854,103 @@ mod part_b1 {
                         "{m} {slot:?}: the first letter"
                     );
                 }
+            }
+        }
+
+        /// `Save`'s block 602, 3, 42, 19 at 1187 (g + 50 + n) drawn on its rectangle: its O
+        /// `bar_chip`, the ground on the columns either side of it (601 and 644, rows 3 … 21), at
+        /// 1187, 1015 (430 … 471) and 920 (335 … 376), both modes; with nothing to undo, redo or
+        /// copy and the name dimmed too — never the faint block.
+        #[test]
+        fn save_drawn_on_its_block() {
+            let dimmed = BarState {
+                differs_from_preset: true,
+                ..BarState::default()
+            };
+            for mode in MODES {
+                let p = pal(mode);
+                for (w, x0) in [(1187.0, 602.0), (1015.0, 430.0), (920.0, 335.0)] {
+                    let block = item(SAVE).block_rect(window(w));
+                    let want = Rectangle::new(Point::new(x0, 3.0), Size::new(42.0, 19.0));
+                    assert_eq!(block, want, "at {w}");
+                    for state in [lit(SlotLetter::A), dimmed] {
+                        let f = shot_of_bar(bars(state, "Low"), window(w), mode);
+                        let m = format!("{mode:?} at {w}, {state:?}");
+                        let (x, y) = probe_o(block, 1.0);
+                        assert_near(f.at(x, y), p.bar_chip, 1, &format!("{m}: the O"));
+                        for y in 3..22 {
+                            for x in [x0 as u32 - 1, x0 as u32 + 42] {
+                                let at = format!("{m}: ({x}, {y})");
+                                assert_near(f.at(x, y), p.bar_bg, 1, &at);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// `Save` at rest: the text `Save` drawn once, in the bar's face at 12 px, centred on its
+        /// block's centre column (623 at 1187, 717 at 1312), in `ink` — in every state (never
+        /// dim: also with nothing to undo, redo or copy and the name dimmed); its ink inside the
+        /// block (measured 610 … 635 × 8 … 16, ± 1), centred on column 623 within 1 px.
+        #[test]
+        fn the_save_button() {
+            theme::load_fonts();
+            let dimmed = BarState {
+                differs_from_preset: true,
+                ..BarState::default()
+            };
+            for mode in MODES {
+                let p = pal(mode);
+                for (w, centre) in [(1187.0, 623.0), (1312.0, 717.0)] {
+                    for state in [lit(SlotLetter::B), dimmed] {
+                        let m = format!("{mode:?} at {w}, {state:?}");
+                        let mut shots = Vec::new();
+                        let drawn = crate::bar::draw::drawn_texts::capture(|| {
+                            shots.push(shot_of_bar(bars(state, "Low"), window(w), mode));
+                        });
+                        let saves: Vec<_> = drawn.iter().filter(|d| d.content == "Save").collect();
+                        assert_eq!(saves.len(), 1, "{m}: drawn once");
+                        let d = saves[0];
+                        assert_eq!((d.font, d.size), (TEXT_FACE, TEXT_PX), "{m}: the face");
+                        assert_eq!(d.at.x, centre, "{m}: centred on the block");
+                        assert_eq!(d.align_x, iced::widget::text::Alignment::Center, "{m}");
+                        assert_eq!(d.color, p.ink, "{m}: ink, never dim");
+                        if w == 1187.0 {
+                            let keep = |c: [i32; 3]| share(c, p.bar_chip, p.ink) >= 0.5;
+                            let (x0, x1, y0, y1) =
+                                ink_box(&shots[0], 598..648, 0..25, keep).expect("the text");
+                            let cols = (609..=611).contains(&x0) && (634..=636).contains(&x1);
+                            assert!(cols, "{m}: columns {x0} … {x1}, measured 610 … 635");
+                            let mid = (x0 + x1 + 1) as f32 / 2.0;
+                            assert!((mid - 623.0).abs() <= 1.0, "{m}: centred at {mid}");
+                            assert!(y0 >= 6 && y1 <= 18, "{m}: rows {y0} … {y1}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The button's wording is `Save` — the only text drawn on its block, whichever slot is
+        /// live and whatever preset is loaded (`Flat` too).
+        #[test]
+        fn the_save_wording() {
+            theme::load_fonts();
+            assert_eq!(SAVE, Content::Text("Save"));
+            let block = item(SAVE).block_rect(REF);
+            for (state, name) in [
+                (lit(SlotLetter::A), "Flat"),
+                (lit(SlotLetter::B), "Low"),
+                (BarState::default(), LONG),
+            ] {
+                let drawn = crate::bar::draw::drawn_texts::capture(|| {
+                    let _ = shot_of_bar(bars(state, name), REF, Mode::Dark);
+                });
+                let on: Vec<&str> = (drawn.iter())
+                    .filter(|d| d.at.x >= block.x && d.at.x <= block.x + block.width)
+                    .map(|d| d.content.as_str())
+                    .collect();
+                assert_eq!(on, ["Save"], "{state:?}, {name}");
             }
         }
 
@@ -5549,8 +5705,9 @@ mod b2_routing {
             N, C, p("Undo"),
             N, C, C, // redo, dim
             N, C, p("PreviousPreset"),
-            N, C, C, // the preset name
+            N, p("OpenPresets"), C, // the preset name
             N, C, p("NextPreset"),
+            N, C, p("SavePreset"),
             N, C, p("SwitchSlot"),
             N, C, C, // Copy, dim
             N, C, p("Panel(Analyzer)"),

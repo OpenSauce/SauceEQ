@@ -41,7 +41,7 @@ use crate::analyzer_view::{AnalyzerView, BoxedSource, resolution_of};
 use crate::backend::ab::{through_host, with_ui_of};
 use crate::backend::{
     AbSlots, BandParam, DisplayRange, EqSnapshot, OutputParam, ParamBackend, ParamId, ParamValue,
-    PendingSwitch, SetOutcome,
+    PendingSwitch, PresetNamePort, SetOutcome,
 };
 use crate::bar::BarState;
 use crate::entry;
@@ -54,7 +54,7 @@ use crate::menus::context::{self, ContextMenu};
 use crate::menus::range::{self, RangeMenu};
 use crate::menus::{self, MenuKind, Menus};
 use crate::model::apply::apply_changes_through;
-use crate::model::undo::{Change, UndoEntry, UndoStack, WheelSource};
+use crate::model::undo::{Change, SavePin, UndoEntry, UndoStack, WheelSource};
 use crate::model::{EqState, apply_snapshot_through, slots_equal};
 use crate::panel;
 use crate::param_display;
@@ -76,6 +76,383 @@ const ENV_LOG: &str = "SAUCEEQ_SPIKE_LOG";
 /// must not redraw on its own (idle check: no `sauceeq-s2` line is written
 /// until an input event draws a frame, whose `interval max` is the idle gap).
 const ENV_ANALYZER: &str = "SAUCEEQ_SPIKE_ANALYZER";
+
+/// The write a save hands to its worker thread: [`preset::Store::save_under`] (tests put a
+/// write of their own in its place, `SauceApp::set_preset_writer`).
+pub(crate) type PresetWriter =
+    Arc<dyn Fn(&preset::Store, &str, &Preset) -> Result<String, PresetError> + Send + Sync>;
+
+/// The name a save writes, resolved when its write starts ([`SaveQueue::resolve`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SaveName {
+    /// The save field's Enter: the name typed.
+    Typed(String),
+    /// The bar's `Save`: the loaded preset's name as the bar shows it when the write starts —
+    /// the name an earlier save of the same load wrote under, if one did, else this, the name
+    /// shown at the click.
+    Loaded(String),
+}
+
+/// A save taken on the click: the click's state, the history position of that state
+/// ([`UndoStack::pin`]), the load generation the click saw ([`Saves::generation`]), and what
+/// its write needs (the store, the write).
+struct SaveJob {
+    id: u64,
+    name: SaveName,
+    preset: Preset,
+    pin: SavePin,
+    generation: u64,
+    store: Option<preset::Store>,
+    writer: PresetWriter,
+}
+
+/// A save's write that has returned: the name it wrote under (resolved at its start) and its
+/// result, with what the app applies it with.
+struct SaveDone {
+    id: u64,
+    typed: bool,
+    name: String,
+    pin: SavePin,
+    generation: u64,
+    written: Result<String, PresetError>,
+}
+
+impl SaveDone {
+    fn of(job: SaveJob, name: String, written: Result<String, PresetError>) -> Self {
+        SaveDone {
+            id: job.id,
+            typed: matches!(job.name, SaveName::Typed(_)),
+            name,
+            pin: job.pin,
+            generation: job.generation,
+            written,
+        }
+    }
+}
+
+/// The editor has closed (`Drop for Saves`): the worker applies what only the session has.
+struct Detached {
+    /// The load generation at the close: later writes of the same load still name the session.
+    generation: u64,
+    /// The session's name as the saves left it; a name changed by anyone else since (a session
+    /// restored, another editor) is left alone.
+    host_name: Option<String>,
+}
+
+impl Detached {
+    /// A write returned after the close: a successful one of the closing load sets the
+    /// session's name, unless something else changed that name since; a failure goes to stderr.
+    fn apply(&mut self, done: SaveDone, port: &dyn PresetNamePort) {
+        match done.written {
+            Ok(written) => {
+                if done.generation == self.generation && port.preset_name() == self.host_name {
+                    port.set_preset_name(Some(&written));
+                    self.host_name = Some(written);
+                }
+            }
+            Err(e) => eprintln!("sauceeq: preset \"{}\" not saved: {e}", done.name),
+        }
+    }
+}
+
+/// What the app and the save worker share ([`SaveQueue`]).
+#[derive(Default)]
+struct SaveShared {
+    /// Saves not yet started, in click order.
+    queue: std::collections::VecDeque<SaveJob>,
+    /// A worker thread is running the queue.
+    running: bool,
+    /// Writes returned, not yet applied by the app, in click order.
+    done: std::collections::VecDeque<SaveDone>,
+    /// The name the last successful write wrote under, and its job's load generation.
+    chain: Option<(u64, String)>,
+    /// Set once the editor has closed.
+    detached: Option<Detached>,
+}
+
+/// The save queue: the worker's as much as the window's, so the writes outlive the editor
+/// ([`Saves`]).
+#[derive(Default)]
+struct SaveQueue {
+    shared: std::sync::Mutex<SaveShared>,
+    /// Signalled with each write returned (`SauceApp::settle_saves` waits on it).
+    returned: std::sync::Condvar,
+}
+
+impl SaveQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SaveShared> {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The name `job` writes, now that every earlier write has returned: a typed name as typed;
+    /// a `Save`'s, the name the last earlier write of the same load wrote under (a `Save as` it
+    /// queued behind), else the name shown at its click — never a name loaded since the click.
+    fn resolve(shared: &SaveShared, job: &SaveJob) -> String {
+        match &job.name {
+            SaveName::Typed(name) => name.clone(),
+            SaveName::Loaded(shown) => match &shared.chain {
+                Some((generation, written)) if *generation == job.generation => written.clone(),
+                _ => shown.clone(),
+            },
+        }
+    }
+
+    /// The worker: runs the queued writes one at a time in click order until the queue is
+    /// empty. Each result goes to the app, or, once the editor has closed, is applied here
+    /// ([`Detached::apply`]) through the instance's name handle (never the window's backend). A
+    /// write that panics is a failed write; a name handle that panics loses that result's name
+    /// (stderr once) and the queue runs on.
+    fn run(&self, port: &dyn PresetNamePort) {
+        loop {
+            let (job, name) = {
+                let mut shared = self.lock();
+                let Some(job) = shared.queue.pop_front() else {
+                    shared.running = false;
+                    return;
+                };
+                let name = Self::resolve(&shared, &job);
+                (job, name)
+            };
+            let written = match &job.store {
+                Some(store) => {
+                    let write = || (job.writer)(store, &name, &job.preset);
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)).unwrap_or_else(
+                        |_| {
+                            Err(PresetError::Io(
+                                std::io::ErrorKind::Other,
+                                "the save's write ended without writing".to_owned(),
+                            ))
+                        },
+                    )
+                }
+                None => Err(PresetError::Io(
+                    std::io::ErrorKind::NotFound,
+                    "no preset folder".to_owned(),
+                )),
+            };
+            let mut shared = self.lock();
+            if let Ok(written) = &written {
+                shared.chain = Some((job.generation, written.clone()));
+            }
+            let done = SaveDone::of(job, name, written);
+            match shared.detached.as_mut() {
+                Some(detached) => {
+                    let name = done.name.clone();
+                    let apply = || detached.apply(done, port);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(apply)).is_err() {
+                        eprintln!("sauceeq: preset \"{name}\" saved; the session's name not set");
+                    }
+                }
+                None => {
+                    shared.done.push_back(done);
+                    self.returned.notify_all();
+                }
+            }
+        }
+    }
+}
+
+/// The preset saves off the UI thread (so a save does not stutter the display): one write at a time on a worker thread
+/// (the store's write syncs the file to disk, which can take hundreds of ms on a busy disk), the
+/// later saves queued behind it in click order, so no two writes of one name ever run at once
+/// and the last click's state is the one left in the file. The queue is shared with the worker:
+/// writes queued or in flight when the editor closes still run, in order, and set the session's
+/// name ([`Detached`]); the close never waits for them.
+struct Saves {
+    queue: Arc<SaveQueue>,
+    /// The instance's preset name ([`ParamBackend::preset_name_port`]), the one thing of the
+    /// host's the worker may touch: never the window's backend, whose close-time work (`Drop`)
+    /// runs on the UI thread when the editor closes, a write in flight or not.
+    port: Arc<dyn PresetNamePort>,
+    writer: PresetWriter,
+    /// Saves queued and not yet applied.
+    pending: usize,
+    next_id: u64,
+    /// The load generation: changed by every path that changes the loaded preset other than a
+    /// save's own result (a load, ‹ ›, an Undo / Redo or A/B rollback that brings back a name, a
+    /// restored session, the editor's opening). A save's result names the bar and the session,
+    /// and marks the history, only in the generation its click saw.
+    generation: u64,
+    /// The name each save not yet applied writes, in click order, resolved as
+    /// [`SaveQueue::resolve`] will ([`Self::may_write`]).
+    writing: Vec<Writing>,
+}
+
+/// A save not yet applied and the name it writes ([`Saves::writing`]).
+struct Writing {
+    id: u64,
+    generation: u64,
+    /// A `Save` ([`SaveName::Loaded`]): its name follows an earlier write of its generation.
+    loaded: bool,
+    name: String,
+}
+
+impl Saves {
+    fn new(backend: &dyn ParamBackend) -> Self {
+        Saves {
+            queue: Arc::default(),
+            port: backend.preset_name_port(),
+            writer: Arc::new(|store, name, preset| store.save_under(name, preset)),
+            pending: 0,
+            next_id: 0,
+            generation: 0,
+            writing: Vec::new(),
+        }
+    }
+
+    /// Whether a save not yet applied writes the preset `name` (equal ignoring case,
+    /// [`preset::store::same_preset`]).
+    fn may_write(&self, name: &str) -> bool {
+        (self.writing.iter()).any(|w| preset::store::same_preset(&w.name, name))
+    }
+
+    /// Whether a save is queued or its result not yet applied (the frame ticks then look for
+    /// its result).
+    fn busy(&self) -> bool {
+        self.pending > 0
+    }
+
+    /// Queues a save of `preset` as `name` and starts the worker if none runs; returns its id.
+    /// A worker that cannot start fails every queued write.
+    fn push(
+        &mut self,
+        name: SaveName,
+        preset: Preset,
+        pin: SavePin,
+        store: Option<&preset::Store>,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending += 1;
+        let (SaveName::Typed(written) | SaveName::Loaded(written)) = &name;
+        self.writing.push(Writing {
+            id,
+            generation: self.generation,
+            loaded: matches!(name, SaveName::Loaded(_)),
+            name: written.clone(),
+        });
+        let mut shared = self.queue.lock();
+        shared.queue.push_back(SaveJob {
+            id,
+            name,
+            preset,
+            pin,
+            generation: self.generation,
+            store: store.cloned(),
+            writer: Arc::clone(&self.writer),
+        });
+        if !shared.running {
+            let (queue, port) = (Arc::clone(&self.queue), Arc::clone(&self.port));
+            let spawned = std::thread::Builder::new()
+                .name("sauceeq-preset-save".to_owned())
+                .spawn(move || queue.run(port.as_ref()));
+            shared.running = spawned.is_ok();
+            if spawned.is_err() {
+                while let Some(job) = shared.queue.pop_front() {
+                    let name = SaveQueue::resolve(&shared, &job);
+                    let failed = Err(PresetError::Io(
+                        std::io::ErrorKind::Other,
+                        "the save's thread did not start".to_owned(),
+                    ));
+                    shared.done.push_back(SaveDone::of(job, name, failed));
+                }
+            }
+        }
+        id
+    }
+
+    /// The oldest returned write, if any (`wait`: waits for one, at most [`SAVE_WAIT`]).
+    fn take(&mut self, wait: bool) -> Option<SaveDone> {
+        if self.pending == 0 {
+            return None;
+        }
+        let shared = self.queue.lock();
+        let mut shared = if wait {
+            let returned = &self.queue.returned;
+            let waited = returned.wait_timeout_while(shared, SAVE_WAIT, |s| s.done.is_empty());
+            waited.unwrap_or_else(std::sync::PoisonError::into_inner).0
+        } else {
+            shared
+        };
+        let done = shared.done.pop_front()?;
+        drop(shared);
+        self.pending -= 1;
+        self.writing.retain(|w| w.id != done.id);
+        if let Ok(written) = &done.written {
+            // The later `Save`s of its generation write under this name (`SaveQueue::resolve`).
+            let later = self.writing.iter_mut();
+            for w in later.filter(|w| w.loaded && w.generation == done.generation) {
+                w.name.clone_from(written);
+            }
+        }
+        Some(done)
+    }
+}
+
+impl Drop for Saves {
+    /// The editor closes: the writes queued or in flight carry on without it (no wait). Those
+    /// already returned and not yet applied, and every later one, set the session's name as
+    /// they would have ([`Detached::apply`]); what only the window has (the bar, the history's
+    /// mark, the messages) goes with it.
+    fn drop(&mut self) {
+        let mut shared = self.queue.lock();
+        let mut detached = Detached {
+            generation: self.generation,
+            host_name: self.port.preset_name(),
+        };
+        while let Some(done) = shared.done.pop_front() {
+            detached.apply(done, self.port.as_ref());
+        }
+        shared.detached = Some(detached);
+    }
+}
+
+/// The longest [`SauceApp::settle_saves`] waits for one write (the tests and scene steps).
+const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a `Save` did ([`SauceApp::save_preset`]) and what its write did when it returned
+/// ([`SauceApp::poll_saves`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Saved {
+    /// Written under this name (the file's spelling, [`preset::Store::save_under`]).
+    Written(String),
+    /// Nothing done: no saved preset is loaded (`Flat`) or a save refuses its name; the save
+    /// field opens instead.
+    ToField,
+    /// The click's state and name handed to the save worker, or queued behind the write in
+    /// flight ([`Saves`]); the write's result is applied when it returns.
+    Queued,
+    /// The write failed; nothing changed. `reported`: the error went to stderr (it is not the
+    /// last one a save met).
+    Failed {
+        /// The error was written to stderr.
+        reported: bool,
+    },
+}
+
+/// What `Set as default` did ([`SauceApp::set_default_preset`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Defaulted {
+    /// The marker now names the loaded preset.
+    Set,
+    /// `Flat` loaded: the marker is removed (none was there: nothing written).
+    Cleared,
+    /// The loaded preset already is the default: nothing written (no toggle).
+    Unchanged,
+    /// The name is dimmed: nothing done (the row is greyed, P-36).
+    Dimmed,
+    /// The loaded preset's file is gone or does not read: nothing done (the row is greyed, P-35
+    /// rev. 1: the default is a file, and there is none to point at).
+    NoFile,
+    /// The write failed; nothing changed. `reported`: the error went to stderr (it is not the
+    /// last one a Set as default met).
+    Failed {
+        /// The error was written to stderr.
+        reported: bool,
+    },
+}
 
 /// Messages produced by the UI.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +509,15 @@ pub enum Message {
     PreviousPreset,
     /// A click on › (`bar`): load the next preset of the list.
     NextPreset,
+    /// A click on `Save` (`bar`): the live state saved over the loaded preset, no undo state
+    /// ([`SauceApp::save_preset`]); with `Flat` loaded, or a name a save refuses,
+    /// [`Message::OpenSaveField`] instead.
+    SavePreset,
+    /// Opens the save field (Save as, or `Save` with no saved preset loaded) after everything
+    /// open is closed ([`SauceApp::open_save_field`]).
+    OpenSaveField,
+    /// The save field's text, its Enter, Escape and click-away (`crate::entry::save`).
+    SaveField(entry::save::Event),
     /// A click on "A/B" (`bar`): the other slot becomes live, one undo state
     /// ([`SauceApp::switch_slot`]).
     SwitchSlot,
@@ -171,6 +557,16 @@ pub enum Message {
     /// size list opens (`crate::menus::window_size`; its rows are
     /// [`Message::ContextMenu`]'s).
     OpenWindowSize(menus::window_size::Opener),
+    /// A left press on the preset name (`bar`): the preset list opens on the listing read from
+    /// disk now (`crate::menus::presets`; its rows are [`Message::ContextMenu`]'s).
+    OpenPresets,
+    /// A press or a key the window took while a failure message outside the save field showed
+    /// (`bar::message::Layer`, which takes neither): the message goes;
+    /// the press or key goes on to its own act.
+    DismissFailure,
+    /// The about view's layer (`crate::about`): Escape, focus loss or a press closed it, or a
+    /// click on its link opens the project's page and closes it.
+    About(crate::about::Event),
 }
 
 /// Where undo states are recorded:
@@ -412,8 +808,8 @@ impl UndoGate {
     /// gesture's first change, extended by the later ones (a host change between them is in
     /// neither snapshot pair, so it is not recorded). A wheel notch that joins the open burst
     /// ([`OpenNotch::joins`]) extends the burst's state instead of pushing. With nothing open the
-    /// gesture is over.
-    fn record(&mut self, eq: &mut EqState, before: &EqSnapshot) {
+    /// gesture is over ([`UndoGate::finish`]); returns whether it ended here with its state kept.
+    fn record(&mut self, eq: &mut EqState, before: &EqSnapshot) -> bool {
         if self.pushed {
             eq.undo.extend_last(before, &eq.snapshot);
         } else {
@@ -432,9 +828,7 @@ impl UndoGate {
         if self.pushed {
             eq.undo.past.last_mut().into_iter().for_each(solo_stays_off);
         }
-        if self.open.is_empty() {
-            self.finish(eq);
-        }
+        self.open.is_empty() && self.finish(eq)
     }
 
     /// Ends the gesture: its state is dropped if every parameter is back at its start value, and
@@ -452,7 +846,8 @@ impl UndoGate {
     // exception: a burst whose notches cancel bit for bit keeps its state (its Undo changes no
     // value and the host sees nothing). The same when the burst follows anything other than the
     // pointer's travel, as a burst starts at its first notch.
-    fn finish(&mut self, eq: &mut EqState) {
+    // Returns whether the gesture's state is kept (`false` when it pushed none).
+    fn finish(&mut self, eq: &mut EqState) -> bool {
         let mut kept = false;
         if self.pushed {
             let back = |e: &UndoEntry| e.is_back_in(&eq.snapshot);
@@ -474,6 +869,7 @@ impl UndoGate {
         }
         self.pushed = false;
         self.owner = None;
+        kept
     }
 
     /// Takes back the held ⏻ press's open gesture ([`Owner::Hold`], a press ending off the
@@ -522,24 +918,25 @@ impl UndoGate {
 
     /// A one-shot change (`change` edits the snapshot) as its own gesture: replayed through
     /// the backend, bracketed, with one undo state if anything changed. An open gesture is closed
-    /// first by the owner rule ([`UndoGate::stale_for`]).
+    /// first by the owner rule ([`UndoGate::stale_for`]). Returns whether it left an undo state
+    /// of its own (the newest one).
     fn change(
         &mut self,
         eq: &mut EqState,
         backend: &dyn ParamBackend,
         change: impl FnOnce(&mut EqState),
-    ) {
+    ) -> bool {
         let before = eq.snapshot.clone();
         change(eq);
         let touched = before.diff(&eq.snapshot);
         if touched.is_empty() {
-            return;
+            return false;
         }
         if self.stale_for(Owner::OneShot, &touched) {
             self.close(eq, backend);
         }
         apply_snapshot_through(backend, &before, &eq.snapshot);
-        self.record(eq, &before);
+        self.record(eq, &before)
     }
 
     /// A change (`change` edits the snapshot) made inside `owner`'s open gesture: replayed
@@ -555,7 +952,8 @@ impl UndoGate {
         change: impl FnOnce(&mut EqState),
     ) {
         if self.owner != Some(owner) || self.open.is_empty() {
-            return self.change(eq, backend, change);
+            self.change(eq, backend, change);
+            return;
         }
         let before = eq.snapshot.clone();
         change(eq);
@@ -569,17 +967,35 @@ impl UndoGate {
 
     /// Undo (`redo` false) or redo: any open gesture is closed first, then the state's
     /// parameters are sent to the host as one bracketed gesture, those already at their target
-    /// left out.
-    fn step(&mut self, eq: &mut EqState, backend: &dyn ParamBackend, redo: bool) {
+    /// left out. A preset load's state also sets the backend's (the session's) name: the one
+    /// from before the load on Undo, the loaded one on Redo ([`UndoEntry::name`]); that name is
+    /// returned for the bar (`None`: no load's state stepped; `Some(None)`: no name).
+    fn step(
+        &mut self,
+        eq: &mut EqState,
+        backend: &dyn ParamBackend,
+        redo: bool,
+    ) -> Option<Option<String>> {
         self.close(eq, backend);
         let sent = if redo {
             eq.step_forward()
         } else {
             eq.step_back()
+        }?;
+        apply_changes_through(backend, &sent);
+        let stepped = if redo {
+            eq.undo.past.last()
+        } else {
+            eq.undo.future.last()
         };
-        if let Some(sent) = sent {
-            apply_changes_through(backend, &sent);
-        }
+        let change = stepped.and_then(|e| e.name.as_ref())?;
+        let name = if redo {
+            Some(change.after.clone())
+        } else {
+            change.before.clone()
+        };
+        backend.set_preset_name(name.as_deref());
+        Some(name)
     }
 }
 
@@ -857,6 +1273,13 @@ pub struct SauceApp {
     box_edit: param_display::edit::Edit,
     /// The open typed-entry field.
     entry: Option<entry::Open>,
+    /// The open preset save field (never open beside [`Self::entry`]: opening it closes that
+    /// field, and while it is open its layer takes every press, so no value field opens).
+    save_field: Option<entry::save::Open>,
+    /// The save whose write the open save field's Enter started ([`Saves::push`]'s id): while
+    /// it runs the field stays open and takes no event; its result closes the field or shows
+    /// the field's message.
+    save_field_job: Option<u64>,
     /// Where parameter changes push their undo states.
     undo: UndoGate,
     /// The live spectra over the plugin's sample sources (module docs); `None` without them.
@@ -888,8 +1311,29 @@ pub struct SauceApp {
     /// The loaded preset's name as the bar shows it ([`preset::BUILT_IN`] while none is loaded);
     /// the backend keeps it across editor opens and in the session.
     preset_label: Arc<str>,
+    /// The listing the preset list shows: read from disk at its last opening (P-7, never
+    /// reused by a later opening), what its rows and their `Command::Preset` indexes read.
+    preset_list: Vec<preset::store::Entry>,
+    /// The default the marker named at the preset list's last opening
+    /// (`preset::Store::default_name`, read with [`Self::preset_list`]): its row carries the
+    /// `Default` tag while it is listed readable (`menus::presets::tagged_row`).
+    preset_default: Option<String>,
+    /// The last error a `Set as default` met (written to stderr once, not again while it
+    /// repeats; cleared by one that writes).
+    default_error: Option<PresetError>,
     /// The last store error a ‹ › step met (written to stderr once, not again while it repeats).
     pub(crate) preset_error: Option<PresetError>,
+    /// The last error a save met (written to stderr once, not again while it repeats; cleared by
+    /// a save that writes).
+    save_error: Option<PresetError>,
+    /// The saves whose writes run off the UI thread ([`Self::write_preset`],
+    /// [`Self::poll_saves`]).
+    saves: Saves,
+    /// The failure message under the preset name for an act outside the save field — a failed
+    /// load, `Save` or `Set as default`: set by the failed act, removed
+    /// by one that succeeds and by the next press or key ([`Message::DismissFailure`]). The save
+    /// field's message is the field's (`entry::save::Open::failure`).
+    failure: Option<crate::bar::message::Failure>,
     /// The newest slot transition the user made whose host writes are not yet known to be taken
     /// ([`Self::roll_back_unapplied_switch`]).
     sent_switch: Option<SentSwitch>,
@@ -913,6 +1357,13 @@ pub struct SauceApp {
     /// [`SauceApp::new`], [`Regions::REFERENCE`] from [`SauceApp::reference`]. Every layout it
     /// builds and every layer it shows reads it; it never changes.
     regions: &'static Regions,
+    /// The about view while it shows (`crate::about`): opened by the Help menu's
+    /// `About SauceEQ`, closed by Escape, focus loss or any press. Not a host parameter, not
+    /// undoable, not saved: a new instance opens without it.
+    about: Option<crate::about::Shown>,
+    /// What opens the about view's link ([`crate::about::SystemOpener`] unless
+    /// [`SauceApp::with_opener`]: tests record, scenes open nothing).
+    opener: Arc<dyn crate::about::UrlOpener>,
 }
 
 /// A slot transition (A/B, an Undo / Redo of a switch) whose bracketed set the host may still
@@ -962,7 +1413,7 @@ impl SauceApp {
         state.switches = backend.display_switches();
         let metering_seen = state.snapshot.output.metering;
         let mut app = Self {
-            backend,
+            backend: Arc::clone(&backend),
             state,
             generation,
             spike: None,
@@ -978,6 +1429,8 @@ impl SauceApp {
             solo: None,
             box_edit: param_display::edit::Edit::default(),
             entry: None,
+            save_field: None,
+            save_field_job: None,
             undo: UndoGate::default(),
             analyzer: None,
             analyzer_active: false,
@@ -993,12 +1446,20 @@ impl SauceApp {
             ),
             presets: None,
             preset_label: Arc::from(preset::BUILT_IN),
+            preset_list: Vec::new(),
+            preset_default: None,
+            default_error: None,
             preset_error: None,
+            save_error: None,
+            saves: Saves::new(backend.as_ref()),
+            failure: None,
             sent_switch: None,
             hover: crate::hoverpanel::Hover::default(),
             kept: crate::settings::KeptHolder::private(crate::settings::Kept::DEFAULT),
             scale: 1.0,
             regions,
+            about: None,
+            opener: Arc::new(crate::about::SystemOpener),
         };
         app.adopt_preset();
         // One take now, so peaks waiting in the slot show and its next
@@ -1013,6 +1474,20 @@ impl SauceApp {
     pub fn with_clipboard(mut self, clipboard: crate::clipboard::BandClipboard) -> Self {
         self.clipboard = clipboard;
         self
+    }
+
+    /// The app opening the about view's link through `opener` (tests: a recorder; scenes:
+    /// [`crate::about::NoOpener`]).
+    #[must_use]
+    pub fn with_opener(mut self, opener: Arc<dyn crate::about::UrlOpener>) -> Self {
+        self.opener = opener;
+        self
+    }
+
+    /// The about view while it shows (`crate::about`).
+    #[must_use]
+    pub fn about(&self) -> Option<crate::about::Shown> {
+        self.about
     }
 
     /// The app in colour mode `mode` (the render harness's mode parameter), on a
@@ -1350,10 +1825,12 @@ impl SauceApp {
     }
 
     /// Whether a per-frame tick is needed: the spike's placeholder, the live analyzer, the
-    /// output meter or the parameter display's fade.
+    /// output meter, the parameter display's fade, or a preset save's write in flight (each
+    /// tick looks for its result, [`Self::poll_saves`]).
     #[must_use]
     pub fn animating(&self) -> bool {
-        self.spike.as_ref().is_some_and(|s| s.analyzer_running)
+        self.saves.busy()
+            || self.spike.as_ref().is_some_and(|s| s.analyzer_running)
             || self.analyzer_active
             || self.meter_active
             || self.param_display.animating()
@@ -1407,6 +1884,7 @@ impl SauceApp {
                 self.tick_meter(now);
                 self.param_display.tick(now);
                 self.hover.tick(now);
+                self.poll_saves();
             }
             Message::Graph(GraphEvent::Press { band }) => {
                 let Some(spike) = self.spike.as_mut() else {
@@ -1583,6 +2061,13 @@ impl SauceApp {
             Message::PreviousPreset | Message::NextPreset => {
                 self.step_preset(message == Message::NextPreset);
             }
+            Message::SavePreset => {
+                if self.save_preset() == Saved::ToField {
+                    self.handle(Message::OpenSaveField);
+                }
+            }
+            Message::OpenSaveField => self.open_save_field(),
+            Message::SaveField(event) => self.on_save_field(&event),
             Message::SwitchSlot => self.switch_slot(),
             Message::CopySlot => self.copy_slot(),
             Message::HoverPanel(event) => self.hover.update(event),
@@ -1630,6 +2115,8 @@ impl SauceApp {
             Message::ContextMenu(event) => {
                 self.toggle_chosen_switch(event);
                 self.take_window_choice(event);
+                self.take_preset_choice(event);
+                self.take_about_choice(event);
                 let actions = self.context.on_event(&self.state, &self.clipboard, event);
                 let backend = self.backend.as_ref();
                 self.undo
@@ -1671,6 +2158,14 @@ impl SauceApp {
                 let target = context::Target::WindowSize(lists);
                 self.context.open(target, iced::Point::ORIGIN);
             }
+            Message::OpenPresets => self.open_presets(),
+            Message::DismissFailure => self.failure = None,
+            Message::About(event) => {
+                if event == crate::about::Event::OpenLink && self.about.is_some() {
+                    self.opener.open(crate::about::URL);
+                }
+                self.about = None;
+            }
         }
         // A knob gesture left open by a panel that hid mid-turn is closed, and so is a menu whose
         // panel hid or moved to another band. A held ⏻ press is taken back once the panel no
@@ -1685,6 +2180,10 @@ impl SauceApp {
         let stale = |o: &entry::Open| entry::stale(&self.state, o, self.window, self.regions);
         if self.entry.as_ref().is_some_and(stale) {
             self.entry = None;
+        }
+        // The save field closes untouched where the layout has no preset name to put it on.
+        if entry::save::rect(self.regions, self.window).is_none() {
+            self.save_field = None;
         }
         // The parameter display follows the hover any message may have changed.
         let used = |b| self.state.snapshot.band(b).used;
@@ -1744,6 +2243,160 @@ impl SauceApp {
         }
     }
 
+    /// The Help menu's `About SauceEQ` chosen by `event`: the about view opens at once, measured
+    /// now ([`crate::about::Shown::measure`]); every menu closes (the Help menu by its layer's
+    /// choice), an open analyzer or output panel stays (the view lies above them). An event of
+    /// another menu or of an opening already closed does nothing.
+    fn take_about_choice(&mut self, event: context::Event) {
+        let open = self.context.current();
+        let help = open.filter(|o| matches!(o.target, context::Target::Help(_)));
+        if let (Some(open), context::Event::Choose(serial, context::Command::About)) = (help, event)
+            && serial == open.serial
+        {
+            self.range_menu.close();
+            self.menus.close();
+            self.about = Some(crate::about::Shown::measure());
+        }
+    }
+
+    /// The preset list opens (P-1, P-7; `menus::presets`), as `?`'s menu does: one menu at a
+    /// time (the range drop-down and the shape / slope menu close, the right-click layer's other
+    /// menus give way), a held solo ended first; its listing read from disk now, on this (the UI)
+    /// thread, never kept from an earlier opening (without a store only the built-in preset
+    /// exists). The default the marker names is read with it (L-10's tag, P-37). A layout
+    /// without the list ([`menus::presets::has_list`]) opens nothing. An open list opens again
+    /// (a press on the name while it is open: closed and reopened, P-9).
+    fn open_presets(&mut self) {
+        if !menus::presets::has_list(self.regions) {
+            return;
+        }
+        let (entries, default) = match &self.presets {
+            Some(store) => (store.list().entries, store.default_name()),
+            None => (Vec::new(), None),
+        };
+        self.open_presets_on(entries, default);
+    }
+
+    /// [`Self::open_presets`] on the listing `entries` (the store's order: P-3) and the marker's
+    /// `default`, read by the caller.
+    pub(crate) fn open_presets_on(
+        &mut self,
+        entries: Vec<preset::store::Entry>,
+        default: Option<String>,
+    ) {
+        self.set_solo(None);
+        self.range_menu.close();
+        self.menus.close();
+        self.preset_list = entries;
+        self.preset_default = default;
+        self.context
+            .open(context::Target::Presets, iced::Point::ORIGIN);
+    }
+
+    /// A row of the open preset list chosen by `event` (P-12 – P-17, P-20, P-22): a preset row
+    /// loads that entry of the listing read at the opening through the load path ‹ › take
+    /// ([`Self::load_named`]: everything open closes, open presses end, any gesture is closed,
+    /// then one bracketed host gesture and one undo state, or the name only for the preset the
+    /// state already is; nothing while the host is behind; a file gone or broken since the
+    /// opening changes nothing and goes to stderr once); `Save` is the bar's `Save`
+    /// ([`Message::SavePreset`]), `Save as` the save field on the loaded name
+    /// ([`Message::OpenSaveField`]), `Set as default` the marker ([`Self::set_default_preset`]).
+    /// The list closes either way (the layer's choice; the load path's `close_for_command` too).
+    /// A greyed row publishes no choice (the layer's rule 2). An event of another menu or of an
+    /// opening already closed does nothing.
+    fn take_preset_choice(&mut self, event: context::Event) {
+        let open = self.context.current();
+        let list = open.filter(|o| o.target == context::Target::Presets);
+        let (Some(open), context::Event::Choose(serial, command)) = (list, event) else {
+            return;
+        };
+        if serial != open.serial {
+            return;
+        }
+        match command {
+            context::Command::Preset(index) => {
+                let entry = menus::presets::entry_of(&self.preset_list, index);
+                let name = entry
+                    .map_or(preset::BUILT_IN, |e| e.name.as_str())
+                    .to_owned();
+                self.load_named(&name);
+            }
+            context::Command::SavePreset => self.handle(Message::SavePreset),
+            context::Command::SaveAs => self.handle(Message::OpenSaveField),
+            context::Command::SetDefault => {
+                self.set_default_preset();
+            }
+            _ => {}
+        }
+    }
+
+    /// What the preset list shows ([`menus::presets::Listed`]): the listing and default read at
+    /// its last opening, the loaded name and whether it is dimmed.
+    #[must_use]
+    pub(crate) fn listed(&self) -> menus::presets::Listed<'_> {
+        menus::presets::Listed {
+            entries: &self.preset_list,
+            loaded: &self.preset_label,
+            dimmed: self.state.undo.differs_from_preset(),
+            default: self.preset_default.as_deref(),
+        }
+    }
+
+    /// `Set as default` (P-35 – P-37, review C9): the loaded preset becomes the one new
+    /// instances start from — the marker written to name it (through a temporary file renamed
+    /// over it, `preset::Store::set_default`); with `Flat` loaded the marker is removed; on the
+    /// preset the marker already names (its file there) nothing is written (no toggle). While
+    /// the name is dimmed nothing is done (P-36: the row is greyed; what is heard is not the
+    /// file), nor while the loaded preset's file is gone or does not read (P-35 rev. 1: the row
+    /// greyed as [`menus::presets::can_set_default`] over the listing read at the opening; here
+    /// the file is read again, so one gone since the opening writes nothing). No undo state, no parameter change, no host call; allowed while the host is
+    /// behind. A failed write changes nothing (the marker as it was) and goes to stderr once,
+    /// not again while the same error repeats.
+    // A failed write shows the failure message's text 15 under the name ([`Self::failure`]); one
+    // that writes removes it.
+    pub(crate) fn set_default_preset(&mut self) -> Defaulted {
+        if self.state.undo.differs_from_preset() {
+            return Defaulted::Dimmed;
+        }
+        let label = Arc::clone(&self.preset_label);
+        let flat = *label == *preset::BUILT_IN;
+        let written = match &self.presets {
+            Some(store) if flat => store.set_default(None).map(|()| Defaulted::Cleared),
+            Some(store) if store.load(&label).is_err() => return Defaulted::NoFile,
+            Some(store) if store.default_name().as_deref() == Some(&*label) => {
+                Ok(Defaulted::Unchanged)
+            }
+            Some(store) => store.set_default(Some(&label)).map(|()| Defaulted::Set),
+            None => Err(PresetError::Io(
+                std::io::ErrorKind::NotFound,
+                "no preset folder".to_owned(),
+            )),
+        };
+        match written {
+            Ok(done) => {
+                self.default_error = None;
+                self.failure = None;
+                done
+            }
+            Err(e) => {
+                let reported = self.default_error.as_ref() != Some(&e);
+                if reported {
+                    eprintln!("sauceeq: preset \"{label}\" not set as default: {e}");
+                }
+                self.default_error = Some(e);
+                self.failure = Some(crate::bar::message::Failure::DefaultFailed);
+                Defaulted::Failed { reported }
+            }
+        }
+    }
+
+    /// The listing the preset list shows (read at its last opening).
+    #[cfg(test)]
+    #[must_use]
+    pub fn preset_list(&self) -> &[preset::store::Entry] {
+        &self.preset_list
+    }
+
     /// Undo (`redo` false) or Redo, as the bar's arrows: everything open closed first
     /// ([`Self::close_for_command`]), then one history step; then the A/B pair stored, as the
     /// step may have been a switch's (the step does not say). A step that is a switch's
@@ -1770,7 +2423,9 @@ impl SauceApp {
             return;
         }
         let before = self.backend.newest_set();
-        self.undo.step(&mut self.state, self.backend.as_ref(), redo);
+        if let Some(name) = self.undo.step(&mut self.state, self.backend.as_ref(), redo) {
+            self.show_preset_name(name.as_deref());
+        }
         self.backend.set_ab_slots(&self.state.ab);
         if switch {
             self.remember_switch(before, !redo);
@@ -1778,11 +2433,11 @@ impl SauceApp {
     }
 
     /// The one closing path before a command that rewrites the state: an Undo / Redo step (a
-    /// switch's too), A/B, Copy and a preset load. The range
-    /// drop-down, the right-click and Help menus, the shape / slope menu and the typed field
-    /// close; every press left open ends ([`Self::end_open_presses`]); then any gesture still
-    /// open is closed (`end_edit` for each of its parameters: a lost release of the bar's
-    /// output-gain drag too, whose later values [`Self::on_bar_output`] then drops). So the old
+    /// switch's too), A/B, Copy and a preset load. The range drop-down, the right-click and
+    /// Help menus, the shape / slope menu, the typed field and the save field close; every press
+    /// left open ends ([`Self::end_open_presses`]); then any gesture still open is closed
+    /// (`end_edit` for each of its parameters: a lost release of the bar's output-gain drag too,
+    /// whose later values [`Self::on_bar_output`] then drops). So the old
     /// gesture's end comes before the command's first write, and its owner sends nothing after.
     // Undo / Redo close the right-click menu too. The shape /
     // slope menu and a typed field cannot be open when the bar's arrows or a key reach a step
@@ -1792,6 +2447,7 @@ impl SauceApp {
         self.context.close();
         self.menus.close();
         self.entry = None;
+        self.save_field = None;
         self.end_open_presses();
         self.undo.close(&mut self.state, self.backend.as_ref());
     }
@@ -1851,10 +2507,14 @@ impl SauceApp {
     /// as every later transition replaces the kept one ([`Self::remember_switch`]) and nothing
     /// else adds a switch entry or takes the kept one out but the limit (it would take 100 edits
     /// on top within the outcome's ≈ 150 – 300 ms) or, after an Undo of a switch, a new edit,
-    /// which clears the redo history: no rollback then. A Copy or a preset load cannot sit above
-    /// it: until the poll that resolves the set Ignored at least one of its writes awaits the
-    /// host, so [`Self::host_behind`] refuses both (and every other transition) up to that poll,
-    /// whose `HostChanged` runs this first.
+    /// which clears the redo history: no rollback then. A Copy or a new preset load cannot be
+    /// made on top of it: until the poll that resolves the set Ignored at least one of its
+    /// writes awaits the host, so [`Self::host_behind`] refuses both (and every other
+    /// transition) up to that poll, whose `HostChanged` runs this first. A load's state can
+    /// still sit above it in the redo history: load, switch, Undo of the switch, Undo of the
+    /// load (a load's step is not held back). The rollback then redoes the load and the switch,
+    /// and the bar shows the name the last load step brought back (the newest on Redo, the
+    /// oldest on Undo).
     ///
     /// The closing path runs with no user input, as for any command that rewrites the state:
     /// an open menu or range drop-down closes, a typed field closes and its typed text is lost, a
@@ -1897,8 +2557,12 @@ impl SauceApp {
             return;
         };
         let backend = self.backend.as_ref();
+        let mut named = None;
         for _ in 0..=above {
-            self.undo.step(&mut self.state, backend, sent.back_is_redo);
+            named = (self.undo.step(&mut self.state, backend, sent.back_is_redo)).or(named);
+        }
+        if let Some(name) = named {
+            self.show_preset_name(name.as_deref());
         }
         self.backend.set_ab_slots(&self.state.ab);
     }
@@ -1938,17 +2602,29 @@ impl SauceApp {
     /// its host gesture is closed before the command's own and the later release sends nothing.
     /// None of them changes the selection.
     fn end_open_presses(&mut self) {
+        self.end_presses(true);
+    }
+
+    /// [`Self::end_open_presses`], with a held ⏻ taken back (`take_back`) or only dropped: its
+    /// release then sends nothing, its gesture stays open for the caller's `UndoGate::close`,
+    /// which ends it and keeps the values the host holds (a restored session's).
+    fn end_presses(&mut self, take_back: bool) {
         let end = graph::interaction::end_lost(&mut self.interaction);
         self.undo
             .apply(Owner::Display, &end, &mut self.state, self.backend.as_ref());
         self.panel = panel::Gesture::default();
-        self.cancel_bypass(false);
+        if take_back {
+            self.cancel_bypass(false);
+        } else {
+            self.bypass = panel::buttons::BypassHold::default();
+        }
         self.set_solo(None);
         self.close_box_edit();
     }
 
     /// Whether a layer owns the keyboard, so the shortcuts do nothing and that layer's own keys
-    /// work: the range drop-down, a shape / slope menu or a typed-entry field open. The display
+    /// work: the range drop-down, a shape / slope menu, a typed-entry field or the save field
+    /// open. The display
     /// delivers every shortcut those layers let through (they take only the keys they use), so
     /// this is the one gate.
     #[must_use]
@@ -1957,6 +2633,8 @@ impl SauceApp {
             || self.menus.kind().is_some()
             || self.context.is_open()
             || self.entry.is_some()
+            || self.save_field.is_some()
+            || self.about.is_some()
     }
 
     /// A shortcut, each the button it mirrors: Undo / Redo the
@@ -2331,6 +3009,7 @@ impl SauceApp {
             regions,
             &self.clipboard,
             display_held,
+            self.listed(),
             shown_box,
         );
         // A box over the band controls lies above the menus' shields and below both menu layers,
@@ -2344,10 +3023,24 @@ impl SauceApp {
             cells,
             param_display::box_open(shown_box.as_ref(), self.context, &self.menus),
         );
-        // The typed-entry layer above every other one (`crate::entry::layer`).
-        let entry = entry::layer::view(&self.state, regions, self.entry.as_ref());
+        // The typed-entry layer above every other one (`crate::entry::layer`): the save field
+        // while it is open (no value field is then), else a value field or nothing.
+        let entry = match &self.save_field {
+            Some(open) => entry::save::view(regions, open),
+            None => entry::layer::view(&self.state, regions, self.entry.as_ref()),
+        };
         // The hover panels above the bars, below the lists, menus and the entry field.
         let hover = crate::hoverpanel::layer::view(&self.hover, regions);
+        let message = crate::bar::message::view(self.message_layer());
+        // The about view (L22) above every other layer, the help hint included; its
+        // shield beside the menus' two, under the band controls (`crate::about`).
+        let (about, about_passed) =
+            crate::about::view(self.about, &self.state, regions, shown_box, self.scale);
+        let about_shield = menus::help::about_shield(&self.state, regions, shown_box, about_passed);
+        // The draw order, bottom first: … the bars, the open panel (the
+        // drawers), the lists and menus (L19), the failure message (L19b), the typed field, then
+        // the about view (L22). The value tooltip (L20) and the help hint (L21) are not in this
+        // stack yet; each goes above the failure message and under the about view.
         let mut layers = vec![
             graph,
             shield,
@@ -2358,16 +3051,52 @@ impl SauceApp {
             range,
             context,
             menus,
+            message,
             entry,
+            about,
         ];
         layers.insert(
             param_display::stack_index(regions.hover_box.layer),
             param_display,
         );
+        // Just above the menus' two shields: under the band controls, which follow them.
+        let shields_end = match regions.hover_box.layer {
+            crate::regions::BoxLayer::UnderBandControls => 4,
+            crate::regions::BoxLayer::OverBandControls => 3,
+        };
+        layers.insert(shields_end, about_shield);
         Stack::with_children(layers)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+
+    /// The failure message's layer (`bar::message`, L19b): the save field's message while it is
+    /// open, else the app's (a failed load, `Save` or `Set as default`, gone at the next press or
+    /// key); the shown drawers; the open preset list (its greyed rows' reasons).
+    pub(crate) fn message_layer(&self) -> crate::bar::message::Layer<'_> {
+        use crate::bar::message::{Layer, Named};
+        use crate::hoverpanel::Which;
+        let named = match &self.save_field {
+            Some(open) => open.failure().map(|failure| Named {
+                failure,
+                goes_on_input: false,
+            }),
+            None => self.failure.map(|failure| Named {
+                failure,
+                goes_on_input: true,
+            }),
+        };
+        let panels = self.hover.panels();
+        let drawers = [Which::Analyzer, Which::Output].map(|w| panels.shown(w).is_some());
+        let list = self.context.current().map(|open| (open, self.listed()));
+        Layer::new(self.regions, named, drawers, list)
+    }
+
+    /// The failure message under the preset name for an act outside the save field.
+    #[must_use]
+    pub fn failure(&self) -> Option<crate::bar::message::Failure> {
+        self.failure
     }
 
     /// The band controls' fade value, the opacity the whole block is drawn at: 1 while a band is
@@ -2516,8 +3245,16 @@ impl SauceApp {
         crate::bar::BarLook {
             panel: panel.find(|&w| panels.sticky(w)),
             freeze: self.state.snapshot.analyzer.freeze,
+            sources: crate::bar::Sources::of(&self.state.snapshot.analyzer),
             // The layers that consume a press outside them.
-            covered: self.menus.open().is_some() || self.entry.is_some(),
+            covered: self.menus.open().is_some()
+                || self.entry.is_some()
+                || self.save_field.is_some(),
+            save_open: self.save_field.is_some(),
+            presets_open: self
+                .context
+                .current()
+                .is_some_and(|o| o.target == context::Target::Presets),
             // The grip's own list only, never the `?` path's size list (`Target::Help`), and
             // never keyed on the opener.
             grip_open: self
@@ -2561,14 +3298,32 @@ impl SauceApp {
     /// named preset only if it still loads and the state holds it ([`Preset::is_in`]), the
     /// built-in one if the state is the empty EQ. With no name the state the editor opened on
     /// counts as the preset's, as before presets existed (the bar draws as it did). The history
-    /// position is marked accordingly ([`crate::model::UndoStack::mark_preset`]).
+    /// position is marked accordingly ([`crate::model::UndoStack::mark_preset`]), after every
+    /// press left open ends and any gesture still open is closed (a session restored while a
+    /// knob is held), so the mark never lands on an open gesture's state. A held ⏻ is ended,
+    /// not taken back: nothing is written, the restored values stay (its state is kept, or
+    /// dropped when the restore put the values back). Every mark the history keeps is
+    /// forgotten ([`crate::model::UndoStack::forget_marks`]): Undo or Redo of a load made before
+    /// the restore shows its name dimmed. A new load generation ([`Self::show_preset_name`]): a
+    /// save still in flight no longer names the bar or the session.
     pub(crate) fn adopt_preset(&mut self) {
+        self.end_presses(false);
+        self.undo.close(&mut self.state, self.backend.as_ref());
         let name = self.backend.preset_name();
-        self.preset_label = Arc::from(name.as_deref().unwrap_or(preset::BUILT_IN));
+        self.show_preset_name(name.as_deref());
+        // The tone from the file as a save in flight leaves it (`load_named`); in the new
+        // generation, so that save names nothing.
+        if name
+            .as_deref()
+            .is_some_and(|name| self.saves.may_write(name))
+        {
+            self.settle_saves();
+        }
         let here = name.is_none_or(|name| {
             (self.stored_preset(&name)).is_ok_and(|p| p.is_in(&self.state.snapshot))
         });
         self.state.undo.mark_preset(here);
+        self.state.undo.forget_marks();
     }
 
     /// The preset `name` from the store; without a store only the built-in one exists.
@@ -2580,24 +3335,18 @@ impl SauceApp {
         }
     }
 
-    /// ‹ (`forward` false) or ›: loads the previous / next entry of
-    /// the store's list relative to the loaded name, wrapping at the ends; with a name no longer
-    /// listed › loads the first entry and ‹ the last ([`Self::load_named`]). The list reads every
-    /// preset file, on this (the UI) thread.
+    /// ‹ (`forward` false) or ›: loads the previous / next preset of the store's list relative
+    /// to the loaded name, wrapping at the ends ([`Self::load_named`]). A greyed entry (a file
+    /// that does not read) is skipped (P-8): stepping never lands on one; a loaded name that is
+    /// now greyed steps from its place in the list. With a name no longer listed › loads the
+    /// first entry and ‹ the last. The list reads every preset file, on this (the UI) thread.
     fn step_preset(&mut self, forward: bool) {
-        let names = match &self.presets {
-            Some(store) => store.list().names,
-            None => vec![preset::BUILT_IN.to_owned()],
+        let entries = match &self.presets {
+            Some(store) => store.list().entries,
+            None => Vec::new(),
         };
-        let last = names.len() - 1;
-        let at = names.iter().position(|n| **n == *self.preset_label);
-        let next = match (at, forward) {
-            (Some(i), true) if i < last => i + 1,
-            (Some(_) | None, true) => 0,
-            (Some(0) | None, false) => last,
-            (Some(i), false) => i - 1,
-        };
-        self.load_named(&names[next]);
+        let name = menus::presets::step_target(&entries, &self.preset_label, forward).to_owned();
+        self.load_named(&name);
     }
 
     /// Loads the preset `name` from the store ([`Self::load_preset`]). A store error (the file
@@ -2609,9 +3358,16 @@ impl SauceApp {
         if self.host_behind() {
             return;
         }
+        // A load of the preset a save still writes reads the file as that save leaves it (as
+        // when saves ran on the click): the saved state, its name at the normal tone over what
+        // the file holds. Only such a load, clicked during that write, waits for it.
+        if self.saves.may_write(name) {
+            self.settle_saves();
+        }
         match self.stored_preset(name) {
             Ok(loaded) => {
                 self.preset_error = None;
+                self.failure = None;
                 self.load_preset(name, &loaded);
             }
             Err(e) => {
@@ -2619,32 +3375,250 @@ impl SauceApp {
                     eprintln!("sauceeq: preset \"{name}\" not loaded: {e}");
                 }
                 self.preset_error = Some(e);
+                self.failure = Some(crate::bar::message::Failure::LoadFailed);
             }
         }
+    }
+
+    /// [`Self::load_preset`] of `loaded` as `name`, a preset not read from the store: the scenes'
+    /// way to show a loaded preset without files.
+    pub(crate) fn load_preset_as(&mut self, name: &str, loaded: &Preset) {
+        self.load_preset(name, loaded);
     }
 
     /// Loads `loaded` as `name`: the open menus and typed field close,
     /// every press left open ends as before a key command ([`Self::end_open_presses`]: a held 🎧
     /// ended, the display's press ended as on a leave, a held ⏻ taken back) and any gesture
-    /// still open is closed; then [`Preset::apply`] through [`UndoGate::change`]: one bracketed
-    /// host gesture over every changed parameter and one undo state; then nothing is selected or
-    /// hovered, so the panel hides. A preset the state already holds changes nothing and records
-    /// no state. Either way the name becomes the loaded one and the position the preset's.
+    /// still open is closed — also when the preset already is the state, so the mark never lands
+    /// on an open gesture's state; then, if the state (after that closing) is not the preset's,
+    /// [`Preset::apply`] through [`UndoGate::change`]: one bracketed host gesture over every
+    /// changed parameter and one undo state, which carries the name change
+    /// ([`crate::model::UndoStack::mark_load`]: Undo brings back the name and its tone from
+    /// before, Redo the loaded name); then nothing is selected or hovered, so the panel hides. A
+    /// preset the state already holds changes nothing and records no state. Either way the name
+    /// becomes the loaded one and the position the preset's.
     // A load writes the live slot only (the other one and the letter stay), and the name is one
     // for both slots.
     fn load_preset(&mut self, name: &str, loaded: &Preset) {
+        self.close_for_command();
+        let before = self.backend.preset_name();
+        let mut recorded = false;
         if !loaded.is_in(&self.state.snapshot) {
-            self.close_for_command();
             let backend = self.backend.as_ref();
-            self.undo.change(&mut self.state, backend, |eq| {
+            recorded = self.undo.change(&mut self.state, backend, |eq| {
                 loaded.apply(&mut eq.snapshot);
             });
             self.state.clear_selection();
             self.state.hover = None;
         }
+        if recorded {
+            self.state.undo.mark_load(before, name);
+        } else {
+            self.state.undo.mark_preset(true);
+        }
         self.backend.set_preset_name(Some(name));
-        self.preset_label = Arc::from(name);
-        self.state.undo.mark_preset(true);
+        self.show_preset_name(Some(name));
+    }
+
+    /// `Save`: the live slot's state written over the loaded preset
+    /// ([`preset::Store::save_under`]), also when its file is gone (written again under that
+    /// name) and with no question. First every open gesture and press is closed
+    /// ([`Self::close_for_command`]), so the state written and marked is never an open gesture's.
+    /// On the write: the position is marked as the preset's with the name the store wrote under
+    /// ([`UndoStack::mark_saved`]: a name equal ignoring case is the file's spelling, never the
+    /// loaded string), the bar shows that name at the normal tone and the backend's (the
+    /// session's) name becomes it. No undo state, no parameter change, no host call. Allowed while
+    /// the host is behind ([`Self::host_behind`]): it reads the UI's snapshot and sends nothing.
+    ///
+    /// `Flat` loaded, or a loaded name [`preset::store::valid_name`] refuses (a hand-made file's,
+    /// listed under the wider rule) → [`Saved::ToField`], nothing done (the caller opens the save
+    /// field). A failed write changes nothing — mark, name and tone stay — and goes to
+    /// stderr once, not again while the same error repeats ([`Saved::Failed`]).
+    ///
+    /// The write runs off the UI thread ([`Self::write_preset`]): this returns
+    /// [`Saved::Queued`], and the mark, the name or the failure's message follow when the write
+    /// returns ([`Self::poll_saves`]). The name is taken when the write starts, not at the
+    /// click: behind a `Save as` still in flight, the name it wrote (as the bar would show it);
+    /// never a name loaded since the click (then the name shown at the click).
+    pub(crate) fn save_preset(&mut self) -> Saved {
+        let label = Arc::clone(&self.preset_label);
+        let Ok(name) = preset::store::valid_name(&label) else {
+            return Saved::ToField;
+        };
+        self.write_preset(SaveName::Loaded(name.to_owned()));
+        Saved::Queued
+    }
+
+    /// The one write path of `Save` and the save field: everything open closed
+    /// ([`Self::close_for_command`], the save field too), then the live slot's state taken and
+    /// that state's history position pinned ([`UndoStack::pin`]), and the write handed to the
+    /// save worker ([`Saves`]: behind any write still in flight), so the UI thread never waits on
+    /// the disk. Its result is applied when it returns ([`Self::apply_saved`]). Returns the
+    /// save's id.
+    fn write_preset(&mut self, name: SaveName) -> u64 {
+        self.close_for_command();
+        let preset = Preset::of(&self.state.snapshot);
+        let pin = self.state.undo.pin();
+        self.saves.push(name, preset, pin, self.presets.as_ref())
+    }
+
+    /// Applies the result of every save write that has returned, oldest first
+    /// ([`Self::apply_saved`]); the frame ticks call it while a save is pending. Returns what
+    /// each write did.
+    pub(crate) fn poll_saves(&mut self) -> Vec<Saved> {
+        self.drain_saves(false)
+    }
+
+    /// Waits for every queued save's write and applies each result in click order
+    /// ([`Self::poll_saves`], waiting at most [`SAVE_WAIT`] for each): the tests and the scene
+    /// steps, which have no frame ticks.
+    pub(crate) fn settle_saves(&mut self) -> Vec<Saved> {
+        self.drain_saves(true)
+    }
+
+    fn drain_saves(&mut self, wait: bool) -> Vec<Saved> {
+        let mut done = Vec::new();
+        // Each turn applies one write or ends; a write is queued only by a click.
+        while let Some(returned) = self.saves.take(wait) {
+            done.push(self.apply_saved(returned));
+        }
+        done
+    }
+
+    /// A save's write returned. Its click's load generation still current ([`Saves`]: no load,
+    /// ‹ ›, name-bringing Undo / Redo or restored session since): written, the state at the
+    /// click is marked as the preset's under the name the store wrote under
+    /// ([`UndoStack::mark_saved_at`] on the click's pin, so a change made during the write leaves
+    /// the name dimmed), the bar shows that name and the backend's (the session's) name becomes
+    /// it; the bar's failure message goes. In another generation the file is written and nothing
+    /// else changes (no mark, the loaded name and the session's name kept). The save field whose
+    /// Enter started the write closes on a written one. Failed: nothing changes — mark, name and
+    /// tone stay — the error goes to stderr once, not again while it repeats, and its message
+    /// shows in the save field whose Enter started it, still open, its text wholly selected;
+    /// else under the name (not beside another save field, nor after a load since the click).
+    fn apply_saved(&mut self, done: SaveDone) -> Saved {
+        let current = done.generation == self.saves.generation;
+        let field = self.save_field_job == Some(done.id);
+        if field {
+            self.save_field_job = None;
+        }
+        let field = field && self.save_field.is_some();
+        match done.written {
+            Ok(written) => {
+                self.save_error = None;
+                if current {
+                    self.state.undo.mark_saved_at(&written, done.pin);
+                    self.backend.set_preset_name(Some(&written));
+                    // Not `show_preset_name`: a save's own result keeps the load generation.
+                    self.preset_label = Arc::from(written.as_str());
+                    if !done.typed {
+                        self.failure = None;
+                    }
+                } else {
+                    self.state.undo.unpin(done.pin);
+                }
+                if field {
+                    self.save_field = None;
+                }
+                Saved::Written(written)
+            }
+            Err(e) => {
+                self.state.undo.unpin(done.pin);
+                let reported = self.save_error.as_ref() != Some(&e);
+                if reported {
+                    eprintln!("sauceeq: preset \"{}\" not saved: {e}", done.name);
+                }
+                self.save_error = Some(e);
+                let failed = crate::bar::message::Failure::SaveFailed;
+                match self.save_field.as_mut() {
+                    // The field's message (L-5 – L-7 (a)): text 10 under the field, still
+                    // open, its text wholly selected.
+                    Some(open) if field => {
+                        open.reselect();
+                        open.fail(failed);
+                    }
+                    // Outside the field the message is the app's (L-5 – L-7 (b)): text 10
+                    // under the name — never beside a save field opened since the click.
+                    None if current => self.failure = Some(failed),
+                    _ => {}
+                }
+                Saved::Failed { reported }
+            }
+        }
+    }
+
+    /// Puts `writer` in place of [`preset::Store::save_under`] as the save worker's write.
+    #[cfg(test)]
+    pub(crate) fn set_preset_writer(&mut self, writer: PresetWriter) {
+        self.saves.writer = writer;
+    }
+
+    /// Puts `port` in place of the backend's [`ParamBackend::preset_name_port`] as the save
+    /// worker's name handle (before a save is queued).
+    #[cfg(test)]
+    pub(crate) fn set_preset_name_port(&mut self, port: Arc<dyn PresetNamePort>) {
+        self.saves.port = port;
+    }
+
+    /// Opens the save field (P-22, P-23): first everything open closes and every press or
+    /// gesture left open ends ([`Self::close_for_command`], as `Save` does before it writes);
+    /// then the field opens in the preset name's rectangle on the loaded preset's name, wholly
+    /// selected, or empty with the caret at the start while `Flat` is loaded. A field already
+    /// open opens again from the start.
+    fn open_save_field(&mut self) {
+        self.close_for_command();
+        // A message outside the field never shows beside it (its press or key removed it already).
+        self.failure = None;
+        let flat = *self.preset_label == *preset::BUILT_IN;
+        let loaded = (!flat).then_some(&*self.preset_label);
+        self.save_field = Some(entry::save::Open::new(loaded));
+        self.save_field_job = None;
+    }
+
+    /// The save field's events (`entry::save::handle`): typing kept, Escape and a click-away
+    /// close it with nothing written; Enter on a name the save takes writes through
+    /// [`Self::write_preset`] (the one path `Save` uses: no undo state, no host call, allowed
+    /// while the host is behind) and keeps the field open, its text wholly selected, taking no
+    /// event until the write returns ([`Self::apply_saved`]: closed on a written one, its
+    /// message shown on a failed one); a refused name keeps it open with the typed text wholly
+    /// selected, nothing written or marked (P-25, P-30).
+    fn on_save_field(&mut self, event: &entry::save::Event) {
+        if self.save_field_job.is_some() {
+            return;
+        }
+        let Some(open) = self.save_field.as_mut() else {
+            return;
+        };
+        match entry::save::handle(open, event) {
+            entry::save::Then::Stay => {}
+            entry::save::Then::Close => self.save_field = None,
+            entry::save::Then::Save(name) => {
+                // `write_preset` closes everything open, this field too: it stays open (the
+                // same field, its text selected again) while its write runs.
+                let field = self.save_field.take().map(|mut field| {
+                    field.reselect();
+                    field
+                });
+                let id = self.write_preset(SaveName::Typed(name));
+                self.save_field = field;
+                self.save_field_job = Some(id);
+            }
+        }
+    }
+
+    /// The open save field.
+    #[must_use]
+    pub fn save_field(&self) -> Option<&entry::save::Open> {
+        self.save_field.as_ref()
+    }
+
+    /// Shows `name` on the bar ([`preset::BUILT_IN`] for none) as a change of the loaded preset
+    /// (a load, an Undo / Redo bringing a name back): a new load generation ([`Saves`]), so a
+    /// save still in flight no longer names the bar or the session. Setting the backend's name
+    /// is the caller's.
+    fn show_preset_name(&mut self, name: Option<&str>) {
+        self.saves.generation += 1;
+        self.preset_label = Arc::from(name.unwrap_or(preset::BUILT_IN));
     }
 
     /// What the bars show of the output section: the snapshot's, so a host
@@ -2825,6 +3799,9 @@ mod meter_tests;
 
 #[cfg(test)]
 pub(crate) mod ab_confirm_tests;
+
+#[cfg(test)]
+mod preset_tests;
 
 /// Headless render of the spike scene through the harness primitives (feature
 /// `render`): proves the layered program draws under tiny-skia exactly as the

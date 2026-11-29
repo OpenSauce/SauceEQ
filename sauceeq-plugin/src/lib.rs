@@ -17,11 +17,14 @@
 
 use std::num::NonZeroU32;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, PoisonError};
 
+use nice_plug::params::internals::ParamPtr;
+use nice_plug::plugin::ParamValue;
 use nice_plug::prelude::*;
 use nice_plug_iced::iced::PollSubNotifier;
+use sauceeq_ui::preset::{BUILT_IN, Preset, Store};
 
 pub mod audio;
 mod backend;
@@ -31,6 +34,8 @@ pub mod meter;
 mod mono_tests;
 pub mod params;
 pub mod screen;
+#[cfg(test)]
+mod start_tests;
 pub mod window_editor;
 
 use window_editor::WindowModel;
@@ -169,10 +174,36 @@ impl SauceEq {
 }
 
 impl Default for SauceEq {
+    /// The host's way in (the wrapper's `new`, on the host's main thread): a new instance from
+    /// the user's default preset, if one is set and loads ([`SauceEq::starting_from`]).
     fn default() -> Self {
+        Self::starting_from(Store::user().as_ref())
+    }
+}
+
+impl SauceEq {
+    /// A new instance. Every parameter starts at its default (the empty EQ) with no preset name;
+    /// then, if `store` names a default preset other than the built-in one and that preset
+    /// loads, its sound parameters are set and its name taken — before anything is derived from
+    /// the parameters and before any host reads one. A default whose file is missing or does not
+    /// read leaves the empty EQ and no name, as no default does. The A/B pair is not touched: A
+    /// is the live state, B the empty EQ. Reads the marker and one preset file on the calling
+    /// thread (the host's main thread at construction); `None` reads nothing, as every test
+    /// does.
+    #[must_use]
+    pub fn starting_from(store: Option<&Store>) -> Self {
+        let mut params = SauceEqParams::default();
+        if let Some((name, preset)) = store.and_then(default_preset) {
+            backend::start_from(&params, &preset);
+            *params
+                .preset_name
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner) = Some(name);
+        }
         let notifier = PollSubNotifier::new();
-        let params = Arc::new(SauceEqParams::default());
-        // Settled at the parameter's default level (0 dB: unity).
+        let params = Arc::new(params);
+        // Settled at the starting output level: the parameter's default (0 dB, unity) unless a
+        // default preset set it.
         let output = OutputRamp::at_rate(
             output_gain_factor(params.output_gain.value()),
             DEFAULT_SAMPLE_RATE,
@@ -190,12 +221,67 @@ impl Default for SauceEq {
             wet: ramp_len(BYPASS_FADE_S, DEFAULT_SAMPLE_RATE),
             fade_len: ramp_len(BYPASS_FADE_S, DEFAULT_SAMPLE_RATE),
             output,
-            // `params::AUTO_GAIN_DEFAULT` is off and a new processor has no
-            // band: unity, settled.
+            // A new processor has no band: unity, settled, whatever the switch. With Auto Gain
+            // on (a default preset's), the wrapper's `reset` after `activate` evaluates the
+            // synced bands and settles the ramp there.
             auto_gain: AutoGain::new(DEFAULT_SAMPLE_RATE),
             dry: [[0.0; PASS]; MAX_CHANNELS],
         }
     }
+}
+
+/// The default preset of `store` and its name: `None` with no marker, a marker naming the
+/// built-in entry or a missing file, or a file that does not read (said on stderr).
+fn default_preset(store: &Store) -> Option<(String, Preset)> {
+    let name = store.default_name()?;
+    if name == BUILT_IN {
+        return None;
+    }
+    match store.load(&name) {
+        Ok(preset) => Some((name, preset)),
+        Err(error) => {
+            eprintln!(
+                "SauceEQ: the default preset {name:?} did not load ({error:?}); starting from {BUILT_IN}"
+            );
+            None
+        }
+    }
+}
+
+/// The persisted field holding the preset name (`SauceEqParams::preset_name`).
+const PRESET_FIELD: &str = "preset";
+/// That field's text for no name.
+const NO_PRESET: &str = "null";
+
+/// The value nice-plug's state serializer writes for the parameter behind `ptr` (nice-plug 0.4.2
+/// `wrapper/state.rs:48-74`): a float, an integer or a switch as its plain value, an enum as its
+/// stable id, else its index.
+///
+/// # Safety
+/// `ptr` must point to a live parameter.
+unsafe fn serialized_value(ptr: ParamPtr) -> ParamValue {
+    // SAFETY: the caller's contract.
+    unsafe {
+        match ptr {
+            ParamPtr::FloatParam(p) => ParamValue::F32((*p).unmodulated_plain_value()),
+            ParamPtr::IntParam(p) => ParamValue::I32((*p).unmodulated_plain_value()),
+            ParamPtr::BoolParam(p) => ParamValue::Bool((*p).unmodulated_plain_value()),
+            ParamPtr::EnumParam(p) => match (*p).unmodulated_plain_id() {
+                Some(id) => ParamValue::String(id.to_owned()),
+                None => ParamValue::I32((*p).unmodulated_plain_value()),
+            },
+        }
+    }
+}
+
+/// Whether nice-plug's restore sets a parameter serialized as `default` from `stored`: the same
+/// variant, or for an enum its index as well as its id (`wrapper/state.rs:160-170`).
+fn same_kind(stored: &ParamValue, default: &ParamValue) -> bool {
+    use ParamValue::{Bool, F32, I32, String};
+    matches!(
+        (stored, default),
+        (F32(_), F32(_)) | (I32(_), I32(_)) | (Bool(_), Bool(_)) | (String(_) | I32(_), String(_))
+    )
 }
 
 /// R, Auto Gain's rate limit in samples at `sample_rate`:
@@ -671,7 +757,9 @@ impl Plugin for SauceEq {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
     /// Stereo in → stereo out, then mono in → mono out (the product's
-    /// "stereo and mono"). Stereo stays first: hosts take the first layout as the default. The
+    /// "stereo and mono"). Stereo stays first: hosts take the first layout as the default, and
+    /// Ardour caches that layout's bus width at load and masks every later request with it, so a
+    /// mono-first list would turn a stereo track's request into mono. The
     /// sidechain layout comes with its own task.
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
         AudioIOLayout {
@@ -702,35 +790,34 @@ impl Plugin for SauceEq {
         self.params.clone()
     }
 
-    /// A state saved before Depth, Phase Invert and Auto Gain were host
-    /// parameters has none of their ids; nice-plug leaves an absent id at its
-    /// current value, so a live instance loading it would keep a stale Gain
-    /// Scale or Phase Invert. Each absent id is filled with its default;
-    /// stored values are kept. Called
-    /// by nice-plug's state restore, inside its `permit_alloc` (nice-plug
-    /// 0.4.2 `wrapper/clap/wrapper.rs:1645-1650`, `wrapper/state.rs:141`),
-    /// where the "ui" field already allocates; never from `process`.
+    /// A session the host restores keeps its own state, never a new instance's starting one:
+    /// nice-plug sets only the ids present in the state and the persisted fields present, and
+    /// leaves the rest at their current values (a default preset's, in a new instance; a stale
+    /// one in a live instance). So every parameter id that is absent — a state saved by a
+    /// version that lacked it — or holds a value of a kind nice-plug skips gets its parameter
+    /// default, in the variant nice-plug's serializer writes for its kind; an absent preset name
+    /// gets `null` (none). Stored values are kept. The defaults come from a pure
+    /// `SauceEqParams::default()`: no file and no store is read, because nice-plug may call this
+    /// from `process` for a state the editor sends (nice-plug 0.4.2 `wrapper/clap/wrapper.rs:2287-2289`,
+    /// `:1645-1650`), inside its `permit_alloc`, where the persisted fields already allocate.
     fn filter_state(state: &mut PluginState) {
-        use nice_plug::plugin::ParamValue;
-        let defaults = [
-            (
-                params::GAIN_SCALE_ID,
-                ParamValue::F32(params::GAIN_SCALE_DEFAULT),
-            ),
-            (
-                params::PHASE_INVERT_ID,
-                ParamValue::Bool(params::PHASE_INVERT_DEFAULT),
-            ),
-            (
-                params::AUTO_GAIN_ID,
-                ParamValue::Bool(params::AUTO_GAIN_DEFAULT),
-            ),
-        ];
-        for (id, value) in defaults {
-            if !state.params.contains_key(id) {
-                state.params.insert(id.to_owned(), value);
+        let defaults = SauceEqParams::default();
+        for (id, ptr, _group) in defaults.param_map() {
+            // SAFETY: `ptr` points into `defaults`, which lives to the end of this function and
+            // is neither moved nor written meanwhile.
+            let default = unsafe { serialized_value(ptr) };
+            let fits = state
+                .params
+                .get(&id)
+                .is_some_and(|stored| same_kind(stored, &default));
+            if !fits {
+                state.params.insert(id, default);
             }
         }
+        state
+            .fields
+            .entry(PRESET_FIELD.to_owned())
+            .or_insert_with(|| NO_PRESET.to_owned());
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
@@ -913,7 +1000,7 @@ mod tests {
         edit(&mut params);
         SauceEq {
             params: Arc::new(params),
-            ..SauceEq::default()
+            ..SauceEq::starting_from(None)
         }
     }
 
@@ -971,7 +1058,7 @@ mod tests {
         assert_eq!(ramp_len(BYPASS_FADE_S, f32::NAN), 1);
         assert_eq!(output_ramp_len(0.0), 1);
         assert_eq!(output_ramp_len(f32::NAN), 1);
-        let fresh = SauceEq::default();
+        let fresh = SauceEq::starting_from(None);
         assert_eq!((fresh.wet, fresh.fade_len), (2400, 2400));
         assert_eq!(
             fresh.output,
@@ -1071,7 +1158,7 @@ mod tests {
     // step of x ≤ 1.99 takes N1 = 7199 again (l.688).
     #[test]
     fn ramp_reset_settles_and_keeps_the_rates_lengths() {
-        let mut plugin = SauceEq::default();
+        let mut plugin = SauceEq::starting_from(None);
         let rate = plugin.output;
         plugin.output.retarget(output_gain_factor(36.0));
         assert_eq!(plugin.output.len, 7174, "l.816");
@@ -1161,7 +1248,7 @@ mod tests {
     fn bell_plugin(db: f32, on: bool) -> SauceEq {
         let mut plugin = SauceEq {
             params: Arc::new(bell_params(db, on)),
-            ..SauceEq::default()
+            ..SauceEq::starting_from(None)
         };
         plugin.reset();
         plugin
@@ -1295,18 +1382,19 @@ mod tests {
         }
     }
 
-    // An old-format state (no
-    // gain_scale / phase_invert / auto_gain) gains the three at their
-    // defaults — so loading it into a live instance resets them — and a
-    // current state keeps its stored values.
+    // An old-format state (no gain_scale / phase_invert / auto_gain, and no
+    // other id but two) gains every absent id at its default — so loading it
+    // into a live instance resets them — and stored values stay.
     #[test]
-    fn filter_state_fills_only_absent_output_params() {
+    fn filter_state_fills_absent_params_and_keeps_stored_values() {
         let mut old = state(&[
-            ("bypass", ParamValue::Bool(false)),
+            ("bypass", ParamValue::Bool(true)),
             ("band_gain_1", ParamValue::F32(4.0)),
         ]);
         <SauceEq as Plugin>::filter_state(&mut old);
-        assert_eq!(old.params.len(), 5);
+        assert_eq!(old.params.len(), 173);
+        assert!(matches!(old.params["bypass"], ParamValue::Bool(true)));
+        assert!(matches!(old.params["band_gain_2"], ParamValue::F32(v) if v == 0.0));
         assert!(matches!(old.params["gain_scale"], ParamValue::F32(v) if v == 1.0));
         assert!(matches!(
             old.params["phase_invert"],
@@ -1321,7 +1409,7 @@ mod tests {
             ("auto_gain", ParamValue::Bool(true)),
         ]);
         <SauceEq as Plugin>::filter_state(&mut current);
-        assert_eq!(current.params.len(), 3);
+        assert_eq!(current.params.len(), 173);
         assert!(matches!(current.params["gain_scale"], ParamValue::F32(v) if v == 0.5));
         assert!(matches!(
             current.params["phase_invert"],

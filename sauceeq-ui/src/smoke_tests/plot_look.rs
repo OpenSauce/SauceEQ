@@ -14,7 +14,7 @@ use crate::graph::draw::grid::line_pixel;
 #[test]
 fn the_post_tone_tops_at_the_gray_scale_row() {
     use crate::app::Message;
-    let (mut rig, _pre, post) = rig_with_analyzer();
+    let (mut rig, pre, post) = rig_with_analyzer();
     assert_eq!(
         rig.app.subscription().units(),
         1,
@@ -22,6 +22,8 @@ fn the_post_tone_tops_at_the_gray_scale_row() {
     );
     let before = rig.frame();
 
+    // The view takes pre and post in step (issue #4): the pre side carries silence.
+    pre.push(&[0.0; 4096]);
     post.push(&sine_48k(1000.0, -12.0, 4096));
     rig.app.update(Message::HostChanged);
     assert_eq!(

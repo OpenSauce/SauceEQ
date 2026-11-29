@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sauceeq_dsp::band::{BandParams, MAX_BANDS, Shape, Slope};
 
-use super::store::{DEFAULT_MARKER, config_base, user_dir, valid_name};
+use super::store::{DEFAULT_MARKER, config_base, temp_path, user_dir, valid_name};
 use super::{BUILT_IN, Preset, PresetError, Store, file};
 
 /// A fresh directory under the system temp dir holding a store at `<dir>/presets` (the marker
@@ -68,8 +68,9 @@ fn bits(p: &Preset) -> Vec<u64> {
     out
 }
 
-/// All 24 slots used: every shape, each with a legal slope (Brickwall on the cuts, fractional
-/// and end values elsewhere), extreme and awkward numbers.
+/// All 24 slots used: every shape, each with a legal slope (Brickwall where a shape allows it —
+/// none until its filter exists — fractional and end values elsewhere), extreme and awkward
+/// numbers.
 fn full_preset() -> Preset {
     let freqs = [
         10.0,
@@ -89,7 +90,6 @@ fn full_preset() -> Preset {
     let bands = std::array::from_fn(|i| {
         let shape = Shape::ALL[i % Shape::ALL.len()];
         let slope = match i % 4 {
-            0 if shape.allows_brickwall() => Slope::Brickwall,
             0 => Slope::DbPerOct(96.0),
             1 => Slope::DbPerOct(shape.min_slope()),
             2 => Slope::DbPerOct(shape.min_slope() + 7.7),
@@ -117,11 +117,13 @@ fn full_preset() -> Preset {
 fn a_preset_round_trips_bit_for_bit_in_every_field() {
     let full = full_preset();
     assert!(full.bands.iter().all(Option::is_some), "24 slots used");
+    // Every slope legal: no Brickwall until its filter exists (the word's write and read are in
+    // `the_written_text_is_pinned`).
     assert!(
         full.bands
             .iter()
             .flatten()
-            .any(|b| b.slope == Slope::Brickwall)
+            .all(|b| b.slope != Slope::Brickwall)
     );
     let shapes: Vec<Shape> = full.bands.iter().flatten().map(|b| b.shape).collect();
     assert!(Shape::ALL.iter().all(|s| shapes.contains(s)), "every shape");
@@ -193,7 +195,12 @@ fn the_written_text_is_pinned() {
 }
 "#;
     assert_eq!(file::write(&p), want);
-    assert_eq!(file::read(want), Ok(p));
+    // Read back, the Low Cut's Brickwall is 96 dB/oct until the brickwall filter exists.
+    let mut loaded = p.clone();
+    if let Some(cut) = loaded.bands[2].as_mut() {
+        cut.slope = Slope::DbPerOct(96.0);
+    }
+    assert_eq!(file::read(want), Ok(loaded));
 }
 
 #[test]
@@ -392,7 +399,7 @@ fn invalid_names_and_the_built_in_are_refused() {
         Ok(max.as_str()),
         "64 characters, not bytes"
     );
-    assert_eq!(valid_name("  Vocal: air  "), Ok("Vocal: air"));
+    assert_eq!(valid_name("  Vocal air  "), Ok("Vocal air"));
     for name in [BUILT_IN, "fLAT"] {
         assert_eq!(t.store.save(name, &p), Err(PresetError::BuiltIn));
         assert_eq!(t.store.delete(name), Err(PresetError::BuiltIn));
@@ -566,4 +573,583 @@ fn is_in_compares_at_the_hosts_storage_precision() {
     other.bands[2].solo = true;
     assert!(p.is_in(&other));
     assert_eq!(MAX_BANDS, p.bands.len());
+}
+
+// ---- The store's rules: the save name, unreadable files, the size cap, case, temp files, the
+// marker.
+
+/// The file names in `dir`, sorted.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .expect("dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The name a save takes: 1–64 characters after trimming, at most 200 bytes of UTF-8, none of
+/// `/ \ : * ? " < > |` or a control character, no leading `.`, no trailing `.` or space, not the
+/// built-in in any case, not a Windows device name with or without an extension. A refused name
+/// writes nothing.
+#[test]
+fn a_save_name_follows_one_portable_rule() {
+    let t = TempStore::new("save-rule");
+    let p = Preset::default();
+    let at_64_chars = "a".repeat(64);
+    let at_200_bytes = "😀".repeat(50);
+    let at_64_chars_128_bytes = "é".repeat(64);
+    for name in [
+        "Vocal air",
+        "a",
+        "  padded  ",
+        "a.b",
+        "x.json",
+        "Mix (2) [final] #3 & more",
+        "CONSOLE",
+        "COM10",
+        "LPT0",
+        "Console.CON",
+        "Flat 2",
+        at_64_chars.as_str(),
+        at_200_bytes.as_str(),
+        at_64_chars_128_bytes.as_str(),
+    ] {
+        assert_eq!(valid_name(name), Ok(name.trim()), "{name:?}");
+    }
+    let at_65_chars = "a".repeat(65);
+    let at_204_bytes = "😀".repeat(51);
+    let at_201_bytes = format!("{}a", "😀".repeat(50));
+    for name in [
+        "",
+        "   ",
+        at_65_chars.as_str(),
+        at_204_bytes.as_str(),
+        at_201_bytes.as_str(),
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a*b",
+        "a?b",
+        "a\"b",
+        "a<b",
+        "a>b",
+        "a|b",
+        "a\0b",
+        "a\u{7}b",
+        "a\u{9b}b",
+        ".hidden",
+        "ends.",
+        "ends...",
+        "CON",
+        "con",
+        "Prn",
+        "aux",
+        "NUL",
+        "nul.txt",
+        "COM1",
+        "com9",
+        "LPT1",
+        "lpt9.mix",
+        "CON.tar.gz",
+        "CON .txt",
+    ] {
+        assert_eq!(valid_name(name), Err(PresetError::InvalidName), "{name:?}");
+        assert_eq!(
+            t.store.save(name, &p),
+            Err(PresetError::InvalidName),
+            "{name:?}"
+        );
+    }
+    for name in ["Flat", "flat", " FLAT ", "fLaT"] {
+        assert_eq!(valid_name(name), Err(PresetError::BuiltIn), "{name:?}");
+        assert_eq!(t.store.save(name, &p), Err(PresetError::BuiltIn));
+    }
+    assert!(!t.store.dir().exists(), "nothing written");
+}
+
+/// `:` is refused on every OS by the save rule and the listing rule alike (on Windows
+/// `dir.join("C:x.json")` leaves the folder; `a:b` names an alternate data stream): a save gets
+/// the refused-character message, a load, delete or default under it is no preset, and no file
+/// is touched.
+#[test]
+fn a_colon_is_refused_by_the_save_rule_and_the_listing_rule() {
+    use super::store::{NameRule, listed_name, name_rule};
+    use crate::bar::message::Failure;
+
+    let t = TempStore::new("colon");
+    let p = Preset::default();
+    for name in ["C:x", "a:b", ":", "Mix: vocals", " C: "] {
+        assert_eq!(name_rule(name), Some(NameRule::ReservedChar), "{name:?}");
+        assert_eq!(
+            Failure::refused(name).text(),
+            "Not saved. No / \\ : * ? \" < > | in a name.",
+            "{name:?}"
+        );
+        assert_eq!(t.store.save(name, &p), Err(PresetError::InvalidName));
+        assert_eq!(listed_name(name), Err(PresetError::InvalidName), "{name:?}");
+        assert_eq!(
+            t.store.load(name),
+            Err(PresetError::InvalidName),
+            "{name:?}"
+        );
+        assert_eq!(t.store.delete(name), Err(PresetError::InvalidName));
+        assert_eq!(
+            t.store.set_default(Some(name)),
+            Err(PresetError::InvalidName)
+        );
+    }
+    assert!(!t.store.dir().exists(), "nothing written");
+}
+
+/// A file named with `:` (which only a non-Windows file system holds) is not listed, and a
+/// marker naming it gives no default.
+#[cfg(unix)]
+#[test]
+fn a_file_named_with_a_colon_is_not_a_preset() {
+    let t = TempStore::new("colon-file");
+    let text = file::write(&Preset::default());
+    t.put("Mix: vocals.json", &text);
+    t.put("Vocals.json", &text);
+    let marker = t.store.dir().with_file_name(DEFAULT_MARKER);
+    std::fs::write(marker, "Mix: vocals\n").expect("marker");
+    let listing = t.store.list();
+    assert_eq!(listing.names, [BUILT_IN, "Vocals"]);
+    assert_eq!(listing.entries.len(), 1, "{listing:?}");
+    assert_eq!(t.store.default_name(), None);
+}
+
+/// The Windows device names with a superscript digit — `COM¹ COM² COM³ LPT¹ LPT² LPT³`, any case,
+/// with or without an extension — get the device-name message, as `COM1` does; `COM⁴` and
+/// `COM¹¹` are no device names.
+#[test]
+fn superscript_com_and_lpt_are_device_names() {
+    use super::store::{NameRule, name_rule};
+    use crate::bar::message::Failure;
+
+    let t = TempStore::new("superscript");
+    let p = Preset::default();
+    for name in [
+        "COM\u{b9}",
+        "COM\u{b2}",
+        "COM\u{b3}",
+        "LPT\u{b9}",
+        "LPT\u{b2}",
+        "LPT\u{b3}",
+        "com\u{b9}",
+        "Lpt\u{b3}.mix",
+        "COM\u{b2} .txt",
+    ] {
+        assert_eq!(name_rule(name), Some(NameRule::DeviceName), "{name:?}");
+        assert_eq!(
+            Failure::refused(name).text(),
+            "Not saved. Windows keeps this name for itself.",
+            "{name:?}"
+        );
+        assert_eq!(valid_name(name), Err(PresetError::InvalidName), "{name:?}");
+        assert_eq!(t.store.save(name, &p), Err(PresetError::InvalidName));
+    }
+    assert!(!t.store.dir().exists(), "nothing written");
+    for name in ["COM\u{2074}", "COM\u{b9}\u{b9}", "COM\u{b9}1", "CO\u{b9}"] {
+        assert_eq!(name_rule(name), None, "{name:?}");
+    }
+}
+
+/// A file a hand made under the older, wider rule is still a preset: it is listed, loads, and
+/// can be the default. Only a name the older rule refuses (hidden, too long, with `:`) is not a
+/// preset.
+/// Unix only: Windows cannot hold the files this test makes.
+#[cfg(unix)]
+#[test]
+fn listing_and_loading_keep_names_the_save_rule_refuses() {
+    use super::store::listed_name;
+
+    let t = TempStore::new("old-names");
+    let p = Preset {
+        gain_db: -4.5,
+        ..Preset::default()
+    };
+    let text = file::write(&p);
+    let stems = ["Mix* vocals", "CON", "what?", "ends.", "a|b"];
+    for stem in stems {
+        t.put(&format!("{stem}.json"), &text);
+    }
+    let too_long = "x".repeat(65);
+    t.put(&format!("{too_long}.json"), &text);
+    t.put(".hidden.json", &text);
+    let listing = t.store.list();
+    assert_eq!(
+        listing.names,
+        [BUILT_IN, "a|b", "CON", "ends.", "Mix* vocals", "what?"]
+    );
+    assert_eq!(listing.entries.len(), 5, "{listing:?}");
+    for stem in stems {
+        assert_eq!(t.store.load(stem), Ok(p.clone()), "{stem:?}");
+        assert_eq!(listed_name(stem), Ok(stem));
+    }
+    t.store.set_default(Some("Mix* vocals")).expect("set");
+    assert_eq!(t.store.default_name().as_deref(), Some("Mix* vocals"));
+    assert_eq!(
+        t.store.load(&too_long),
+        Err(PresetError::InvalidName),
+        "65 characters: not a preset"
+    );
+    assert_eq!(listed_name(".hidden"), Err(PresetError::InvalidName));
+}
+
+/// A `.json` file with a name the list takes that does not read stands in the list in its
+/// place, greyed, with why; the readable names (what ‹ › step through) leave it out; reading
+/// never changes it. Directories, hidden files and other extensions are not entries.
+#[test]
+fn an_unreadable_preset_is_listed_greyed_in_its_place_with_its_reason() {
+    let t = TempStore::new("greyed");
+    let p = Preset::default();
+    for name in ["Alpha", "delta", "Golf"] {
+        t.store.save(name, &p).expect("save");
+    }
+    let broken = t.put("Bravo.json", "{ \"format\": 1, \"bands\": [");
+    let newer = t.put("charlie.json", "{ \"format\": 2 }");
+    let shape = t.put(
+        "Echo.json",
+        r#"{ "bands": [ { "band": 1, "shape": "wobble" } ] }"#,
+    );
+    let binary = t.put("foxtrot.json", "");
+    std::fs::write(&binary, [0xff, 0xfe, 0x00]).expect("bytes");
+    t.put("flat.json", &file::write(&p));
+    t.put("notes.txt", "{}");
+    t.put(".Hidden.json", "{");
+    std::fs::create_dir_all(t.store.dir().join("Folder.json")).expect("dir");
+    let listing = t.store.list();
+    assert_eq!(listing.names, [BUILT_IN, "Alpha", "delta", "Golf"]);
+    let entries: Vec<(&str, bool)> = listing
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.is_greyed()))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("Alpha", false),
+            ("Bravo", true),
+            ("charlie", true),
+            ("delta", false),
+            ("Echo", true),
+            ("flat", true),
+            ("foxtrot", true),
+            ("Golf", false),
+        ]
+    );
+    let reason = |name: &str| {
+        listing
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .and_then(|e| e.unreadable.clone())
+    };
+    assert!(matches!(reason("Bravo"), Some(PresetError::Parse(_))));
+    assert_eq!(reason("charlie"), Some(PresetError::Format(2)));
+    assert!(matches!(reason("Echo"), Some(PresetError::Parse(_))));
+    assert!(matches!(reason("foxtrot"), Some(PresetError::Parse(_))));
+    assert_eq!(reason("flat"), Some(PresetError::BuiltIn));
+    assert_eq!(reason("Alpha"), None);
+    let bytes = |p: &Path| std::fs::read(p).expect("still there");
+    assert_eq!(bytes(&broken), b"{ \"format\": 1, \"bands\": [");
+    assert_eq!(bytes(&newer), b"{ \"format\": 2 }");
+    assert_eq!(
+        bytes(&shape),
+        br#"{ "bands": [ { "band": 1, "shape": "wobble" } ] }"#
+    );
+    assert_eq!(bytes(&binary), [0xff, 0xfe, 0x00]);
+    assert!(
+        listing.skipped.iter().any(|(n, _)| n == "Folder"),
+        "{listing:?}"
+    );
+}
+
+/// A preset file over 64 KiB (65 536 bytes) is not read — the list, a pick and the default all
+/// go through the one load — and is listed greyed; one of exactly 65 536 bytes reads. The
+/// marker is read only up to 1 KiB (1 024 bytes); a longer one names no default.
+#[test]
+fn a_file_over_the_size_cap_is_not_read_and_is_listed_greyed() {
+    let t = TempStore::new("cap");
+    let p = Preset {
+        gain_db: 2.0,
+        ..Preset::default()
+    };
+    let text = file::write(&p);
+    let pad = |len: usize| format!("{text}{}", " ".repeat(len - text.len()));
+    let at_cap = t.put("At cap.json", &pad(65_536));
+    let over = t.put("Over cap.json", &pad(65_537));
+    assert_eq!(t.store.load("At cap"), Ok(p.clone()));
+    assert_eq!(t.store.load("Over cap"), Err(PresetError::TooLarge));
+    let listing = t.store.list();
+    assert_eq!(listing.names, [BUILT_IN, "At cap"]);
+    let greyed: Vec<_> = listing
+        .entries
+        .iter()
+        .filter(|e| e.is_greyed())
+        .map(|e| (e.name.as_str(), e.unreadable.clone()))
+        .collect();
+    assert_eq!(greyed, [("Over cap", Some(PresetError::TooLarge))]);
+    assert_eq!(std::fs::metadata(&over).expect("kept").len(), 65_537);
+    assert_eq!(std::fs::metadata(&at_cap).expect("kept").len(), 65_536);
+    // The marker.
+    let marker = t.store.dir().with_file_name(DEFAULT_MARKER);
+    let line = "At cap\n";
+    let marker_of = |len: usize| format!("{line}{}", " ".repeat(len - line.len()));
+    std::fs::write(&marker, marker_of(1_024)).expect("write");
+    assert_eq!(t.store.default_name().as_deref(), Some("At cap"));
+    std::fs::write(&marker, marker_of(1_025)).expect("write");
+    assert_eq!(t.store.default_name(), None, "over 1 KiB: no default");
+}
+
+/// Names equal ignoring case are one preset: a save writes over the existing file under its
+/// own spelling (an exact match first, else the first in list order), the save reports that
+/// spelling, the list keeps one entry, and no save removes a file.
+#[test]
+fn a_save_onto_a_case_variant_writes_over_that_file_under_its_spelling() {
+    let t = TempStore::new("case");
+    let dir = t.store.dir().to_path_buf();
+    let mut p = Preset {
+        gain_db: -1.0,
+        ..Preset::default()
+    };
+    assert_eq!(t.store.save_under("Vocal", &p), Ok("Vocal".to_owned()));
+    p.gain_db = -2.0;
+    assert_eq!(t.store.save_under(" vOCAL ", &p), Ok("Vocal".to_owned()));
+    assert_eq!(file_names(&dir), ["Vocal.json"]);
+    assert_eq!(t.store.load("Vocal"), Ok(p.clone()));
+    assert_eq!(t.store.list().names, [BUILT_IN, "Vocal"]);
+    p.gain_db = -3.0;
+    t.store.save("VOCAL", &p).expect("save");
+    assert_eq!(
+        file_names(&dir),
+        ["Vocal.json"],
+        "save keeps the spelling too"
+    );
+    assert_eq!(t.store.load("Vocal"), Ok(p.clone()));
+    // An unreadable file of that name is written over as well.
+    t.put("Bass.json", "{ broken");
+    assert_eq!(t.store.save_under("bass", &p), Ok("Bass".to_owned()));
+    assert_eq!(t.store.load("Bass"), Ok(p.clone()));
+    // Two spellings on disk (a case-sensitive file system only): an exact match wins, else the
+    // first in list order (case-blind, then by bytes: "KEYS" before "Keys"); both files stay.
+    t.put("Keys.json", "{ \"format\": 1 }");
+    t.put("KEYS.json", "{ \"format\": 1 }");
+    if file_names(&dir).len() == 4 {
+        p.gain_db = -4.0;
+        assert_eq!(t.store.save_under("keys", &p), Ok("KEYS".to_owned()));
+        assert_eq!(t.store.load("KEYS"), Ok(p.clone()));
+        assert_eq!(t.store.load("Keys"), Ok(Preset::default()));
+        p.gain_db = -5.0;
+        assert_eq!(t.store.save_under("Keys", &p), Ok("Keys".to_owned()));
+        assert_eq!(t.store.load("Keys"), Ok(p.clone()));
+        assert_eq!(
+            file_names(&dir),
+            ["Bass.json", "KEYS.json", "Keys.json", "Vocal.json"]
+        );
+    } else {
+        // A case-blind file system (APFS's default, NTFS): the second write kept the first
+        // file and its spelling, so there is one preset and a save keeps that spelling.
+        assert_eq!(file_names(&dir), ["Bass.json", "Keys.json", "Vocal.json"]);
+        p.gain_db = -4.0;
+        assert_eq!(t.store.save_under("KEYS", &p), Ok("Keys".to_owned()));
+        assert_eq!(t.store.load("Keys"), Ok(p.clone()));
+        assert_eq!(t.store.list().names, [BUILT_IN, "Bass", "Keys", "Vocal"]);
+    }
+}
+
+/// A save and the marker replace their file by renaming a temporary file over it: another name
+/// for the old file (a hard link) still holds the old text, which an in-place rewrite would
+/// have changed.
+#[test]
+fn a_save_and_the_marker_replace_their_file_by_rename() {
+    let t = TempStore::new("rename");
+    let mut p = Preset::default();
+    t.store.save("Warm", &p).expect("save");
+    let path = t.store.dir().join("Warm.json");
+    let old_text = std::fs::read(&path).expect("read");
+    let link = t.store.dir().with_file_name("warm-link");
+    std::fs::hard_link(&path, &link).expect("link");
+    p.gain_db = 5.0;
+    t.store.save("Warm", &p).expect("save");
+    assert_eq!(std::fs::read(&link).expect("link"), old_text);
+    assert_eq!(t.store.load("Warm"), Ok(p));
+    let marker = t.store.dir().with_file_name(DEFAULT_MARKER);
+    t.store.set_default(Some("Warm")).expect("set");
+    let marker_link = t.store.dir().with_file_name("marker-link");
+    std::fs::hard_link(&marker, &marker_link).expect("link");
+    t.store.set_default(Some(BUILT_IN)).expect("set");
+    assert_eq!(std::fs::read_to_string(&marker_link).expect("l"), "Warm\n");
+    assert_eq!(std::fs::read_to_string(&marker).expect("m"), "Flat\n");
+}
+
+/// A Set as default that cannot be written changes nothing: the old marker stays as it was and
+/// no temporary file is left.
+#[test]
+fn a_failed_set_default_leaves_the_marker_as_it_was() {
+    let t = TempStore::new("marker-fail");
+    t.store.save("Warm", &Preset::default()).expect("save");
+    t.store.save("Cold", &Preset::default()).expect("save");
+    let marker = t.store.dir().with_file_name(DEFAULT_MARKER);
+    let root = marker.parent().expect("root").to_path_buf();
+    // The marker's place is taken by a folder: the rename fails.
+    std::fs::create_dir_all(marker.join("inside")).expect("dir");
+    assert!(matches!(
+        t.store.set_default(Some("Warm")),
+        Err(PresetError::Io(..))
+    ));
+    assert!(marker.join("inside").is_dir(), "the folder untouched");
+    assert_eq!(
+        file_names(&root),
+        ["default-preset", "presets"],
+        "no temp left"
+    );
+    std::fs::remove_dir_all(&marker).expect("rm");
+    // A folder that cannot be written: the old marker keeps its text.
+    t.store.set_default(Some("Warm")).expect("set");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m: u32| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(&root, mode(0o555)).expect("read-only");
+        let result = t.store.set_default(Some("Cold"));
+        let after = std::fs::read_to_string(&marker).expect("marker");
+        std::fs::set_permissions(&root, mode(0o755)).expect("writable");
+        if result.is_ok() {
+            eprintln!("read-only folder not enforced for this user: case skipped");
+        } else {
+            assert!(matches!(result, Err(PresetError::Io(..))), "{result:?}");
+            assert_eq!(after, "Warm\n");
+            assert_eq!(t.store.default_name().as_deref(), Some("Warm"));
+            assert_eq!(file_names(&root), ["default-preset", "presets"]);
+        }
+    }
+}
+
+/// Two saves at once in one process never share a temporary file: its name carries the process
+/// id and a per-process counter, so eight threads saving one name 25 times each all succeed and
+/// leave one whole file and no temporary file.
+#[test]
+fn two_saves_at_once_in_one_process_never_share_a_temporary_file() {
+    let dir = Path::new("some-dir");
+    let (a, b) = (temp_path(dir, "Mix"), temp_path(dir, "Mix"));
+    assert_ne!(a, b);
+    let pid = std::process::id().to_string();
+    for path in [&a, &b] {
+        let name = path.file_name().and_then(OsStr::to_str).expect("name");
+        assert!(
+            name.starts_with(".Mix.") && name.ends_with(".tmp"),
+            "{name}"
+        );
+        assert_eq!(name.split('.').nth(2), Some(pid.as_str()), "{name}");
+        assert_eq!(path.parent(), Some(dir));
+    }
+    let t = TempStore::new("race");
+    let store = &t.store;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8u32)
+            .map(|thread| {
+                s.spawn(move || {
+                    let mut p = Preset::default();
+                    (0..25u32)
+                        .map(|i| {
+                            p.gain_db = f64::from(thread * 25 + i) / 10.0 - 30.0;
+                            store.save("Shared", &p)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            for result in h.join().expect("thread") {
+                assert_eq!(result, Ok(()));
+            }
+        }
+    });
+    assert_eq!(file_names(store.dir()), ["Shared.json"]);
+    assert!(store.load("Shared").is_ok());
+}
+
+/// A save never opens a temporary name that is already taken: a file another process left
+/// there keeps its bytes, and a link there is not followed to the file it points at.
+#[test]
+fn a_save_skips_a_taken_temporary_name_and_never_writes_through_it() {
+    let t = TempStore::new("taken-temp");
+    let store = &t.store;
+    let victim = t.put("Victim.json", "victim");
+    let dir = store.dir().to_path_buf();
+    // The counter is shared by every save in this process: take the names just after the next.
+    let first = temp_path(&dir, "Planted");
+    let name = first.file_name().and_then(OsStr::to_str).expect("name");
+    let next: u64 = name
+        .split('.')
+        .nth(3)
+        .and_then(|n| n.parse().ok())
+        .expect("counter");
+    let pid = std::process::id();
+    let planted: Vec<PathBuf> = (1..=12u64)
+        .map(|i| dir.join(format!(".Planted.{pid}.{}.tmp", next + i)))
+        .collect();
+    for (i, path) in planted.iter().enumerate() {
+        #[cfg(unix)]
+        if i % 2 == 1 {
+            std::os::unix::fs::symlink(&victim, path).expect("link");
+            continue;
+        }
+        let _ = i;
+        std::fs::write(path, "planted").expect("plant");
+    }
+    let preset = Preset {
+        gain_db: -3.0,
+        ..Preset::default()
+    };
+    assert_eq!(store.save("Planted", &preset), Ok(()));
+    assert_eq!(store.load("Planted").map(|p| p.gain_db), Ok(-3.0));
+    assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "victim");
+    for path in &planted {
+        let meta = std::fs::symlink_metadata(path).expect("still there");
+        if meta.file_type().is_symlink() {
+            assert_eq!(std::fs::read_link(path).expect("link"), victim);
+        } else {
+            assert_eq!(std::fs::read_to_string(path).expect("planted"), "planted");
+        }
+    }
+}
+
+/// Until the brickwall cut is built, a cut's `"brickwall"` loads as 96 dB/oct (as it already
+/// does on a shape without one).
+#[test]
+fn brickwall_on_a_cut_loads_as_96_db_per_oct() {
+    let text = r#"{ "format": 1, "bands": [
+        { "band": 1, "shape": "low_cut", "slope": "brickwall" },
+        { "band": 2, "shape": "high_cut", "slope": "brickwall" },
+        { "band": 3, "shape": "bell", "slope": "brickwall" }
+    ] }"#;
+    let p = file::read(text).expect("reads");
+    for (i, band) in p.bands.iter().take(3).enumerate() {
+        let slope = band.map(|b| b.slope);
+        assert_eq!(slope, Some(Slope::DbPerOct(96.0)), "band {}", i + 1);
+    }
+    let t = TempStore::new("brickwall");
+    t.put("Cut.json", text);
+    let loaded = t.store.load("Cut").expect("loads");
+    assert_eq!(
+        loaded.bands[1].map(|b| b.slope),
+        Some(Slope::DbPerOct(96.0))
+    );
+}
+
+/// No migration: a format other than 1, older or newer, is not read.
+#[test]
+fn a_format_other_than_one_is_never_migrated() {
+    assert_eq!(
+        file::read(r#"{ "format": 0 }"#),
+        Err(PresetError::Format(0))
+    );
+    assert_eq!(
+        file::read(r#"{ "format": 2 }"#),
+        Err(PresetError::Format(2))
+    );
+    assert_eq!(file::read(r#"{ "format": 1 }"#), Ok(Preset::default()));
 }

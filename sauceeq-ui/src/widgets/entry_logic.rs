@@ -184,20 +184,29 @@ pub fn on_key<K>(key: EntryKey, shift: bool, field: K, text: &str) -> Option<Ent
 }
 
 /// Whether the open field drops a key press that carries a character while
-/// Ctrl (`command`), Alt or Super (`logo`) is held: it types nothing and goes
-/// nowhere else. `latin` is the key's Latin letter (iced's `Key::to_latin`).
-/// iced's `text_input` acts on Ctrl+A (select all), Ctrl+C, Ctrl+X and
-/// Ctrl+V (paste, not with Alt) itself, so those go to it; every other chord
-/// would insert its character, because baseview gives a key press its
-/// character as text even with Ctrl held (`iced_baseview`
-/// `shell/conversion.rs`): Ctrl+Z would type "z". Shift alone is no chord
-/// ("#" and "%" need it on some layouts).
+/// Ctrl (`control`, on every platform), the platform's command modifier
+/// (`command`: Ctrl, or Cmd on macOS; iced's `Modifiers::command`), Alt or
+/// Super (`logo`) is held: it types nothing and goes nowhere else. `latin` is
+/// the key's Latin letter (iced's `Key::to_latin`). iced's `text_input` acts
+/// on command+A (select all), command+C, command+X and command+V (paste, not
+/// with Alt) itself, so those go to it; every other chord would insert its
+/// character, because baseview gives a key press its character as text even
+/// with Ctrl held (`iced_baseview` `shell/conversion.rs`): Ctrl+Z would type
+/// "z". On macOS Ctrl is not the command modifier, so every Ctrl chord there
+/// is dropped, Ctrl+A too (`text_input` would type its "a"). Shift alone is no
+/// chord ("#" and "%" need it on some layouts).
 // INFERRED: a field with Ctrl+Z, Ctrl+Y or an Alt chord is unmeasured; it types
 // nothing here and undoes nothing (the app's shortcuts are off while a field is open,
 // `SauceApp::keyboard_taken`). Ctrl+Z with "555" typed in the trial's FREQ field would show it.
 #[must_use]
-pub fn drops_chord(command: bool, alt: bool, logo: bool, latin: Option<char>) -> bool {
-    if !(command || alt || logo) {
+pub fn drops_chord(
+    control: bool,
+    command: bool,
+    alt: bool,
+    logo: bool,
+    latin: Option<char>,
+) -> bool {
+    if !(control || command || alt || logo) {
         return false;
     }
     let text_input_acts = command
@@ -946,31 +955,40 @@ mod tests {
         );
     }
 
-    /// The chord rule: with Ctrl, Alt or Super a character goes to `text_input` only where it
-    /// acts on it itself (Ctrl+A / C / X, Ctrl+V without Alt); Shift alone or no modifier types.
+    /// The chord rule: with Ctrl, the command modifier, Alt or Super a character goes to
+    /// `text_input` only where it acts on it itself (command+A / C / X, command+V without
+    /// Alt); Shift alone or no modifier types. Ctrl that is not the command modifier (macOS)
+    /// passes nothing, Ctrl+A included.
     #[test]
     fn chords_the_field_drops() {
         let table = [
-            // (command, alt, logo, latin, dropped)
-            (false, false, false, Some('z'), false),
-            (true, false, false, Some('z'), true),
-            (true, false, false, Some('y'), true),
-            (true, false, false, Some('a'), false),
-            (true, false, false, Some('c'), false),
-            (true, false, false, Some('x'), false),
-            (true, false, false, Some('v'), false),
-            (true, true, false, Some('v'), true),
-            (true, true, false, Some('a'), false),
-            (false, true, false, Some('a'), true),
-            (false, false, true, Some('a'), true),
-            (true, false, false, None, true),
-            (false, true, false, None, true),
+            // (control, command, alt, logo, latin, dropped)
+            (false, false, false, false, Some('z'), false),
+            (true, true, false, false, Some('z'), true),
+            (true, true, false, false, Some('y'), true),
+            (true, true, false, false, Some('a'), false),
+            (true, true, false, false, Some('c'), false),
+            (true, true, false, false, Some('x'), false),
+            (true, true, false, false, Some('v'), false),
+            (true, true, true, false, Some('v'), true),
+            (true, true, true, false, Some('a'), false),
+            (false, false, true, false, Some('a'), true),
+            (false, false, false, true, Some('a'), true),
+            (true, true, false, false, None, true),
+            (false, false, true, false, None, true),
+            // macOS: Ctrl alone is not the command modifier; Cmd (Super) is.
+            (true, false, false, false, Some('z'), true),
+            (true, false, false, false, Some('a'), true),
+            (true, false, false, false, Some('v'), true),
+            (false, true, false, true, Some('z'), true),
+            (false, true, false, true, Some('a'), false),
+            (false, true, false, true, Some('v'), false),
         ];
-        for (command, alt, logo, latin, want) in table {
+        for (control, command, alt, logo, latin, want) in table {
             assert_eq!(
-                drops_chord(command, alt, logo, latin),
+                drops_chord(control, command, alt, logo, latin),
                 want,
-                "{command} {alt} {logo} {latin:?}"
+                "{control} {command} {alt} {logo} {latin:?}"
             );
         }
     }

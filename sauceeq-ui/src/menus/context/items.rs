@@ -104,6 +104,19 @@ pub enum Command {
     /// The scaling list: this scaling (`ParamBackend::choose_step`; the
     /// app's, no action here).
     Scaling(Scaling),
+    /// The preset list: load this row of the listing read at the opening, 0 the built-in preset
+    /// (`menus::presets::entry_of`; the app's load path, no action here).
+    Preset(usize),
+    /// The preset list's `Save`: the bar's `Save` (the app's, no action here).
+    SavePreset,
+    /// The preset list's `Save as`: the save field on the loaded name (the app's, no action here).
+    SaveAs,
+    /// The preset list's `Set as default`: the loaded preset made the default (the app's, no
+    /// action here).
+    SetDefault,
+    /// The Help menu's `About SauceEQ`: the about view opens (`crate::about`; the app's, no
+    /// action here).
+    About,
 }
 
 /// One row of a menu.
@@ -182,6 +195,9 @@ pub fn rows_for(eq: &EqState, target: Target, clipboard: &[BandParams]) -> Vec<R
         Target::Background => background_rows(eq, clipboard),
         Target::Help(lists) => help::rows(eq.switches, lists.as_ref()),
         Target::WindowSize(lists) => window_size::rows(&lists),
+        // The listing is the app's, read at the opening: `menus::presets::rows` (as
+        // `context::view` builds them).
+        Target::Presets => Vec::new(),
     }
 }
 

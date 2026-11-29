@@ -10,6 +10,8 @@ pub mod ab;
 pub mod mock;
 pub mod params;
 
+use std::sync::Arc;
+
 use crate::window::{PhysicalSize, Scaling, UiSize, WindowState};
 
 pub use ab::{AbKept, AbSlots, PendingSwitch, SlotLetter};
@@ -19,6 +21,17 @@ pub use params::{
     BandSlot, DisplayRange, DisplaySwitch, DisplaySwitches, EqSnapshot, OutputParam, OutputState,
     ParamId, ParamValue,
 };
+
+/// The instance's preset name, kept with the saved session, and nothing else
+/// ([`ParamBackend::preset_name_port`]): what a preset save that returns after the editor closed
+/// may still touch. Any thread; the instance's, not the window's.
+pub trait PresetNamePort: Send + Sync + 'static {
+    /// The name of the preset the instance is on ([`ParamBackend::preset_name`]).
+    fn preset_name(&self) -> Option<String>;
+    /// Records the preset's name (`None`: none). No host parameter; an editor open on the
+    /// instance sees it as a name changed behind its back.
+    fn set_preset_name(&self, name: Option<&str>);
+}
 
 /// The UI's view of the host.
 ///
@@ -63,6 +76,9 @@ pub trait ParamBackend: Send + Sync + 'static {
     fn preset_name(&self) -> Option<String>;
     /// Records the loaded preset's name (`None`: none). UI thread only; no host parameter.
     fn set_preset_name(&self, name: Option<&str>);
+    /// A handle on the instance's preset name alone, for the preset save worker: any thread,
+    /// lives as long as the instance, and never keeps this backend (the window's) alive.
+    fn preset_name_port(&self) -> Arc<dyn PresetNamePort>;
     /// The Help menu's switches kept with the saved session; all on when a
     /// switch was never saved (a new instance, a session saved before they existed).
     fn display_switches(&self) -> DisplaySwitches;

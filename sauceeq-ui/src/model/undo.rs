@@ -12,8 +12,15 @@
 //! [`UndoStack::push_switch`] records a marker ([`UndoEntry::switch`]) with no parameters, and
 //! Undo or Redo of it performs the slot transition (`EqState`'s, `model::ab`). Such an entry is
 //! never dropped, retracted or extended.
+//!
+//! A preset load is an ordinary entry that also carries the name change ([`UndoEntry::name`],
+//! [`UndoStack::mark_load`]): Undo of it brings back the name and the preset position from
+//! before the load, Redo the loaded name with the position of the state that name's file holds.
+//! A save rewrites those positions for its name ([`UndoStack::mark_saved`]). Such an entry is
+//! never extended, retracted or dropped as a no-op either.
 
 use crate::backend::{EqSnapshot, ParamId, ParamValue, SlotLetter};
+use crate::preset::store::same_preset;
 
 /// History depth.
 // 100 is provisional.
@@ -39,6 +46,47 @@ pub struct UndoEntry {
     /// `Some` when the entry is an A/B switch: Undo and Redo of it perform the slot transition
     /// instead of restoring `changes`.
     pub switch: Option<SlotSwitch>,
+    /// `Some` when the entry is a preset load's ([`UndoStack::mark_load`]): the name and the
+    /// preset position Undo and Redo of it bring back.
+    pub name: Option<NameChange>,
+}
+
+/// The preset name a load changed, carried by the load's undo state: Undo of the load shows
+/// `before` with the preset position `mark_before`, Redo shows `after` with the position
+/// `mark_after`. Each mark is the history position (`past.len()`) of the state that name's file
+/// holds, `None` where no state of the history is known to hold it. A save is no undo state, but
+/// it rewrites the marks the history holds for its name ([`UndoStack::mark_saved`]); a new
+/// change drops a mark on the redo branch it discards, the limit shifts and drops them as
+/// [`UndoStack`]'s own, and a restored session forgets them all ([`UndoStack::forget_marks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameChange {
+    /// The name before the load, as the backend holds it (`None`: none was loaded).
+    pub before: Option<String>,
+    /// The loaded name.
+    pub after: String,
+    /// The position of the state `before`'s file holds: at the load, the preset position then.
+    pub mark_before: Option<usize>,
+    /// The position of the state `after`'s file holds: at the load, the position right after it.
+    pub mark_after: Option<usize>,
+}
+
+/// The marks of one load's state a push dropped ([`UndoStack::push`]), for a retraction of that
+/// push to bring back: the state's index in the undo history, then its `mark_before` and
+/// `mark_after` before the push.
+type DroppedMarks = (usize, Option<usize>, Option<usize>);
+
+/// What the newest push replaced, while that push is the history's latest change
+/// ([`UndoStack::retract_last`]).
+#[derive(Clone, Debug, PartialEq)]
+struct Cleared {
+    /// The redo history it cleared.
+    future: Vec<UndoEntry>,
+    /// The Copy flag before it.
+    changed: bool,
+    /// The preset position before it.
+    preset: Option<usize>,
+    /// The stored marks it dropped (they were on the redo branch it cleared).
+    marks: Vec<DroppedMarks>,
 }
 
 /// The payload of an A/B switch entry. Under model S a switch's Undo and Redo are the swap
@@ -58,6 +106,12 @@ impl UndoEntry {
     #[must_use]
     pub fn is_switch(&self) -> bool {
         self.switch.is_some()
+    }
+
+    /// Whether the entry is a preset load's ([`UndoEntry::name`]).
+    #[must_use]
+    pub fn is_load(&self) -> bool {
+        self.name.is_some()
     }
 
     /// The parameters that differ between `from` and `to` ([`EqSnapshot::diff`]), each from
@@ -99,10 +153,12 @@ impl UndoEntry {
 
     /// Whether every recorded parameter is back at its `before` value: the gesture changed
     /// nothing in the end. Never for a switch entry (its empty `changes` is no no-op; a
-    /// switch with the two slots equal is still a step).
+    /// switch with the two slots equal is still a step), nor for a load's (it changed the name).
     #[must_use]
     pub fn is_noop(&self) -> bool {
-        !self.is_switch() && self.changes.iter().all(|c| c.before.same_as(c.after))
+        !self.is_switch()
+            && !self.is_load()
+            && self.changes.iter().all(|c| c.before.same_as(c.after))
     }
 
     /// Whether every recorded parameter of `snapshot` is at its `before` value: the gesture
@@ -162,6 +218,11 @@ pub struct WheelGroup {
     pub at: usize,
 }
 
+/// A history position kept for a save in flight ([`UndoStack::pin`]): the position of the state
+/// the save wrote, for [`UndoStack::mark_saved_at`] to mark when the write returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavePin(u64);
+
 /// Past and future undo states around the current state.
 #[derive(Clone, Debug)]
 pub struct UndoStack {
@@ -181,15 +242,25 @@ pub struct UndoStack {
     // Copy dims it. Also a change inside the wheel burst the Copy click fell into.
     changed: bool,
     /// The history position (`past.len()`) of the preset's own state: the one the instance
-    /// started in, or the one a preset load left ([`UndoStack::mark_preset`]); `None` once the
-    /// limit dropped it, when unmarked, or when a new change discarded the redo branch it was on.
+    /// started in, or the one a preset load left ([`UndoStack::mark_preset`],
+    /// [`UndoStack::mark_load`]); `None` once the limit dropped it, when unmarked, or when a new
+    /// change discarded the redo branch it was on. Undo of a load sets it to the load's
+    /// [`NameChange::mark_before`], Redo of a load to its [`NameChange::mark_after`].
     preset: Option<usize>,
-    /// The redo history, the `changed` flag and the preset position the newest push replaced,
-    /// while that push is the history's latest change ([`UndoStack::retract_last`]); `None` after
-    /// an undo, a redo, a discard, or a push the limit trimmed.
-    cleared: Option<(Vec<UndoEntry>, bool, Option<usize>)>,
+    /// What the newest push replaced (the redo history, the `changed` flag, the preset position
+    /// and the stored marks it dropped), while that push is the history's latest change
+    /// ([`UndoStack::retract_last`]); `None` after an undo, a redo, a discard, a save, a
+    /// restored session, or a push the limit trimmed.
+    cleared: Option<Cleared>,
     /// The open wheel burst, whose state is the newest one ([`WheelGroup`]); `None` when none is.
     group: Option<WheelGroup>,
+    /// The positions the saves in flight wrote ([`UndoStack::pin`]), oldest first: each moves
+    /// with the history as the stack's own preset position does, and becomes `None` once that
+    /// state is no longer in the history as it was (changed, dropped, or on a discarded redo
+    /// branch). Not part of the history: takes no part in equality.
+    pins: Vec<(SavePin, Option<usize>)>,
+    /// The next [`SavePin`]'s number.
+    next_pin: u64,
 }
 
 impl Default for UndoStack {
@@ -210,6 +281,8 @@ impl PartialEq for UndoStack {
             preset,
             cleared,
             group: _,
+            pins: _,
+            next_pin: _,
         } = self;
         (past, future, limit, changed, preset, cleared)
             == (
@@ -234,6 +307,8 @@ impl UndoStack {
             preset: Some(0),
             cleared: None,
             group: None,
+            pins: Vec::new(),
+            next_pin: 0,
         }
     }
 
@@ -243,12 +318,47 @@ impl UndoStack {
         self.group = None;
         let preset = self.preset;
         let future = std::mem::take(&mut self.future);
-        self.cleared = Some((future, self.changed, preset));
-        // A preset position on the redo branch goes with it.
+        // A preset position on the redo branch goes with it, the stored ones too.
+        let marks = self.drop_marks_above(self.past.len());
+        self.cleared = Some(Cleared {
+            future,
+            changed: self.changed,
+            preset,
+            marks,
+        });
         self.preset = preset.filter(|&at| at <= self.past.len());
+        self.drop_pins_above(self.past.len());
         self.changed = true;
         self.past.push(entry);
         self.apply_limit();
+    }
+
+    /// Forgets every save's pinned position above `at` (its state is leaving the history).
+    fn drop_pins_above(&mut self, at: usize) {
+        for (_, pinned) in &mut self.pins {
+            *pinned = pinned.filter(|&p| p <= at);
+        }
+    }
+
+    /// Drops every mark the undo history's load states keep above position `at` (on a redo
+    /// branch being discarded) and returns them as they were.
+    fn drop_marks_above(&mut self, at: usize) -> Vec<DroppedMarks> {
+        let above = |m: Option<usize>| m.is_some_and(|m| m > at);
+        let mut dropped = Vec::new();
+        for (i, name) in (self.past.iter_mut().enumerate())
+            .filter_map(|(i, e)| e.name.as_mut().map(|n| (i, n)))
+            .filter(|(_, n)| above(n.mark_before) || above(n.mark_after))
+        {
+            dropped.push((i, name.mark_before, name.mark_after));
+            name.mark_before = name.mark_before.filter(|&m| m <= at);
+            name.mark_after = name.mark_after.filter(|&m| m <= at);
+        }
+        dropped
+    }
+
+    /// Every load state's name change, in the undo and the redo history.
+    fn names_mut(&mut self) -> impl Iterator<Item = &mut NameChange> {
+        (self.past.iter_mut().chain(&mut self.future)).filter_map(|e| e.name.as_mut())
     }
 
     /// Records an A/B switch as one undo state: ends the open wheel burst, clears the
@@ -261,21 +371,33 @@ impl UndoStack {
         self.group = None;
         self.future.clear();
         self.preset = self.preset.filter(|&at| at <= self.past.len());
+        self.drop_marks_above(self.past.len());
+        self.drop_pins_above(self.past.len());
         self.cleared = None;
         self.past.push(UndoEntry {
             changes: Vec::new(),
             switch: Some(switch),
+            name: None,
         });
         self.apply_limit();
     }
 
-    /// Drops the oldest states beyond the limit, with a preset position on them; a trimmed push
-    /// can no longer be retracted.
+    /// Drops the oldest states beyond the limit, with a preset position on them (the stack's
+    /// own and those the loads' states hold, which shift with the history); a trimmed push can
+    /// no longer be retracted.
     fn apply_limit(&mut self) {
         if self.past.len() > self.limit {
             let excess = self.past.len() - self.limit;
             self.past.drain(..excess);
-            self.preset = self.preset.and_then(|at| at.checked_sub(excess));
+            let shift = |at: Option<usize>| at.and_then(|at| at.checked_sub(excess));
+            self.preset = shift(self.preset);
+            for name in self.names_mut() {
+                name.mark_before = shift(name.mark_before);
+                name.mark_after = shift(name.mark_after);
+            }
+            for (_, pinned) in &mut self.pins {
+                *pinned = shift(*pinned);
+            }
             self.cleared = None;
         }
     }
@@ -300,9 +422,9 @@ impl UndoStack {
     // the hold. A ⏻ press taken back between two wheel notches still ends their burst: the later
     // notch is a state of its own.
     pub(crate) fn retract_last(&mut self) -> bool {
-        // A switch is never taken back; the stack stays as it is (a lost ⏻ release after
-        // A/B leaves the marker in place).
-        if self.past.last().is_some_and(UndoEntry::is_switch) {
+        // A switch or a load is never taken back; the stack stays as it is (a lost ⏻ release
+        // after A/B leaves the marker in place).
+        if (self.past.last()).is_some_and(|e| e.is_switch() || e.is_load()) {
             return false;
         }
         self.group = None;
@@ -310,8 +432,16 @@ impl UndoStack {
         if self.past.pop().is_none() {
             return false;
         }
-        if let Some((future, changed, preset)) = cleared {
-            (self.future, self.changed, self.preset) = (future, changed, preset);
+        // The state taken back leaves; a pinned redo branch its push dropped stays dropped.
+        self.drop_pins_above(self.past.len());
+        if let Some(cleared) = cleared {
+            (self.future, self.changed, self.preset) =
+                (cleared.future, cleared.changed, cleared.preset);
+            for (i, mark_before, mark_after) in cleared.marks {
+                if let Some(name) = self.past.get_mut(i).and_then(|e| e.name.as_mut()) {
+                    (name.mark_before, name.mark_after) = (mark_before, mark_after);
+                }
+            }
         }
         true
     }
@@ -319,13 +449,20 @@ impl UndoStack {
     /// Adds a later change of the gesture whose state is the newest one ([`UndoEntry::extend`]),
     /// turning the Copy flag on when `from` and `to` differ (a call with no change leaves it);
     /// pushes a change as a state of its own when there is none, or when the newest is an A/B
-    /// switch, which is never extended.
+    /// switch or a preset load's, which are never extended.
     pub fn extend_last(&mut self, from: &EqSnapshot, to: &EqSnapshot) {
-        match self.past.last_mut().filter(|e| !e.is_switch()) {
+        match self
+            .past
+            .last_mut()
+            .filter(|e| !e.is_switch() && !e.is_load())
+        {
             Some(entry) => {
                 entry.extend(from, to);
                 if !from.diff(to).is_empty() {
                     self.changed = true;
+                    // The newest state is another one now: a save that pinned it wrote the old.
+                    let newest = self.past.len();
+                    self.drop_pins_above(newest - 1);
                 }
             }
             None => {
@@ -338,7 +475,7 @@ impl UndoStack {
     }
 
     /// Drops the newest state if its gesture ended with every parameter back at its start
-    /// value ([`UndoEntry::is_noop`]); returns whether it did. The redo history its push
+    /// value ([`UndoEntry::is_noop`]); returns whether it did. Never a load's state. The redo history its push
     /// cleared stays cleared. A drop ends the open wheel burst; a call that drops nothing leaves
     /// it (every gesture's end calls it, a burst's first notch too; a joined notch does not).
     // A gesture that ends where it started drops its state. Not a wheel burst: one whose joined
@@ -352,8 +489,10 @@ impl UndoStack {
             self.group = None;
             self.past.pop();
             self.cleared = None;
-            // A preset position on the dropped state goes with it.
+            // A preset position on the dropped state goes with it, a stored one too.
             self.preset = self.preset.filter(|&at| at <= self.past.len());
+            self.drop_marks_above(self.past.len());
+            self.drop_pins_above(self.past.len());
         }
         noop
     }
@@ -370,9 +509,12 @@ impl UndoStack {
     /// Decided by the history position, not by comparing values: undoing back to the start
     /// restores the preset (name at the normal level), while
     /// changing the range 3 → 6 → 30 → 12 dB, back to the fresh instance's values, leaves the
-    /// name dimmed.
+    /// name dimmed. The rule: normal only when the history knows the state is the file; host
+    /// changes never dim; a state that returns to a file by value may stay dimmed.
     // A value comparison would show the range case unmodified. Host changes move no position,
-    // so they never dim it.
+    // so they never dim it. Known limit: a host restore naming the preset the bar already shows
+    // (indistinguishable from automation, `generation()`) keeps the normal tone over a state that
+    // may differ from the file, also after an Undo across it — as main's automation case.
     pub fn differs_from_preset(&self) -> bool {
         self.preset != Some(self.past.len())
     }
@@ -382,11 +524,129 @@ impl UndoStack {
     /// (the state found different then). The position rule of
     /// [`UndoStack::differs_from_preset`] holds from there. It ends
     /// the open wheel burst, so the marked state is never extended by a later notch.
+    ///
+    /// A retraction of the newest state (`cleared`) then brings back no mark: the new mark is
+    /// either on the state taken back (it goes with it) or none, and the one from before the
+    /// push never comes back.
     // Otherwise a notch after the mark would land on the marked state, and the name would show
     // unmodified while the EQ differs.
     pub fn mark_preset(&mut self, here: bool) {
         self.group = None;
         self.preset = here.then_some(self.past.len());
+        if let Some(cleared) = self.cleared.as_mut() {
+            cleared.preset = None;
+        }
+    }
+
+    /// Marks the newest state as the preset load `after`'s own push: it keeps `before` (the name
+    /// before the load) with the preset position before it, and `after` with the position right
+    /// after it ([`NameChange`]), then the current position becomes the preset's
+    /// ([`UndoStack::mark_preset`]). Nothing is kept when the newest state is a switch
+    /// (precondition: it is the load's push).
+    pub fn mark_load(&mut self, before: Option<String>, after: &str) {
+        let mark_before = self.preset;
+        let mark_after = Some(self.past.len());
+        if let Some(entry) = self.past.last_mut().filter(|e| !e.is_switch()) {
+            entry.name = Some(NameChange {
+                before,
+                after: after.to_owned(),
+                mark_before,
+                mark_after,
+            });
+        }
+        self.mark_preset(true);
+    }
+
+    /// The current state saved as the preset `name` (a Save onto the loaded name, or a Save as,
+    /// after which `name` is the loaded one): the current position becomes the preset's
+    /// ([`UndoStack::mark_preset`]), and every mark the history keeps for `name` (a load's
+    /// name before or loaded name, in the undo and the redo history; a name equal to it ignoring
+    /// case is the same preset, [`same_preset`], P-32) becomes the current position, as
+    /// `name`'s file now holds the current state. Marks of other names stay. A
+    /// retraction of the newest state then drops only that state: the redo history, Copy flag
+    /// and marks from before its push no longer match the files.
+    // The save path closes every open gesture first, so no held press is on top in practice.
+    pub fn mark_saved(&mut self, name: &str) {
+        self.group = None;
+        self.mark_file(name, Some(self.past.len()));
+    }
+
+    /// `name`'s file now holds the state at `at` (none: no state the history holds): the
+    /// preset's position and every mark the history keeps for `name` (equal ignoring case,
+    /// [`same_preset`]) become `at`; the retraction record goes ([`UndoStack::mark_saved`]).
+    fn mark_file(&mut self, name: &str, at: Option<usize>) {
+        self.preset = at;
+        self.cleared = None;
+        for change in self.names_mut() {
+            if same_preset(&change.after, name) {
+                change.mark_after = at;
+            }
+            if change
+                .before
+                .as_deref()
+                .is_some_and(|b| same_preset(b, name))
+            {
+                change.mark_before = at;
+            }
+        }
+    }
+
+    /// A session restored by the host: every mark the history keeps is forgotten (the state is
+    /// no longer one the history built, so no position is known to hold any preset's file).
+    /// Undo or Redo of a load then shows its name dimmed. The stack's own position is the
+    /// caller's ([`UndoStack::mark_preset`]). A retraction of the newest state then drops only
+    /// that state, as after a save.
+    pub fn forget_marks(&mut self) {
+        self.cleared = None;
+        for change in self.names_mut() {
+            (change.mark_before, change.mark_after) = (None, None);
+        }
+        for (_, pinned) in &mut self.pins {
+            *pinned = None;
+        }
+    }
+
+    /// Pins the current position for a save that writes the current state (the click's
+    /// snapshot), to be marked by [`UndoStack::mark_saved_at`] when the write returns or let go
+    /// by [`UndoStack::unpin`] when it fails. It ends the open wheel burst, as the mark itself
+    /// does ([`UndoStack::mark_preset`]): a notch after the click is a state of its own, so the
+    /// pinned state is never extended. The pin follows the history until then: Undo and Redo
+    /// leave it, the limit shifts it, and a change of that state (an extension, a retraction,
+    /// a discard, a new change that drops the redo branch it is on) or a restored session
+    /// forgets it.
+    pub fn pin(&mut self) -> SavePin {
+        self.group = None;
+        let pin = SavePin(self.next_pin);
+        self.next_pin += 1;
+        self.pins.push((pin, Some(self.past.len())));
+        pin
+    }
+
+    /// Lets go of `pin` (its write failed): nothing else changes.
+    pub fn unpin(&mut self, pin: SavePin) {
+        self.pins.retain(|(p, _)| *p != pin);
+    }
+
+    /// The save of `pin` wrote its state as the preset `name` ([`UndoStack::mark_saved`] for
+    /// the state at the click, not the current one): the pinned position becomes the preset's,
+    /// and every mark the history keeps for `name` becomes that position, as `name`'s file now
+    /// holds that state. A change made after the click therefore leaves the current state
+    /// different from the preset (the name dims) and Undo back to the pinned state shows it
+    /// again. A pin whose state has left the history marks no position: then the preset's
+    /// position and the marks for `name` become none (no state the history holds is known to be
+    /// the file). Marks of other names stay; a retraction of the newest state then drops only
+    /// that state, as after [`UndoStack::mark_saved`]. Lets go of the pin. A ⏻ press pushed
+    /// after the click and still held when the write returns then retracts without restoring
+    /// the redo branch or Copy flag its push cleared (the record could name a stale position).
+    pub fn mark_saved_at(&mut self, name: &str, pin: SavePin) {
+        let at = (self.pins.iter())
+            .find(|(p, _)| *p == pin)
+            .and_then(|(_, at)| *at);
+        self.unpin(pin);
+        if at == Some(self.past.len()) {
+            self.group = None;
+        }
+        self.mark_file(name, at);
     }
 
     /// The open wheel burst, whose state is the newest one ([`WheelGroup`]).
@@ -434,6 +694,9 @@ impl UndoStack {
         self.cleared = None;
         let entry = self.past.pop()?;
         self.step_flag(&entry);
+        if let Some(name) = &entry.name {
+            self.preset = name.mark_before;
+        }
         self.future.push(entry);
         self.future.last()
     }
@@ -446,6 +709,9 @@ impl UndoStack {
         self.cleared = None;
         let entry = self.future.pop()?;
         self.step_flag(&entry);
+        if let Some(name) = &entry.name {
+            self.preset = name.mark_after;
+        }
         self.past.push(entry);
         self.past.last()
     }
@@ -911,6 +1177,142 @@ mod tests {
         assert_eq!(u.wheel_group(), None, "a trimmed push");
     }
 
+    /// A load's push (gain `from` → `to`) marked as the load of `after`, the name before
+    /// `before`.
+    fn load(u: &mut UndoStack, from: f64, to: f64, before: Option<&str>, after: &str) {
+        u.push(entry((false, from), (false, to)));
+        u.mark_load(before.map(str::to_owned), after);
+    }
+
+    /// The name change the state at `i` of the undo history carries.
+    fn name_at(u: &UndoStack, i: usize) -> Option<&NameChange> {
+        u.past.get(i).and_then(|e| e.name.as_ref())
+    }
+
+    // Undo of a load sets the preset position kept from before it; Redo of it the position
+    // right after it. The state returned carries the names to show.
+    #[test]
+    fn undo_of_a_load_brings_back_the_mark_from_before_and_redo_marks_the_load() {
+        let mut u = UndoStack::default();
+        u.push(entry((false, 0.0), (false, 1.0)));
+        assert!(u.differs_from_preset(), "an edit");
+        load(&mut u, 1.0, 2.0, None, "A");
+        assert!(!u.differs_from_preset(), "loaded");
+        let kept = NameChange {
+            before: None,
+            after: "A".to_owned(),
+            mark_before: Some(0),
+            mark_after: Some(2),
+        };
+        assert_eq!(name_at(&u, 1), Some(&kept));
+        let undone = u.undo().and_then(|e| e.name.clone());
+        assert_eq!(undone, Some(kept.clone()));
+        assert_eq!(u.preset, Some(0));
+        assert!(u.differs_from_preset(), "the load undone: the edited state");
+        assert!(u.undo().is_some() && !u.differs_from_preset(), "the start");
+        assert!(
+            u.redo().is_some() && u.differs_from_preset(),
+            "the edit redone"
+        );
+        assert!(u.redo().is_some_and(|e| e.name == Some(kept.clone())));
+        assert_eq!(u.preset, Some(2));
+        assert!(!u.differs_from_preset(), "the load redone");
+
+        // A load on the preset's own state: its Undo shows the old name at the normal tone.
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, Some("X"), "A");
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_before), Some(Some(0)));
+        assert!(u.undo().is_some() && !u.differs_from_preset());
+    }
+
+    // The positions loads keep are history positions: the limit shifts them by the number of
+    // states it drops, a position it drops goes, and a load's state it drops goes with its own.
+    #[test]
+    fn stored_marks_shift_with_the_limit_and_go_with_trimmed_states() {
+        let e = |g: i32| entry((false, f64::from(g)), (false, f64::from(g + 1)));
+        // Marked at 1, then trimmed by one: 0.
+        let mut u = UndoStack::with_limit(3);
+        u.push(e(0));
+        u.mark_preset(true);
+        load(&mut u, 1.0, 2.0, Some("X"), "A");
+        u.push(e(2));
+        u.push(e(3));
+        assert_eq!(u.past.len(), 3, "one state dropped");
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_before), Some(Some(0)));
+        for _ in 0..3 {
+            assert!(u.undo().is_some());
+        }
+        assert!(!u.differs_from_preset(), "the oldest kept state is X's");
+        // Redo all and one more push: the load's state is dropped with its position.
+        while u.redo().is_some() {}
+        u.push(e(4));
+        assert!(
+            u.past.iter().all(|s| s.name.is_none()),
+            "the load's state is gone"
+        );
+
+        // Marked at 0, then trimmed by one: none.
+        let mut u = UndoStack::with_limit(3);
+        u.push(e(0));
+        load(&mut u, 1.0, 2.0, None, "A");
+        u.push(e(2));
+        u.push(e(3));
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_before), Some(None));
+        for _ in 0..3 {
+            assert!(u.undo().is_some());
+        }
+        assert_eq!(u.preset, None);
+        assert!(u.differs_from_preset(), "the start is gone");
+    }
+
+    // A load's state is never extended, retracted or dropped as unchanged: a later change is a
+    // state of its own.
+    #[test]
+    fn a_load_state_is_never_extended_retracted_or_dropped() {
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, None, "A");
+        u.extend_last(&snap(false, 1.0), &snap(false, 2.0));
+        assert_eq!(u.past.len(), 2, "the change pushed a state");
+        assert_eq!(u.past[0].changes, entry((false, 0.0), (false, 1.0)).changes);
+        assert!(u.undo().is_some());
+        assert!(!u.retract_last() && !u.discard_last_if_noop());
+        assert_eq!(u.past.len(), 1);
+        // A load's state whose values ended where they began is still no no-op.
+        let mut back = entry((false, 0.0), (false, 1.0));
+        back.changes[0].after = back.changes[0].before;
+        back.name = name_at(&u, 0).cloned();
+        assert!(!back.is_noop());
+    }
+
+    // A mark set after a push replaces the position a retraction of that push brings back: the
+    // state taken back takes its mark along, and the mark from before the push never returns.
+    #[test]
+    fn mark_preset_rewrites_the_mark_a_retraction_brings_back() {
+        let mut u = UndoStack::default();
+        u.push(entry((false, 0.0), (false, 1.0)));
+        u.mark_preset(true);
+        assert!(u.retract_last());
+        assert_eq!(u.preset, None, "the marked state was taken back");
+        assert!(u.differs_from_preset());
+        u.push(entry((false, 0.0), (false, 2.0)));
+        assert!(u.differs_from_preset(), "a later push");
+
+        let mut u = UndoStack::default();
+        u.push(entry((false, 0.0), (false, 1.0)));
+        u.mark_preset(false);
+        assert!(u.retract_last());
+        assert_eq!(u.preset, None, "unmarked stays unmarked");
+
+        // No mark set after the push: its retraction brings back the mark from before it.
+        let mut u = UndoStack::default();
+        u.push(entry((false, 0.0), (false, 1.0)));
+        u.mark_preset(true);
+        u.push(entry((false, 1.0), (false, 2.0)));
+        assert!(u.retract_last());
+        assert_eq!(u.preset, Some(1));
+        assert!(!u.differs_from_preset());
+    }
+
     // The open burst is how the next notch is recorded, not part of
     // the history, so two stacks with the same history are equal with or without one.
     #[test]
@@ -923,5 +1325,304 @@ mod tests {
         let mut other = burst();
         other.push(entry((false, 1.0), (false, 2.0)));
         assert_ne!(other, plain, "the history still counts");
+    }
+
+    /// Whether the state is the preset's (`!differs_from_preset`) after each of `steps` (`true`:
+    /// Redo, `false`: Undo).
+    fn tones(u: &mut UndoStack, steps: &[bool]) -> Vec<bool> {
+        (steps.iter())
+            .map(|&redo| {
+                let stepped = if redo { u.redo() } else { u.undo() };
+                assert!(stepped.is_some(), "a step");
+                !u.differs_from_preset()
+            })
+            .collect()
+    }
+
+    const UNDO: bool = false;
+    const REDO: bool = true;
+
+    // A save onto the loaded name: the load's state now holds a state that is not the file
+    // (the old one), the edit after it the one that is. Undo, Undo, Redo, Redo: the edit's
+    // Undo leaves the old file's state, the load's Undo the start, its Redo the old file's
+    // state, the edit's Redo the saved one.
+    #[test]
+    fn a_save_onto_the_loaded_name_rewrites_the_mark_its_load_keeps() {
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, None, "A");
+        u.push(entry((false, 1.0), (false, 2.0)));
+        assert!(u.differs_from_preset(), "edited");
+        u.mark_saved("A");
+        assert!(!u.differs_from_preset(), "saved");
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_after), Some(Some(2)));
+        assert_eq!(
+            tones(&mut u, &[UNDO, UNDO, REDO, REDO]),
+            [false, true, false, true]
+        );
+    }
+
+    // Load X, edit, load A, edit, save as X: the second load's name before (X) and the first
+    // load's loaded name (X) are both the state saved last. Undo × 4, Redo × 4.
+    #[test]
+    fn a_save_onto_the_name_before_a_load_rewrites_the_mark_that_load_keeps() {
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, None, "X");
+        u.push(entry((false, 1.0), (false, 2.0)));
+        load(&mut u, 2.0, 3.0, Some("X"), "A");
+        u.push(entry((false, 3.0), (false, 4.0)));
+        u.mark_saved("X");
+        assert_eq!(name_at(&u, 2).map(|n| n.mark_before), Some(Some(4)));
+        assert_eq!(name_at(&u, 2).map(|n| n.mark_after), Some(Some(3)));
+        assert_eq!(
+            tones(&mut u, &[UNDO, UNDO, UNDO, UNDO]),
+            // X at 3, X at 2, X at 1: none is the saved state; the start is the built-in's.
+            [false, false, false, true]
+        );
+        assert_eq!(
+            tones(&mut u, &[REDO, REDO, REDO, REDO]),
+            // X at 1, X at 2, A at 3 (A's file is the one loaded), A at 4.
+            [false, false, true, false]
+        );
+    }
+
+    // A save leaves the marks of other names as they are.
+    #[test]
+    fn a_save_leaves_the_marks_of_other_names() {
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, Some("X"), "A");
+        u.push(entry((false, 1.0), (false, 2.0)));
+        u.mark_saved("B");
+        assert!(!u.differs_from_preset(), "B is the state");
+        assert_eq!(
+            name_at(&u, 0).map(|n| (n.mark_before, n.mark_after)),
+            Some((Some(0), Some(1)))
+        );
+    }
+
+    // A mark the history keeps on its redo branch goes with that branch when a new change
+    // drops it, and a retraction of that change brings it back with the branch.
+    #[test]
+    fn a_new_change_drops_the_stored_marks_on_the_redo_branch_and_a_retraction_restores_them() {
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, None, "A");
+        u.push(entry((false, 1.0), (false, 2.0)));
+        u.mark_saved("A");
+        assert!(u.undo().is_some(), "back to the load's state");
+        u.push(entry((false, 1.0), (true, 1.0)));
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_after), Some(None), "dropped");
+        assert!(u.retract_last());
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_after), Some(Some(2)), "back");
+        assert_eq!(
+            tones(&mut u, &[REDO, UNDO, UNDO, REDO, REDO]),
+            [true, false, true, false, true]
+        );
+        // Kept dropped: the redo branch gone for good.
+        assert!(u.undo().is_some() && u.undo().is_some());
+        assert!(u.redo().is_some());
+        u.push(entry((false, 1.0), (false, 5.0)));
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_after), Some(None));
+        assert_eq!(tones(&mut u, &[UNDO, UNDO, REDO]), [false, true, false]);
+    }
+
+    // A restored session forgets every mark the history keeps: Undo of a load then shows the
+    // name before it dimmed, Redo the loaded name dimmed.
+    #[test]
+    fn forget_marks_leaves_no_stored_mark() {
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, Some("X"), "A");
+        u.push(entry((false, 1.0), (false, 2.0)));
+        u.mark_preset(false);
+        u.forget_marks();
+        assert_eq!(
+            name_at(&u, 0).map(|n| (n.mark_before, n.mark_after)),
+            Some((None, None))
+        );
+        assert_eq!(tones(&mut u, &[UNDO, UNDO, REDO]), [false, false, false]);
+    }
+
+    // The save off the UI thread: a save marks the state at its click, pinned there, when its write returns.
+    // Load A (position 1), edit (2), the save's click pins 2, an edit during the write (3): the
+    // mark lands on 2 — dimmed at 3, normal at 2 after Undo, and the load's mark for A is 2.
+    #[test]
+    fn a_save_marks_the_state_its_click_pinned() {
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, None, "A");
+        u.push(entry((false, 1.0), (false, 2.0)));
+        let pin = u.pin();
+        u.push(entry((false, 2.0), (false, 3.0)));
+        u.mark_saved_at("A", pin);
+        assert!(u.differs_from_preset(), "the edit after the click");
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_after), Some(Some(2)));
+        assert_eq!(
+            tones(&mut u, &[UNDO, UNDO, REDO, REDO]),
+            [true, false, true, false]
+        );
+        // With nothing after the click the mark is the current position (`mark_saved`).
+        let pin = u.pin();
+        u.mark_saved_at("A", pin);
+        assert!(!u.differs_from_preset());
+        assert!(u.pins.is_empty(), "every pin let go");
+    }
+
+    // The pin leaves with its state: an Undo below it and a new change (the redo branch it was
+    // on is dropped), a retraction or a discard of the pinned newest state, an extension of it,
+    // a restored session. Then the save marks no position: the preset's and A's marks are none.
+    #[test]
+    fn a_pin_whose_state_left_the_history_marks_nothing() {
+        type Leave = (&'static str, fn(&mut UndoStack));
+        let drops: [Leave; 5] = [
+            ("undo, new change", |u| {
+                u.undo();
+                u.push(entry((false, 1.0), (false, 9.0)));
+            }),
+            ("retraction", |u| {
+                u.retract_last();
+            }),
+            ("discard", |u| {
+                // The pinned state's own entry back at its start: a no-op dropped.
+                u.past.last_mut().expect("newest").changes.clear();
+                u.discard_last_if_noop();
+            }),
+            ("extension", |u| {
+                u.extend_last(&snap(false, 2.0), &snap(false, 4.0))
+            }),
+            ("restore", UndoStack::forget_marks),
+        ];
+        for (what, drop) in drops {
+            let mut u = UndoStack::default();
+            load(&mut u, 0.0, 1.0, None, "A");
+            u.push(entry((false, 1.0), (false, 2.0)));
+            let pin = u.pin();
+            drop(&mut u);
+            u.mark_saved_at("A", pin);
+            assert!(u.differs_from_preset(), "{what}");
+            assert_eq!(name_at(&u, 0).map(|n| n.mark_after), Some(None), "{what}");
+            assert!(u.pins.is_empty(), "{what}");
+        }
+    }
+
+    // Undo and Redo leave the pin (the states stay); the limit shifts it, and drops it with its
+    // state; a failed write lets it go with nothing marked.
+    #[test]
+    fn a_pin_follows_undo_redo_and_the_limit() {
+        let mut u = UndoStack::with_limit(3);
+        u.push(entry((false, 0.0), (false, 1.0)));
+        u.push(entry((false, 1.0), (false, 2.0)));
+        let pin = u.pin();
+        u.undo();
+        u.redo();
+        u.push(entry((false, 2.0), (false, 3.0)));
+        u.push(entry((false, 3.0), (false, 4.0)));
+        // Four states over a limit of three: the oldest dropped, the pin moves from 2 to 1.
+        assert_eq!(u.past.len(), 3);
+        u.mark_saved_at("A", pin);
+        assert_eq!(u.preset, Some(1));
+        let pin = u.pin();
+        for n in 5..9 {
+            u.push(entry((false, f64::from(n) - 1.0), (false, f64::from(n))));
+        }
+        u.mark_saved_at("A", pin);
+        assert_eq!(u.preset, None, "trimmed with its state");
+        u.mark_preset(true);
+        let pin = u.pin();
+        u.unpin(pin);
+        assert!(u.pins.is_empty());
+        assert!(!u.differs_from_preset(), "a failed write marks nothing");
+    }
+
+    // Names that differ only in case (P-32: names equal ignoring case are one preset). `Drum bus`
+    // loaded and edited, then saved under the file's spelling `drum bus` (the file renamed on disk while
+    // loaded; the name `Store::save_under` returns): the load's mark is that file's, as in the
+    // exact-name save. Undo, Undo, Redo, Redo.
+    #[test]
+    fn fix_mark_case_a_save_under_another_case_rewrites_the_load_mark() {
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, None, "Drum bus");
+        u.push(entry((false, 1.0), (false, 2.0)));
+        u.mark_saved("drum bus");
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_after), Some(Some(2)));
+        assert_eq!(
+            tones(&mut u, &[UNDO, UNDO, REDO, REDO]),
+            [false, true, false, true]
+        );
+    }
+
+    // The same case rule: the name before a load, in another case than the save's, is rewritten
+    // too; a name that differs by more than case keeps its mark.
+    #[test]
+    fn fix_mark_case_a_save_under_another_case_rewrites_the_name_before() {
+        let mut u = UndoStack::default();
+        load(&mut u, 0.0, 1.0, None, "Drum bus");
+        u.push(entry((false, 1.0), (false, 2.0)));
+        load(&mut u, 2.0, 3.0, Some("Drum bus"), "Drum bus 2");
+        u.push(entry((false, 3.0), (false, 4.0)));
+        u.mark_saved("DRUM BUS");
+        assert_eq!(name_at(&u, 0).map(|n| n.mark_after), Some(Some(4)));
+        assert_eq!(name_at(&u, 2).map(|n| n.mark_before), Some(Some(4)));
+        assert_eq!(
+            name_at(&u, 2).map(|n| n.mark_after),
+            Some(Some(3)),
+            "`Drum bus 2` is another preset"
+        );
+    }
+
+    // The same case rule through the app: `Drum bus` loaded, band 1's gain one notch up, the file
+    // renamed on disk to `drum bus.json` while loaded, then `Save`. The store writes over
+    // `drum bus.json` (P-32) and the mark is that file's: after Undo, Undo, Redo the state is
+    // the load's, which the file no longer holds, so the name is dimmed; the next Redo is the
+    // saved state.
+    #[test]
+    fn fix_mark_case_a_file_renamed_to_another_case_while_loaded_then_saved() {
+        use crate::app::{Message, SauceApp, Saved};
+        use crate::backend::MockBackend;
+        use crate::preset::Preset;
+        use crate::preset::tests::TempStore;
+        use std::sync::Arc;
+
+        let temp = TempStore::new("fix-mark-case");
+        let mut stored = EqSnapshot::default();
+        stored.bands[0].used = true;
+        stored.bands[0].params.gain_db = -3.0;
+        let drum_bus = Preset::of(&stored);
+        temp.store.save("Drum bus", &drum_bus).expect("save");
+        let mock = Arc::new(MockBackend::new(EqSnapshot::default()));
+        let mut app = SauceApp::new(mock).with_presets(temp.store.clone());
+        app.load_named("Drum bus");
+        assert_eq!(app.preset_label(), "Drum bus");
+        assert!(!app.state().undo.differs_from_preset(), "loaded");
+        app.update(Message::ParamDisplay(crate::param_display::Event::Wheel {
+            band: BandId::new(0).expect("band id"),
+            field: crate::param_display::layout::Field::Gain,
+            notches: 1.0,
+            fine: false,
+            t_ms: 0,
+        }));
+        assert!(app.state().undo.differs_from_preset(), "edited");
+        let dir = temp.store.dir();
+        std::fs::rename(dir.join("Drum bus.json"), dir.join("drum bus.json")).expect("rename");
+
+        assert_eq!(app.save_preset(), Saved::Queued);
+        assert_eq!(app.settle_saves(), [Saved::Written("drum bus".to_owned())]);
+        let file = || temp.store.load("drum bus").expect("the file");
+        assert!(
+            !drum_bus.is_in(&app.state().snapshot),
+            "an edit of the preset"
+        );
+        let tone = |app: &SauceApp| {
+            let dimmed = app.state().undo.differs_from_preset();
+            let holds = file().is_in(&app.state().snapshot);
+            (app.preset_label().to_owned(), dimmed, holds)
+        };
+        assert_eq!(tone(&app), ("drum bus".to_owned(), false, true), "saved");
+        let steps = [
+            (Message::Undo, ("drum bus", true, false)),
+            (Message::Undo, (crate::preset::BUILT_IN, false, false)),
+            (Message::Redo, ("Drum bus", true, false)),
+            (Message::Redo, ("Drum bus", false, true)),
+        ];
+        for (n, (step, (label, dimmed, holds))) in steps.into_iter().enumerate() {
+            app.update(step);
+            assert_eq!(tone(&app), (label.to_owned(), dimmed, holds), "step {n}");
+        }
     }
 }

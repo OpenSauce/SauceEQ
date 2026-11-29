@@ -209,6 +209,12 @@ pub const METER_BAR: Color = rgb(0xE0, 0x10, 0x7A);
 pub const METER_HOLD: Color = INK;
 /// The output meter's lit clip marks (`--c-meter-over`).
 pub const METER_CLIP: Color = rgb(0xFF, 0x5C, 0x64);
+/// The failure message's edge and badge, dark (`--c-fail` = `--c-meter-over`); a mode's is
+/// [`Palette::fail`].
+pub const FAIL: Color = METER_CLIP;
+/// The failure badge's bar, dark (`--c-fail-on` = `--c-plot`, L-1); a mode's is
+/// [`Palette::fail_on`].
+pub const FAIL_ON: Color = PLOT;
 /// The output meter's groove (`--c-meter-track`; `graph::draw::scales::meter_parts`).
 pub const METER_TRACK: Color = rgb(0x1B, 0x1B, 0x1B);
 /// 1 px edge on both sides of the overall curve: the plot's colour (no visible edge).
@@ -536,6 +542,83 @@ pub const MENU_BORDER: Color = rgb(0x3E, 0x3E, 0x3E);
 /// the hover box and the drawers.
 pub const MENU_EDGE_W: f32 = 1.5;
 const _: () = assert!(MENU_EDGE_W == 1.5);
+
+// ---- The help hint's block, which the failure message shares ----
+/// The hint's (and the failure message's) corner radius (`--r-hint`), px.
+pub const HINT_RADIUS: f32 = 12.0;
+/// Its inset above and below the text (`--sz-hint-pad-y`), px.
+pub const HINT_PAD_Y: f32 = 5.0;
+/// Its inset right of the text (`--sz-hint-pad-x`), px.
+pub const HINT_PAD_X: f32 = 10.0;
+/// Where its text starts from the block's left edge (`--sz-hint-in`), px.
+pub const HINT_TEXT_IN: f32 = 31.0;
+/// Its badge's side (`--sz-hint-badge`), px.
+pub const HINT_BADGE: f32 = 16.0;
+/// Its badge's left edge in the block (`--sz-hint-badge-x`), px.
+pub const HINT_BADGE_X: f32 = 8.0;
+/// Its badge's top edge in the block (`--sz-hint-badge-y`), px: a half row, drawn anti-aliased.
+pub const HINT_BADGE_Y: f32 = 4.5;
+/// Its badge's corner radius (`--r-hint-badge`), px.
+pub const HINT_BADGE_RADIUS: f32 = 5.0;
+/// Its first line's baseline from the block's top, px (the message's one line).
+pub const HINT_BASELINE: f32 = 16.45;
+/// The failure badge's bar, width × height (`--sz-msg-mark-w`, `--sz-msg-mark-h`), px: a "no"
+/// mark, half the badge wide, the caret's stroke; its corners `--r-caret`.
+pub const MSG_MARK: (f32, f32) = (8.0, 2.0);
+/// The failure message's gap from its anchor (`--sz-msg-off`): under the preset name's
+/// rectangle, beside a greyed row's column, left of a shown drawer, and the room it keeps inside
+/// the window's edges (L-2, L-3: "≥ 4 inside the window"), px.
+pub const MSG_OFF: f32 = 4.0;
+/// The failure message's height, px: one line, `--sz-hint-pad-y` above and below (L-1: 25).
+pub const MSG_HEIGHT: f32 = 25.0;
+
+const _: () = assert!(HINT_RADIUS == 12.0 && HINT_PAD_Y == 5.0 && HINT_PAD_X == 10.0);
+const _: () = assert!(HINT_TEXT_IN == 31.0 && HINT_BADGE == 16.0 && HINT_BADGE_RADIUS == 5.0);
+const _: () = assert!(HINT_BADGE_X == 8.0 && HINT_BADGE_Y == 4.5 && HINT_BASELINE == 16.45);
+const _: () = assert!(MSG_MARK.0 == 8.0 && MSG_MARK.1 == 2.0 && MSG_OFF == 4.0);
+const _: () = assert!(MSG_HEIGHT == 25.0);
+
+// ---- The about view ----
+// Its block is the menus' (`--mn-block`, `--r-box`, `--mn-edge` `--sw-mn-edge`), its wordmark
+// the bar's (`bar::draw::wordmark`), its rows' text `--fs-bar` / `--fw-bar`.
+/// The view's width at today's licence line (`--sz-about-w`), px: the text column 270 + 2 ×
+/// [`ABOUT_PAD`].
+pub const ABOUT_W: f32 = 286.0;
+/// The view's widest (`--sz-about-w-max`), px: a longer licence line widens it to this at most.
+pub const ABOUT_W_MAX: f32 = 292.0;
+/// The view's height (`--sz-about-h`), px: 8 + 20 + 7 + 3 × 21 + 8 (inset, head, gap, three rows,
+/// inset).
+pub const ABOUT_H: f32 = 106.0;
+/// Its inset on all four sides (`--sz-about-pad`), px.
+pub const ABOUT_PAD: f32 = 8.0;
+/// The gap under the head row (`--sz-about-gap`), px.
+pub const ABOUT_GAP: f32 = 7.0;
+/// The wordmark to the version (`--sz-about-mark-gap`), px.
+pub const ABOUT_MARK_GAP: f32 = 6.0;
+/// The licence, link and fonts rows' height each (`--sz-about-row`), px.
+pub const ABOUT_ROW: f32 = 21.0;
+/// The head row's height, px: the wordmark's own (`--fs-mark` 16 + 2 × `--sz-mark-pad-y` 2).
+pub const ABOUT_HEAD: f32 = 20.0;
+/// The narrowest text column, px (never under 270).
+pub const ABOUT_COLUMN_MIN: f32 = 270.0;
+/// The room the widest line keeps in the column, px (≥ 6).
+pub const ABOUT_LINE_ROOM: f32 = 6.0;
+/// The link's underline: its row this far under the text's baseline, px (baseline + 2,
+/// a whole row).
+pub const ABOUT_UNDERLINE_DROP: f32 = 2.0;
+/// The link's underline's thickness, px (1 px).
+pub const ABOUT_UNDERLINE_W: f32 = 1.0;
+
+const _: () = assert!(ABOUT_W == 286.0 && ABOUT_W_MAX == 292.0 && ABOUT_H == 106.0);
+const _: () = assert!(ABOUT_PAD == 8.0 && ABOUT_GAP == 7.0 && ABOUT_MARK_GAP == 6.0);
+const _: () = assert!(ABOUT_ROW == 21.0 && ABOUT_HEAD == 20.0 && ABOUT_COLUMN_MIN == 270.0);
+const _: () = assert!(ABOUT_LINE_ROOM == 6.0);
+const _: () = assert!(ABOUT_UNDERLINE_DROP == 2.0 && ABOUT_UNDERLINE_W == 1.0);
+const _: () = assert!(
+    ABOUT_PAD + ABOUT_HEAD + ABOUT_GAP + 3.0 * ABOUT_ROW + ABOUT_PAD == ABOUT_H,
+    "the view's height: 8 + 20 + 7 + 3 × 21 + 8 = 106"
+);
+const _: () = assert!(ABOUT_COLUMN_MIN + 2.0 * ABOUT_PAD == ABOUT_W);
 /// The top bar's Help item while its menu is open (`--c-chip-press`).
 pub const BAR_ITEM_OPEN_FILL: Color = rgb(0x35, 0x35, 0x35);
 /// The range button's fill (`--c-chip`; `graph::draw::scales::range_button_shades`); every bar
@@ -979,6 +1062,21 @@ impl Palette {
         let hue = self.band_hues[index % self.band_hues.len()];
         let q = BAND_TIER_QUARTERS[(index / self.band_hues.len()) % BAND_TIER_QUARTERS.len()];
         rgb(mix(hue.r, q), mix(hue.g, q), mix(hue.b, q))
+    }
+
+    /// The failure message's edge and badge (`--c-fail`): a role that
+    /// borrows a value (the `= --x` form) — this palette's `--c-meter-over`
+    /// ([`Self::meter_clip`]), one value, one source.
+    #[must_use]
+    pub const fn fail(&self) -> Color {
+        self.meter_clip
+    }
+
+    /// The failure badge's bar (`--c-fail-on` = `--c-plot`, L-1): this palette's plot ground
+    /// ([`Self::display_bg_mid`]), ink on [`Self::fail`].
+    #[must_use]
+    pub const fn fail_on(&self) -> Color {
+        self.display_bg_mid
     }
 
     /// [`panel_accent`]'s rule with this palette's multi-selection line ([`INK_2`]'s field).

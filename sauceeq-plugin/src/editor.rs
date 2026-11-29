@@ -624,13 +624,24 @@ struct LeasedSource {
 }
 
 impl SampleSource for LeasedSource {
-    fn drain(&mut self, sink: &mut dyn FnMut(&[f32])) -> usize {
+    fn queued(&self) -> usize {
+        let Ok(held) = self.held.lock() else {
+            return 0;
+        };
+        match held.as_ref() {
+            Some(AnalyzerConsumers { post, .. }) if self.post => post.queued(),
+            Some(AnalyzerConsumers { pre, .. }) => pre.queued(),
+            None => 0,
+        }
+    }
+
+    fn drain_at_most(&mut self, max: usize, sink: &mut dyn FnMut(&[f32])) -> usize {
         let Ok(mut held) = self.held.lock() else {
             return 0;
         };
         match held.as_mut() {
-            Some(AnalyzerConsumers { post, .. }) if self.post => post.drain(sink),
-            Some(AnalyzerConsumers { pre, .. }) => pre.drain(sink),
+            Some(AnalyzerConsumers { post, .. }) if self.post => post.drain_at_most(max, sink),
+            Some(AnalyzerConsumers { pre, .. }) => pre.drain_at_most(max, sink),
             None => 0,
         }
     }

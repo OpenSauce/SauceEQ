@@ -1677,7 +1677,7 @@ pub(crate) fn changed_in_box(
 #[test]
 fn post_tone_draws_near_1k_and_the_loop_idles() {
     use crate::app::Message;
-    let (mut rig, _pre, post) = rig_with_analyzer();
+    let (mut rig, pre, post) = rig_with_analyzer();
     assert_eq!(
         rig.app.subscription().units(),
         1,
@@ -1685,6 +1685,8 @@ fn post_tone_draws_near_1k_and_the_loop_idles() {
     );
     let before = rig.frame();
 
+    // The view takes pre and post in step (issue #4): the pre side carries silence.
+    pre.push(&[0.0; 4096]);
     post.push(&sine_48k(1000.0, -12.0, 4096));
     rig.app.update(Message::HostChanged);
     assert_eq!(
@@ -1745,6 +1747,7 @@ fn post_tone_draws_near_1k_and_the_loop_idles() {
     );
 
     // Samples arriving bring the loop back through the same wake path.
+    pre.push(&[0.0; 4096]);
     post.push(&sine_48k(1000.0, -12.0, 4096));
     rig.app.update(Message::HostChanged);
     assert_eq!(
@@ -2225,8 +2228,9 @@ fn a_shape_row_click_through_the_app() {
 }
 
 /// The slope menu through iced: a click on a Low Cut's slope text (487, 628)
-/// opens the slope menu (the menu kind is the model's); a click on the top row (Brickwall)
-/// sets Brickwall as one gesture on Slope. The points through the rig's layout (the slope
+/// opens the slope menu (the menu kind is the model's); a click on the top row (96 dB/oct: no
+/// Brickwall row until its filter exists) sets 96 dB/oct as one gesture on Slope. The points
+/// through the rig's layout (the slope
 /// cell, the open menu's top row; the open text's look test
 /// L-e0 is retired).
 #[test]
@@ -2241,10 +2245,10 @@ fn a_slope_row_click_through_the_app() {
     rig.mock.clear_calls();
     let (x, y) = menu_row(&rig, 0);
     click_at(&mut rig, x, y);
-    assert_eq!(rig.only().slope, Slope::Brickwall);
+    assert_eq!(rig.only().slope, Slope::DbPerOct(96.0));
     assert_eq!(menu(&rig), None);
     let s = ParamId::Band(id, BandParam::Slope);
-    let set = Call::Set(s, ParamValue::Slope(Slope::Brickwall));
+    let set = Call::Set(s, ParamValue::Slope(Slope::DbPerOct(96.0)));
     assert_eq!(rig.mock.calls(), [Call::Begin(s), set, Call::End(s)]);
 }
 

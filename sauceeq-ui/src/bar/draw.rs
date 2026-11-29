@@ -18,11 +18,12 @@ use iced::{Color, Font, Pixels, Point, Rectangle, Size, Vector};
 use super::highlight::{Clock, Highlights};
 use super::layout::{
     ANALYZER_VALUE, COPY, COPY_ARROW_BOX, COPY_GAP, Capture, Content, GLYPH_BOX, HELP, HELP_TEXT,
-    Icon, Item, LIGHT_DARK_MARK, Readout, SLOT_LIVE, SLOT_OTHER, TAG_MARKS, TEXT_ROWS, Tone,
-    ab_segments, analyzer_insides, fit_name, grip_mark, output_insides, preset_name_room,
+    Icon, Item, LIGHT_DARK_MARK, Readout, SAVE, SAVE_TEXT, SLOT_LIVE, SLOT_OTHER, TAG_MARKS,
+    TEXT_ROWS, Tone, ab_segments, analyzer_insides, fit_name, grip_mark, output_insides,
+    preset_name_room,
 };
 use super::output::{gain_scale_text, output_gain_text};
-use super::{BarLook, BarState, Bars, Output, Surface, same_press};
+use super::{BarLook, BarState, Bars, Output, Sources, Surface, same_press};
 use crate::backend::SlotLetter;
 use crate::chrome;
 use crate::glyphs::{
@@ -191,7 +192,12 @@ pub fn bars(
             }
         }
     }
-    let live = (output, preset, state.active_slot, look.freeze);
+    let live = (
+        output,
+        preset,
+        state.active_slot,
+        (look.freeze, look.sources),
+    );
     let strip = matches!(regions.bar.capture, Capture::TopStrip { .. });
     for item in regions.bar.items {
         // The product's grip: [`grip`], below.
@@ -508,7 +514,8 @@ struct Steps {
 impl Steps {
     /// Whether `item`'s block is drawn pressed or open: the press shown is
     /// its own, its panel is open (the analyzer value, the output readouts), `?`'s menu is open,
-    /// or it is the grip and its own size list is open.
+    /// it is the grip and its own size list is open, it is `Save` and the save field is open, or
+    /// it is the preset name and its list is open.
     fn stepped(self, item: &Item, state: &BarState) -> bool {
         let pressed = self.shown.is_some_and(|s| same_press(s, item.content));
         let panel = match item.content {
@@ -518,7 +525,10 @@ impl Steps {
         };
         let open = panel.is_some() && panel == self.look.panel;
         let grip = item.content == super::GRIP && self.look.grip_open;
-        pressed || open || grip || (item.content == HELP && state.help_open)
+        let save = item.content == SAVE && self.look.save_open;
+        let name = item.content == Content::PresetName && self.look.presets_open;
+        let help = item.content == HELP && state.help_open;
+        pressed || open || grip || save || name || help
     }
 }
 
@@ -858,7 +868,7 @@ pub fn segment(frame: &mut Frame, rect: Rectangle, scale: f32) -> Color {
 /// centred on the block's rows (one baseline). Letters are placed by their plain advances, so no
 /// shaper's kerning moves them, and the block's place never follows a measure. `scale`: the
 /// frame's device pixels per logical pixel ([`bars`]).
-fn wordmark(frame: &mut Frame, at: Point, scale: f32) {
+pub(crate) fn wordmark(frame: &mut Frame, at: Point, scale: f32) {
     let p = theme::palette();
     let (first, second) = WORDMARK_TEXT;
     let b = WORDMARK_BLOCK;
@@ -942,14 +952,15 @@ fn fill_rounded_exact(frame: &mut Frame, r: Rectangle, radius: f32, c: Color, sc
 }
 
 /// `item` of `regions` in `tone`; `output` and `preset` give the live texts, `slot` the live A/B
-/// letter, `freeze` the analyzer's freeze (its tag on the product), in a window of `surface`.
+/// letter, `analyzer` the analyzer's freeze (its tag on the product) and its sources (the
+/// value's text), in a window of `surface`.
 fn draw_item(
     frame: &mut Frame,
     regions: &Regions,
     item: &Item,
     window: Size,
     tone: Tone,
-    (output, preset, slot, freeze): (&Output, &str, SlotLetter, bool),
+    (output, preset, slot, analyzer): (&Output, &str, SlotLetter, (bool, Sources)),
     surface: Surface,
 ) {
     let scale = surface.scale;
@@ -971,7 +982,7 @@ fn draw_item(
             frame,
             (item, window),
             (top, tone),
-            (output, freeze),
+            (output, analyzer),
             surface,
         )
     {
@@ -981,6 +992,10 @@ fn draw_item(
     match item.content {
         Content::Logo if strip => wordmark(frame, item.block_rect(window).position(), scale),
         Content::Logo => logo(frame, chrome::constants::LOGO_TAB_AXIS, WORDMARK_CAP_TOP),
+        // The analyzer value names the sources on.
+        Content::Text(_) if item.content == ANALYZER_VALUE => {
+            text(frame, analyzer.1.text(), centre, Alignment::Center, top, c);
+        }
         Content::Text(s) => text(frame, s, centre, Alignment::Center, top, c),
         Content::PresetName => {
             let shown = preset_name_text(preset, regions, window);
@@ -1098,6 +1113,15 @@ fn left_or_preset(
                 text(frame, letter, seg.center_x(), Alignment::Center, top, ink);
             }
         }
+        // `Save` centred on its block in the tone's ink: `ink`, never dim.
+        c_ if c_ == SAVE => text(
+            frame,
+            SAVE_TEXT,
+            block.center_x(),
+            Alignment::Center,
+            top,
+            c,
+        ),
         // `A→B` / `B→A` in the tone's ink, its key `Copy` not drawn.
         c_ if c_ == COPY => {
             let t = slot_copy(block, slot);
@@ -1121,14 +1145,14 @@ fn left_or_preset(
 }
 
 /// The product's right group, `?` and the grip, `item` in `window` with
-/// its text's cap top and its tone; `output` the output section, `freeze` the analyzer's freeze;
-/// in a window of `surface`. Returns whether `item` is one of them (drawn here). Every mark is a
-/// glyph in its slot; a slot whose mode is off draws nothing.
+/// its text's cap top and its tone; `output` the output section, `analyzer` the analyzer's freeze
+/// and its sources; in a window of `surface`. Returns whether `item` is one of them (drawn here).
+/// Every mark is a glyph in its slot; a slot whose mode is off draws nothing.
 fn right_group(
     frame: &mut Frame,
     (item, window): (&Item, Size),
     (top, tone): (f32, Tone),
-    (output, freeze): (&Output, bool),
+    (output, (freeze, sources)): (&Output, (bool, Sources)),
     surface: Surface,
 ) -> bool {
     let scale = surface.scale;
@@ -1139,8 +1163,8 @@ fn right_group(
     let (tag_mark, phase_mark) = TAG_MARKS;
     match item.content {
         // The analyzer mark in `ink_2`, its ink centred on the block's middle row, or
-        // the freeze tag while freeze is on; the source text the build gives centred in its box.
-        Content::Text(source) if item.content == ANALYZER_VALUE => {
+        // the freeze tag while freeze is on; the text of the sources on centred in its box.
+        Content::Text(_) if item.content == ANALYZER_VALUE => {
             let (slot, text_box) = analyzer_insides(block);
             if freeze {
                 let ink = tag(frame, slot, scale);
@@ -1164,7 +1188,7 @@ fn right_group(
             }
             text(
                 frame,
-                source,
+                sources.text(),
                 text_box.center_x(),
                 Alignment::Center,
                 top,

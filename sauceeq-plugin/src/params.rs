@@ -38,10 +38,13 @@ pub(crate) const OUTPUT_GAIN_MAX_DB: f32 = 36.0;
 
 /// Stable id of [`SauceEqParams::gain_scale`] (the `#[id]` attribute takes a
 /// literal; `id_list_is_exact_unique_and_stable` ties the two).
+#[cfg(test)]
 pub(crate) const GAIN_SCALE_ID: &str = "gain_scale";
 /// Stable id of [`SauceEqParams::phase_invert`].
+#[cfg(test)]
 pub(crate) const PHASE_INVERT_ID: &str = "phase_invert";
 /// Stable id of [`SauceEqParams::auto_gain`].
+#[cfg(test)]
 pub(crate) const AUTO_GAIN_ID: &str = "auto_gain";
 
 /// Depth default: host value 1.0 = 100 % (a
@@ -58,7 +61,8 @@ const _: () = assert!(GAIN_SCALE_DEFAULT == 1.0 && !PHASE_INVERT_DEFAULT && !AUT
 /// 4 = 24 VERIFIED by SET5, index 0 = 0 dB/oct INFERRED "0?", order as in
 /// the slope menu's). Shape-independent: an index illegal
 /// for the band's shape is resolved by [`Shape::clamp_slope`] in
-/// [`SauceEqParams::band`].
+/// [`SauceEqParams::band`]. The list and its count stay as the host sees them; Brickwall gives
+/// 96 dB/oct on every shape until the brickwall filter exists.
 pub const SLOPE_BY_INDEX: [Slope; 11] = [
     Slope::DbPerOct(0.0),
     Slope::DbPerOct(6.0),
@@ -363,20 +367,23 @@ fn shape_index_from_name(text: &str) -> Option<i32> {
         .and_then(|i| i32::try_from(i).ok())
 }
 
-/// Host Slope index → slope; out-of-range indices clamp to the ends.
+/// Host Slope index → slope as a cut (the widest slope range) takes it; out-of-range indices
+/// clamp to the ends. The last value, Brickwall, is 96 dB/oct until the brickwall filter exists
+/// ([`Shape::clamp_slope`]), so it reads back as "96 dB/oct".
 fn slope_from_index(i: i32) -> Slope {
     let i = usize::try_from(i.clamp(0, SLOPE_INDEX_MAX)).unwrap_or(0);
-    SLOPE_BY_INDEX[i]
+    Shape::LowCut.clamp_slope(SLOPE_BY_INDEX[i])
 }
 
-/// Typed slope → host Slope index. Brickwall → 10; a dB/oct value (at
+/// Typed slope → host Slope index, as a cut takes it: Brickwall → 96 dB/oct until its filter
+/// exists (then 10); a dB/oct value (at
 /// display precision, [`Slope::quantised`]) → the nearest table entry, ties
 /// to the shallower one, so out-of-range numbers clamp to 0 / 96 like the
 /// UI's. The host Slope is an index, so a fractional slope ("7.7") lands on
 /// its nearest index (SauceEQ's choice; the host handling of typed
 /// fractional slopes is UNVERIFIED).
 fn slope_to_index(slope: Slope) -> i32 {
-    let Slope::DbPerOct(typed) = slope.quantised() else {
+    let Slope::DbPerOct(typed) = Shape::LowCut.clamp_slope(slope).quantised() else {
         return SLOPE_INDEX_MAX;
     };
     let mut best = (0, f32::INFINITY);
@@ -715,9 +722,11 @@ mod tests {
         for i in 0..=9 {
             assert_eq!(parse(&b.shape, &display(&b.shape, i)), Some(i), "shape {i}");
         }
-        for i in 0..=10 {
+        for i in 0..=9 {
             assert_eq!(parse(&b.slope, &display(&b.slope, i)), Some(i), "slope {i}");
         }
+        // The last value reads "96 dB/oct" until Brickwall exists: it parses to 96's index.
+        assert_eq!(parse(&b.slope, &display(&b.slope, 10)), Some(9), "slope 10");
         for on in [false, true] {
             assert_eq!(parse(&b.used, &display(&b.used, on)), Some(on));
             assert_eq!(parse(&b.enabled, &display(&b.enabled, on)), Some(on));
@@ -804,23 +813,25 @@ mod tests {
         assert_eq!(shape_from_index(42), Shape::AllPass);
     }
 
-    // Table: Slope index 0 → 0 (INFERRED), 1 → 6, 2 → 12, 3 → 18, 4 → 24
-    // (VERIFIED SET5), 5 → 30, 6 → 36, 7 → 48, 8 → 72, 9 → 96, 10 → Brickwall.
+    // Table: Slope index 0 → 0, 1 → 6, 2 → 12, 3 → 18, 4 → 24, 5 → 30, 6 → 36, 7 → 48,
+    // 8 → 72, 9 → 96; 10 (Brickwall) → 96 until the brickwall filter exists.
     #[test]
     fn slope_index_table() {
         let db_table = [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 48.0, 72.0, 96.0];
-        let table = db_table.map(db).into_iter().chain([Slope::Brickwall]);
         let params = SauceEqParams::default();
         let p = &params.bands[0].slope;
         assert_eq!(p.preview_plain(0.0), 0);
         assert_eq!(p.preview_plain(1.0), 10);
         assert_eq!(p.default_plain_value(), 2);
-        for (i, slope) in (0..).zip(table) {
+        for (i, slope) in (0..).zip(db_table.map(db)) {
             // Low Cut (shape 2) allows every entry, so nothing is clamped.
             assert_eq!(band_from_plain(2, i, 9.96578, 0.0, 0.5, true).slope, slope);
             assert_eq!(display(p, i), format_slope(slope));
             assert_eq!(parse(p, &format_slope(slope)), Some(i));
         }
+        let last = band_from_plain(2, 10, 9.96578, 0.0, 0.5, true).slope;
+        assert_eq!(last, db(96.0));
+        assert_eq!(display(p, 10), "96 dB/oct");
         // Typed slopes off the table: nearest index, ties shallower, numbers
         // clamp (SauceEQ choice; host handling of fractional slopes UNVERIFIED).
         assert_eq!(parse(p, "7.7"), Some(1));
@@ -828,8 +839,28 @@ mod tests {
         assert_eq!(parse(p, "42 dB/oct"), Some(6));
         assert_eq!(parse(p, "100"), Some(9));
         assert_eq!(parse(p, "-3"), Some(0));
-        assert_eq!(parse(p, "brickwall"), Some(10));
+        assert_eq!(parse(p, "brickwall"), Some(9));
         assert_eq!(parse(p, "steep"), None);
+    }
+
+    // The host's last slope value (Brickwall in the list) on a Low Cut or High Cut, from the
+    // host, from a saved state (the stored index goes through the same conversion) or typed
+    // into the host's field: 96 dB/oct, read back as "96 dB/oct"; the range keeps its 11 values.
+    #[test]
+    fn last_slope_value_on_a_cut_is_96_until_brickwall_exists() {
+        let params = SauceEqParams::default();
+        let p = &params.bands[0].slope;
+        assert_eq!((p.preview_plain(0.0), p.preview_plain(1.0)), (0, 10));
+        assert_eq!(SLOPE_BY_INDEX.len(), 11);
+        assert_eq!(SLOPE_BY_INDEX[10], Slope::Brickwall);
+        for (shape, name) in [(2, "Low Cut"), (4, "High Cut")] {
+            let band = band_from_plain(shape, 10, 9.96578, 0.0, 0.5, true);
+            assert_eq!(band.slope, db(96.0), "{name}");
+            let typed = parse(p, "Brickwall").expect("a value");
+            let band = band_from_plain(shape, typed, 9.96578, 0.0, 0.5, true);
+            assert_eq!(band.slope, db(96.0), "{name}: typed");
+        }
+        assert_eq!(display(p, 10), "96 dB/oct");
     }
 
     // Spec: an index invalid for the shape lands on the shape's nearest legal
@@ -844,10 +875,10 @@ mod tests {
         assert_eq!(slope(5, 1), db(12.0), "6 dB/oct on Notch");
         assert_eq!(slope(1, 0), db(6.0), "0 dB/oct on Low Shelf");
         assert_eq!(slope(9, 10), db(96.0), "Brickwall on All Pass");
-        assert_eq!(slope(4, 10), Slope::Brickwall, "Brickwall on High Cut");
+        assert_eq!(slope(4, 10), db(96.0), "Brickwall on High Cut");
         assert_eq!(slope(6, 0), db(0.0), "0 dB/oct on Band Pass");
         assert_eq!(slope_from_index(-1), db(0.0));
-        assert_eq!(slope_from_index(11), Slope::Brickwall);
+        assert_eq!(slope_from_index(11), db(96.0));
     }
 
     #[test]

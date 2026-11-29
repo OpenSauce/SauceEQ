@@ -174,11 +174,14 @@ pub enum BarButton {
     /// The light / dark button: [`Message::FlipMode`](crate::app::Message::FlipMode), the window's
     /// colour mode to the other one.
     LightDark,
+    /// `Save`: [`Message::SavePreset`](crate::app::Message::SavePreset), on the release over it
+    /// as the preset arrows.
+    Save,
 }
 
 impl BarButton {
-    /// Whether the button is lit under `state`; a dim one ignores clicks. "A/B", Bypass and the
-    /// preset arrows always act.
+    /// Whether the button is lit under `state`; a dim one ignores clicks. "A/B", Bypass, the
+    /// preset arrows and `Save` (never dim) always act.
     // INFERRED: a click on a dim Copy does nothing, as on every dim bar button — a
     // dim Copy was not clicked in any trace.
     #[must_use]
@@ -192,7 +195,8 @@ impl BarButton {
             | BarButton::Previous
             | BarButton::Next
             | BarButton::Analyzer
-            | BarButton::LightDark => true,
+            | BarButton::LightDark
+            | BarButton::Save => true,
         }
     }
 }
@@ -368,9 +372,12 @@ const ON: Lit = Lit::Always(Tone::Normal);
 /// ([`Press::Block`]; the two readouts split theirs at [`OUTPUT_SPLIT`]); the
 /// mark takes none and the grip its padded box. The seven reference
 /// items B1 has no row for (two lower-strip texts, a chevron, the instance dot,
-/// [`ANALYZER_LABEL`], the character icon, the logo tab) and `Save` are not on the product.
+/// [`ANALYZER_LABEL`], the character icon, the logo tab) are not on the product. [`SAVE`] (the
+/// reference has no such item) lies right of ›, its block 42 × 19 at g + 50 + n of
+/// [`preset_group`] — 602 … 643 at 1187, 696 … 737 at 1312, 335 … 376 at 920 — its press box
+/// [`SAVE_TEXT`]'s ink box as drawn (610 … 635 × 8 … 16 at 1187), centred on the block.
 #[rustfmt::skip] // One row per item, aligned like table B1; rustfmt would split each row.
-pub const ITEMS: [Item; 15] = [
+pub const ITEMS: [Item; 16] = [
     //           content         tone anchor      block                             press box                         press
     product_item(Logo,           ON,  TL,     ((8.0, 88.0), (3.0, 22.0)),       ((8.0, 88.0), (3.0, 22.0)),       Press::None),
     product_item(I(LightDark),   ON,  TL,     ((96.0, 119.0), (3.0, 21.0)),     ((102.0, 113.0), (6.5, 17.5)),    Press::Block),
@@ -379,6 +386,7 @@ pub const ITEMS: [Item; 15] = [
     product_item(I(Previous),    ON,  PGL,    ((372.0, 393.0), (3.0, 21.0)),    ((380.0, 385.0), (8.0, 15.0)),    Press::Block),
     product_item(PresetName,     PR,  PGN,    ((394.0, 573.0), (3.0, 21.0)),    ((448.0, 518.0), (7.0, 17.0)),    Press::Block),
     product_item(I(Next),        ON,  PGR,    ((574.0, 595.0), (3.0, 21.0)),    ((582.0, 586.0), (8.0, 15.0)),    Press::Block),
+    product_item(SAVE,           ON,  PGR,    ((602.0, 643.0), (3.0, 21.0)),    ((610.0, 635.0), (8.0, 16.0)),    Press::Block),
     product_item(AB,             ON,  PGR,    ((658.0, 703.0), (3.0, 21.0)),    ((673.0, 688.0), (7.0, 17.0)),    Press::Block),
     product_item(T("Copy"),      CP,  PGR,    ((708.0, 749.0), (3.0, 21.0)),    ((717.0, 740.0), (7.0, 17.0)),    Press::Block),
     product_item(ANALYZER_VALUE, ON,  TR,     ((860.0, 947.0), (3.0, 21.0)),    ((891.0, 934.0), (7.0, 17.0)),    Press::Block),
@@ -388,6 +396,22 @@ pub const ITEMS: [Item; 15] = [
     product_item(HELP,           ON,  TR,     ((1157.0, 1182.0), (3.0, 21.0)),  ((1160.0, 1179.0), (7.0, 17.0)),  Press::Block),
     product_item(I(Resize),      ON,  BR,     ((1170.0, 1180.0), (695.0, 705.0)), ((1170.0, 1180.0), (695.0, 705.0)), Press::Box),
 ];
+
+/// `Save`'s block: 42 wide, its left edge 50 px right of the group's left edge g plus the
+/// name's width n ([`preset_group`]): 6 px right of ›'s slot (g + 22 + n … g + 44 + n), so its
+/// row's anchor is [`GroupPart::Right`] (602 at 1187, where g 372 and n 180).
+pub const SAVE_FROM_GROUP: f32 = 50.0;
+/// `Save`'s block width, px (the design's 42 × 19).
+pub const SAVE_WIDTH: f32 = 42.0;
+const _: () = {
+    let save = &ITEMS[7];
+    assert!(matches!(save.content, Content::Text(t) if same_text(t, SAVE_TEXT)));
+    assert!(save.block.width == SAVE_WIDTH && SAVE_WIDTH == 42.0 && SAVE_FROM_GROUP == 50.0);
+    assert!(save.block.x == GROUP_AT_REFERENCE + SAVE_FROM_GROUP + NAME_AT_REFERENCE.1);
+    // Its press box centred on the block (an odd pixel left).
+    let w = save.x.1 + 1.0 - save.x.0;
+    assert!(save.x.0 - save.block.x == (SAVE_WIDTH - w - (SAVE_WIDTH - w) % 2.0) / 2.0);
+};
 
 /// The rows every product item's block lies on, inclusive (`--sz-item-y` 3, `--sz-item-h` 19):
 /// three rows of the bar's ground above (0 … 2) and
@@ -414,7 +438,7 @@ const _: () = {
 /// gain's begins here — the boundary the build kept (963 … 995 | 996 … 1031).
 pub const OUTPUT_SPLIT: f32 = 996.0;
 const _: () = {
-    let (scale, gain) = (&ITEMS[10], &ITEMS[11]);
+    let (scale, gain) = (&ITEMS[11], &ITEMS[12]);
     assert!(
         matches!(scale.content, Content::Readout(Readout::GainScale))
             && matches!(gain.content, Content::Readout(Readout::OutputGain))
@@ -463,7 +487,7 @@ const _: () = assert!(
 );
 const _: () = {
     // The A / B block holds its two segments and three insets exactly (46 = 2 + 20 + 2 + 20 + 2).
-    let ab = &ITEMS[7];
+    let ab = &ITEMS[8];
     assert!(matches!(ab.content, Content::AB));
     assert!(ab.block.width == 3.0 * SEGMENT_INSET + 2.0 * AB_SEGMENT.width);
     assert!(ab.block.height == 2.0 * SEGMENT_INSET + AB_SEGMENT.height);
@@ -514,15 +538,15 @@ const _: () = {
     let output = pad + scale + sep + gain + slots_in + 3.0 * SLOT.0 + 2.0 * SLOT.1 + pad_r;
     assert!(
         output == 146.0
-            && matches!(ITEMS[10].content, Content::Readout(Readout::GainScale))
-            && ITEMS[10].block.width == 146.0,
+            && matches!(ITEMS[11].content, Content::Readout(Readout::GainScale))
+            && ITEMS[11].block.width == 146.0,
         "output block: 146"
     );
     let analyzer = ANLZ_PAD + ANLZ_SLOT.width + ANLZ_GAP + ANLZ_TEXT + ANLZ_PAD;
     assert!(
         analyzer == 88.0
-            && matches!(ITEMS[9].content, Content::Text(t) if same_text(t, "Pre+Post"))
-            && ITEMS[9].block.width == 88.0,
+            && matches!(ITEMS[10].content, Content::Text(t) if same_text(t, "Pre+Post"))
+            && ITEMS[10].block.width == 88.0,
         "analyzer block: 88"
     );
     assert!(ANLZ_SLOT.height == SLOT.0 && SLOT_DOWN == (19.0 - SLOT.0) / 2.0);
@@ -781,13 +805,24 @@ pub fn button_at(regions: &Regions, window: Size, p: Point) -> Option<BarButton>
         Content::Icon(Icon::Next) => Some(BarButton::Next),
         c if c == ANALYZER_VALUE => Some(BarButton::Analyzer),
         Content::Icon(Icon::LightDark) => Some(BarButton::LightDark),
+        c if c == SAVE => Some(BarButton::Save),
         _ => None,
     }
 }
 
 /// The analyzer value: its hit rectangle is the analyzer panel's trigger (the
-/// measured hover lit on "Pre+Post", not on the [`ANALYZER_LABEL`]).
-pub const ANALYZER_VALUE: Content = Content::Text("Pre+Post");
+/// measured hover lit on "Pre+Post", not on the [`ANALYZER_LABEL`]). The item's key; the text
+/// drawn follows the sources on ([`super::Sources::text`]).
+pub const ANALYZER_VALUE: Content = Content::Text(ANALYZER_PRE_POST);
+
+/// The analyzer value's texts (the design spec's wording table): both sources on …
+pub const ANALYZER_PRE_POST: &str = "Pre+Post";
+/// … the pre-EQ spectrum only …
+pub const ANALYZER_PRE: &str = "Pre";
+/// … the post-EQ spectrum only …
+pub const ANALYZER_POST: &str = "Post";
+/// … and none.
+pub const ANALYZER_OFF: &str = "Off";
 
 /// The hit rectangle of the first item of `regions` with `content` in `window` (empty if there is
 /// none).
@@ -892,6 +927,13 @@ pub fn on_output_gain(regions: &Regions, window: Size, p: Point) -> bool {
 
 /// The help item's text.
 pub const HELP_TEXT: &str = "?";
+
+/// The `Save` button's text.
+pub const SAVE_TEXT: &str = "Save";
+
+/// The `Save` button: a click on it saves the live state over the loaded preset
+/// ([`Message::SavePreset`](crate::app::Message::SavePreset)).
+pub const SAVE: Content = Content::Text(SAVE_TEXT);
 
 /// The help item: a left press on it opens the help menu (`crate::menus::help`).
 pub const HELP: Content = Content::Text(HELP_TEXT);

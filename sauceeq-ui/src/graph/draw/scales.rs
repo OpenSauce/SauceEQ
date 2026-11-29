@@ -427,7 +427,7 @@ const _: () = assert!(TEXT_TOP_INTO_PIXEL > 0.0 && TEXT_TOP_INTO_PIXEL < 0.5);
 /// on: cosmic-text's `line_y` (the font's ascent and descent centred in the [`TextStyle::rows`]
 /// line), rounded as both of iced's text renderers round it (`iced_tiny_skia` `text::draw`,
 /// cryoglyph `text_render`).
-fn drawn_baseline_below_top(style: TextStyle, content: &str) -> f32 {
+pub(crate) fn drawn_baseline_below_top(style: TextStyle, content: &str) -> f32 {
     use iced::advanced::graphics::text::cosmic_text::{Buffer, Metrics};
     use iced::advanced::graphics::text::{font_system, to_attributes, to_shaping};
     use iced::widget::text::Shaping;

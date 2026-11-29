@@ -279,8 +279,8 @@ fn slope_wheel(eq: &EqState, band: BandId, notches: f32, fine: bool) -> Vec<Acti
 /// The plain wheel on a slope (the box's slope value, the band panel's slope text): each used
 /// band of `bands` with a slope one fixed step per whole notch (`Slope::next_fixed`), up steeper,
 /// stopping at both ends; one gesture on the slopes that change, nothing if none does.
-// VERIFIED on the panel's slope text (Low Cut 0 … 96, Brickwall; up
-// steeper; stops at both ends); "the same holds for the slope value in the EQ parameter
+// VERIFIED on the panel's slope text (Low Cut 0 … 96, up steeper, stops at both ends; the
+// Brickwall step above 96 returns when its filter exists); "the same holds for the slope value in the EQ parameter
 // display". INFERRED → harness group H6: one step per whole notch (a touchpad's
 // fraction steps nothing).
 #[must_use]

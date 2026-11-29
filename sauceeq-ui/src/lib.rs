@@ -13,6 +13,7 @@
 //! [`knob`], [`overlay`], [`widgets`] and [`chrome`] are the base widgets;
 //! `panel/`, `menus/` and the rest build on them.
 
+pub mod about;
 pub mod analyzer_view;
 pub mod app;
 pub mod backend;

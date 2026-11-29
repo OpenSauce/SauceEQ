@@ -322,3 +322,41 @@ pub fn band_curve_at(eq: &EqState, layout: &Layout, p: Point) -> Option<BandId> 
     }
     best.map(|(_, band)| band)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::DisplayRange;
+    use crate::graph::layout::FreqView;
+    use crate::regions::Regions;
+
+    /// The display's target never lies under the preset name. On the product the name is cut to
+    /// its block (n: 180 at 1187, 85 at 920) and the top strip captures every press above its
+    /// rows, so every pixel of the press columns `on_preset_name` takes for a long name is a control, at
+    /// the largest and the smallest width.
+    #[test]
+    fn the_display_never_targets_under_a_long_preset_name() {
+        let long = "Mastering chain for the long evening session";
+        let eq = EqState::default();
+        let regions = &Regions::PRODUCT;
+        for (w, h) in [(1187.0, 712.0), (920.0, 384.0)] {
+            let window = iced::Size::new(w, h);
+            let layout = Layout::new(window, regions, DisplayRange::Db12, FreqView::full());
+            let width = bar::draw::preset_name_width(long, regions, window);
+            let (left, right) = bar::layout::preset_name_room(regions, window);
+            assert!(width <= right - left, "cut to the room at {w}: {width}");
+            let mut checked = 0;
+            for y in 0..24 {
+                for x in (left.floor() as i32 - 6)..(right.ceil() as i32 + 6) {
+                    let at = iced::Point::new(x as f32 + 0.5, y as f32 + 0.5);
+                    if bar::layout::on_preset_name(regions, window, at, width) {
+                        let p = Point::new(f64::from(at.x), f64::from(at.y));
+                        assert_eq!(hit(&eq, &layout, p), Target::Control, "({x}, {y}) at {w}");
+                        checked += 1;
+                    }
+                }
+            }
+            assert!(checked > 1000, "the name's columns at {w}: {checked}");
+        }
+    }
+}

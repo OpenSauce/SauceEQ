@@ -68,7 +68,7 @@ pub(crate) fn deep_rows() -> Vec<Row> {
 pub(crate) const BELL: RowAt = RowAt::Third(2, 3, 0);
 
 // A6: the routing row numbers and `command_at` are one pair: every row of the three-deep menu
-// round-trips, no two share a number; depth 0 and 1 stay `i` and `256 · (i + 1) + j` bit for bit;
+// round-trips, no two share a number; depth 0 and 1 are `i` and `65 536 · (i + 1) + j`;
 // at depth 2 a separator, a greyed row and a ▸ row are frame (rule 2).
 #[test]
 fn routing_rows_round_trip_every_row_of_a_three_deep_menu() {
@@ -94,10 +94,17 @@ fn routing_rows_round_trip_every_row_of_a_three_deep_menu() {
     assert_eq!(numbers.len(), every.len(), "distinct");
     // Depth 0 and 1, as before; one depth-2 number pinned.
     assert_eq!(routing_row(RowAt::Main(4)), 4);
-    assert_eq!(routing_row(RowAt::Sub(2, 3)), 256 * 3 + 3);
-    assert_eq!(routing_row(RowAt::Sub(0, 0)), 256);
-    assert_eq!(routing_row(RowAt::Third(2, 3, 4)), 256 * (256 * 3 + 4) + 4);
-    assert_eq!(row_at(256 * 3 + 3), RowAt::Sub(2, 3));
+    assert_eq!(routing_row(RowAt::Sub(2, 3)), 65_536 * 3 + 3);
+    assert_eq!(routing_row(RowAt::Sub(0, 0)), 65_536);
+    assert_eq!(
+        routing_row(RowAt::Third(2, 3, 4)),
+        65_536 * (65_536 * 3 + 4) + 4
+    );
+    assert_eq!(row_at(65_536 * 3 + 3), RowAt::Sub(2, 3));
+    // A menu row past 255 (the preset list's 300th row) stays a menu row.
+    assert_eq!(routing_row(RowAt::Main(300)), 300);
+    assert_eq!(row_at(300), RowAt::Main(300));
+    assert_eq!(row_at(MENU_ROWS - 1), RowAt::Main(65_534));
     // Rule 2 at depth 2.
     let path = Some((2, Some(3)));
     let spots: Vec<Spot> = (0..5).map(|k| spot(&rows, path, Hit::Third(k))).collect();

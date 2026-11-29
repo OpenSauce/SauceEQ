@@ -77,7 +77,7 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
-        let mut plugin = SauceEq::default();
+        let mut plugin = SauceEq::starting_from(None);
         let layout = AudioIOLayout {
             main_input_channels: NonZeroU32::new(2),
             main_output_channels: NonZeroU32::new(2),
