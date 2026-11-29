@@ -3129,6 +3129,11 @@ mod tests {
     /// C1 a: the floor is the minimum at the lowest scale the window can reach. On a desktop at
     /// 150 % that is 100 % (`Step(100)`): 920 × 384, not 1380 × 576. At 75 % (Xft.dpi 72) it is
     /// the system scale: 690 × 288.
+    ///
+    /// Not on macOS: there the wrapper's native size is in points, so the sizes this fake host
+    /// records at a system scale other than 1 are the px divided by it (613 × 256 for the first).
+    /// Ardour's floor is an X11 matter.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn ardour_floor_is_the_minimum_at_the_lowest_scale() {
         for kind in BOTH {

@@ -3,14 +3,14 @@
 | File | System |
 | --- | --- |
 | `SauceEQ-<version>-linux-x86_64.tar.gz` | Linux, x86_64 |
-| `SauceEQ-<version>-windows-x86_64.zip` | Windows, x86_64 — **untested** |
+| `SauceEQ-<version>-windows-x86_64.zip` | Windows, x86_64 |
 | `SauceEQ-<version>-macos-universal.zip` | macOS, Intel and Apple silicon (one universal build) — **untested**, unsigned |
 
 Each archive holds `SauceEQ.clap` and `SauceEQ.vst3`; its `.sha256` file checks the download
 (`sha256sum -c <file>.sha256`, or `shasum -a 256 -c` on macOS).
 
-**Windows and macOS builds are untested.** They are built and their tests run automatically, but no
-one has yet tried them in a host. Reports are welcome — please open an issue.
+**The macOS build is untested.** It is built and its tests run automatically, but no one has yet
+tried it in a host. Reports are welcome — please open an issue.
 
 **macOS builds are unsigned and not notarized**, so macOS blocks them the first time. To open them,
 either:

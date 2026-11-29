@@ -43,6 +43,6 @@ The first public build.
 - Not all of the output panel's controls work yet.
 - In Ardour, a mono track or bus runs the VST3 as stereo with the same signal on both channels, so
   the meter shows two equal tracks.
-- The Windows and macOS builds are untested — they are built and tested automatically, but no one
-  has tried them in a host yet.
+- The macOS build is untested — it is built and tested automatically, but no one has tried it in a
+  host yet.
 - The macOS builds are unsigned and not notarized; the release notes say how to open them.

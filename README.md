@@ -38,9 +38,9 @@ curl -fsSL -o /tmp/SauceEQ.zip https://github.com/OpenSauce/SauceEQ/releases/dow
 $z="$env:TEMP\SauceEQ.zip"; $d="$env:TEMP\SauceEQ"; $p="$env:LOCALAPPDATA\Programs\Common"; iwr https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-windows-x86_64.zip -OutFile $z; Expand-Archive $z $d -Force; New-Item -ItemType Directory -Force "$p\CLAP","$p\VST3" | Out-Null; Copy-Item "$d\SauceEQ-v0.1.0-windows-x86_64\SauceEQ.clap" "$p\CLAP" -Recurse -Force; Copy-Item "$d\SauceEQ-v0.1.0-windows-x86_64\SauceEQ.vst3" "$p\VST3" -Recurse -Force
 ```
 
-SauceEQ is developed and used on Linux, in Ardour. The Windows and macOS builds are made automatically
-and nobody has tried them in a host yet, so the two lines above are untried too. If you run them, tell
-me how it went. The macOS builds are unsigned and not notarized.
+SauceEQ is developed on Linux, in Ardour. A few people use it on Windows. The macOS build is made
+automatically and nobody has tried it in a host yet; it's unsigned and not notarized. The macOS and
+Windows install lines above are untried too. If you run them, tell me how it went.
 
 Or download by hand:
 
