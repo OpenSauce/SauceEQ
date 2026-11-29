@@ -1,0 +1,76 @@
+name: Bug report
+description: Something in SauceEQ does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. One problem per report, please.
+  - type: input
+    id: version
+    attributes:
+      label: SauceEQ version
+      description: The release you downloaded, for example `v0.1.0-alpha`.
+      placeholder: v0.1.0-alpha
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - Windows
+        - macOS (Intel)
+        - macOS (Apple silicon)
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: Operating system version
+      description: For example Ubuntu 24.04, Windows 11 23H2, macOS 15.1.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host and its version
+      description: The program you load SauceEQ in, with its version — for example Ardour 8.10.
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: Plug-in format
+      options:
+        - CLAP
+        - VST3
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: From loading the plug-in to the problem, one step per line.
+      placeholder: |
+        1. Insert SauceEQ on a stereo track.
+        2. Click the display to add a band.
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: What you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+      description: What happened instead. Screenshots, recordings and the host's log help.
+    validations:
+      required: true

@@ -1,0 +1,11 @@
+[package]
+name = "sauceeq-dsp"
+description = "SauceEQ filters, cascaded slopes and analytic magnitude response. No GUI or plugin-framework dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Boundary: no `iced*`, no `nih_plug`, no `baseview`.
+# Enforced by tests/boundaries.rs.
+[dependencies]
+realfft = "3"

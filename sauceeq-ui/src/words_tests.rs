@@ -1,0 +1,381 @@
+//! The words' tests: every expected text is the words list's,
+//! written here as a literal and
+//! compared as a whole string with the constant the build draws. Measurements go through the
+//! build's own `bar::draw::advance` and `widgets::menu::label_width` after
+//! [`theme::load_fonts`]; no test builds a `SauceApp`. C1, C11 and C16 are withdrawn by the
+//! slice (their texts are not built); the other numbers are the slice's.
+
+use iced::Size;
+use sauceeq_dsp::band::{BandId, BandParams, Shape};
+
+use crate::backend::{DisplaySwitch, DisplaySwitches};
+use crate::bar::draw::{advance, preset_name_text};
+use crate::bar::layout::{ANALYZER_LABEL_TEXT, HELP_TEXT, TEXT_ROWS};
+use crate::graph::draw::scales::text_size;
+use crate::menus::context::Laid;
+use crate::menus::context::items::{self, Command, Row};
+use crate::menus::help;
+use crate::menus::shape as shape_menu;
+use crate::menus::window_size::Lists;
+use crate::model::EqState;
+use crate::panel::KnobId;
+use crate::panel::constants::{VALUE_TEXT_FACE, VALUE_TEXT_PX};
+use crate::panel::widget::LABEL_ROWS;
+use crate::preset::{BUILT_IN, Preset, Store};
+use crate::regions::Regions;
+use crate::scenes::overlay_states::TIP_TITLE;
+use crate::theme::{self, FONT, FONT_SEMIBOLD};
+use crate::widgets::menu::label_width;
+
+/// The reference window, 1187 × 712 (`bar/tests.rs` keeps its own private copy).
+pub(crate) const REF: Size = Size::new(1187.0, 712.0);
+
+/// An EQ holding `bands` (shape, frequency in Hz, gain in dB), each enabled.
+fn eq_with(bands: &[(Shape, f64, f64)]) -> EqState {
+    let mut eq = EqState::default();
+    for &(shape, freq_hz, gain_db) in bands {
+        eq.create_band(BandParams {
+            freq_hz,
+            gain_db,
+            ..BandParams::default_for(shape)
+        })
+        .expect("a free band");
+    }
+    eq
+}
+
+/// Band `i` (0-based) bypassed.
+fn bypass(eq: &mut EqState, i: u8) {
+    let band = BandId::new(i).expect("band id");
+    eq.snapshot.band_mut(band).params.enabled = false;
+}
+
+/// The rows' labels, `None` for a separator.
+fn labels(rows: &[Row]) -> Vec<Option<&str>> {
+    rows.iter().map(Row::label).collect()
+}
+
+/// A row's command, enabled or not (`Row::command` answers only for an enabled row).
+fn command_of(row: &Row) -> Option<Command> {
+    match row {
+        Row::Action { command, .. } => Some(*command),
+        _ => None,
+    }
+}
+
+/// Whether no row of `rows` is drawn with a check.
+fn none_checked(rows: &[Row]) -> bool {
+    !rows
+        .iter()
+        .any(|r| matches!(r, Row::Action { checked: true, .. }))
+}
+
+/// The bar's text size and face ([`advance`] as the bars draw).
+fn bar_advance(text: &str) -> f32 {
+    advance(text, FONT, text_size(TEXT_ROWS))
+}
+
+// The built-in preset is `Flat`; it is the reserved name in any case.
+#[test]
+fn words_default_preset_is_flat() {
+    assert_eq!(BUILT_IN, "Flat");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("words-tests-no-such-dir");
+    assert!(!dir.exists(), "{} must not exist", dir.display());
+    let store = Store::at(&dir);
+    assert_eq!(store.list().names, ["Flat"]);
+    assert_eq!(store.load("fLAT"), Ok(Preset::default()));
+    assert!(!dir.exists(), "nothing is written");
+}
+
+// The knob labels.
+#[test]
+fn words_knob_labels() {
+    assert_eq!(KnobId::ALL.map(KnobId::label), ["Freq", "Gain", "Q"]);
+}
+
+// The ten shape names in menu order; the ninth is `Even Tilt`.
+#[test]
+fn words_ninth_shape_is_even_tilt() {
+    assert_eq!(
+        Shape::ALL.map(Shape::name),
+        [
+            "Bell",
+            "Low Shelf",
+            "Low Cut",
+            "High Shelf",
+            "High Cut",
+            "Notch",
+            "Band Pass",
+            "Tilt Shelf",
+            "Even Tilt",
+            "All Pass",
+        ]
+    );
+}
+
+// `Band`, a space, the number, " · " (U+00B7), the knob's label.
+#[test]
+fn words_tooltip_title_names_band_and_parameter() {
+    assert_eq!(TIP_TITLE, "Band 1 \u{00B7} Slope");
+}
+
+// The band menu. A bypassed band's first row is held (§6 "Held"): its
+// text is not asserted here (a reference test pins the build's).
+#[test]
+fn words_band_menu_texts() {
+    let band = BandId::new(0).expect("band id");
+    let mut eq = eq_with(&[(Shape::Bell, 1000.0, 6.0)]);
+    let rows = items::band_rows(&eq, band, &[]);
+    let want = [
+        Some("Bypass"),
+        Some("Flip gain"),
+        None,
+        Some("Shape"),
+        Some("Slope"),
+        None,
+        Some("Cut"),
+        Some("Copy"),
+        Some("Paste"),
+        None,
+        Some("Delete"),
+    ];
+    assert_eq!(labels(&rows), want);
+    assert!(none_checked(&rows), "no row checked at the top level");
+    bypass(&mut eq, 0);
+    let rows = items::band_rows(&eq, band, &[]);
+    assert_eq!(rows[1].label(), Some("Flip gain"));
+    assert_eq!(command_of(&rows[0]), Some(Command::Bypass));
+    let low_cut = eq_with(&[(Shape::LowCut, 50.0, 0.0)]);
+    let rows = items::band_rows(&low_cut, band, &[]);
+    assert!(!labels(&rows).contains(&Some("Flip gain")), "{rows:?}");
+}
+
+// The background menu (three rows built with
+// `Flip all gains`, `Cut all bands`, `Copy all bands`; the band menu keeps
+// `Flip gain`, `Cut`, `Copy`, `words_band_menu_texts`). Every band bypassed, row 2 is
+// held: its text is not asserted here (a reference test pins the build's).
+#[test]
+fn words_background_menu_texts() {
+    let mut eq = eq_with(&[(Shape::Bell, 1000.0, 6.0), (Shape::LowCut, 50.0, 0.0)]);
+    let rows = items::background_rows(&eq, &[]);
+    let want = [
+        Some("Select all"),
+        None,
+        Some("Bypass all bands"),
+        Some("Flip all gains"),
+        None,
+        Some("Cut all bands"),
+        Some("Copy all bands"),
+        Some("Paste"),
+        None,
+        Some("Delete all bands"),
+    ];
+    assert_eq!(labels(&rows), want);
+    assert!(none_checked(&rows), "nothing checked");
+    bypass(&mut eq, 0);
+    let rows = items::background_rows(&eq, &[]);
+    assert_eq!(rows[2].label(), Some("Bypass all bands"), "one bypassed");
+    let rows = items::background_rows(&eq_with(&[]), &[]);
+    assert_eq!(rows[2].label(), Some("Bypass all bands"), "no band");
+    bypass(&mut eq, 1);
+    let rows = items::background_rows(&eq, &[]);
+    let read = [3, 5, 6, 9].map(|i| rows[i].label());
+    let want = [
+        "Flip all gains",
+        "Cut all bands",
+        "Copy all bands",
+        "Delete all bands",
+    ]
+    .map(Some);
+    assert_eq!(read, want, "both bypassed");
+    assert_eq!(command_of(&rows[2]), Some(Command::BypassAll));
+}
+
+// The ? menu's three switch rows, found by command.
+#[test]
+fn words_help_menu_texts() {
+    let names: Vec<&str> = DisplaySwitch::ALL.iter().map(|&s| help::label(s)).collect();
+    assert_eq!(
+        names,
+        ["Auto-expand range", "New-band preview", "Hover box"]
+    );
+    let rows = help::rows(DisplaySwitches::default(), None);
+    for &s in DisplaySwitch::ALL {
+        let row = rows
+            .iter()
+            .find(|r| command_of(r) == Some(Command::Switch(s)));
+        let Some(Row::Action { label, checked, .. }) = row else {
+            panic!("{s:?}: no row");
+        };
+        assert_eq!(label, help::label(s), "{s:?}");
+        assert!(checked, "{s:?} is on by default");
+    }
+}
+
+// Every new text fits its place's room whole. The test pins the inequalities and the
+// menus' rooms on the product (re-stated by the list form); the measured values are printed.
+#[test]
+fn words_new_texts_fit_their_rooms() {
+    theme::load_fonts();
+    assert_eq!(preset_name_text("Flat", &Regions::PRODUCT, REF), "Flat");
+    println!("Flat: advance {:.3}", bar_advance("Flat"));
+    // Each text in the face and size it is drawn in: the shape well's name in
+    // `VALUE_TEXT_FACE` (Nunito 850) at `VALUE_TEXT_PX` (`--fs-value` 12.5), every one of the ten
+    // in the name room of 71 px — the longest `High Shelf`, 63.65 —;
+    // the shape menu's rows in `FONT` at `menus::shape::NAME_ROWS`.
+    let mut longest = ("", 0.0_f32);
+    for shape in Shape::ALL {
+        let name = shape.name();
+        let width = advance(name, VALUE_TEXT_FACE, VALUE_TEXT_PX);
+        println!("{name}: shape well's name {width:.3}");
+        assert!(width <= 71.0, "shape well's name {name}: {width}");
+        if width > longest.1 {
+            longest = (name, width);
+        }
+    }
+    assert_eq!(longest.0, "High Shelf");
+    assert!(
+        (longest.1 - 63.65).abs() <= 0.05,
+        "High Shelf: {}",
+        longest.1
+    );
+    let even_tilt = Shape::FlatTilt.name();
+    let row = advance(even_tilt, FONT, text_size(shape_menu::NAME_ROWS));
+    println!("{even_tilt}: menu row {row:.3}");
+    assert!(row <= 58.0, "shape menu: {row}");
+    for id in [KnobId::Freq, KnobId::Gain] {
+        let width = advance(id.label(), FONT_SEMIBOLD, text_size(LABEL_ROWS));
+        println!("{}: advance {width:.3}", id.label());
+        assert!(width <= 56.0, "{}: {width}", id.label());
+    }
+    let band = BandId::new(0).expect("band id");
+    let bell = eq_with(&[(Shape::Bell, 1000.0, 6.0)]);
+    let mut bell_bypassed = bell.clone();
+    bypass(&mut bell_bypassed, 0);
+    let low_cut = eq_with(&[(Shape::LowCut, 50.0, 0.0)]);
+    let two = eq_with(&[(Shape::Bell, 1000.0, 6.0), (Shape::LowCut, 50.0, 0.0)]);
+    let mut one_bypassed = two.clone();
+    bypass(&mut one_bypassed, 0);
+    let mut both_bypassed = one_bypassed.clone();
+    bypass(&mut both_bypassed, 1);
+    let menus = [
+        ("band, Bell", items::band_rows(&bell, band, &[])),
+        (
+            "band, Bell bypassed",
+            items::band_rows(&bell_bypassed, band, &[]),
+        ),
+        ("band, Low Cut", items::band_rows(&low_cut, band, &[])),
+        ("background, two", items::background_rows(&two, &[])),
+        (
+            "background, one bypassed",
+            items::background_rows(&one_bypassed, &[]),
+        ),
+        (
+            "background, none",
+            items::background_rows(&eq_with(&[]), &[]),
+        ),
+        (
+            "background, both bypassed",
+            items::background_rows(&both_bypassed, &[]),
+        ),
+        (
+            "help",
+            help::rows(DisplaySwitches::default(), Some(&Lists::fresh())),
+        ),
+    ];
+    // Re-stated by the list form: the product's rooms — at the token widths
+    // (band 150, background 155, `?` 190, the shape submenu 150, the slope submenu
+    // 124) a row's text has w − 46, 19 less on a submenu row, 26 less beside a shape mark
+    // (78 at 150); each label measured as the list draws it.
+    let product = &Regions::PRODUCT;
+    let shape_rows = |rows: &[Row]| -> Vec<Row> {
+        let sub = rows.iter().find(|r| r.label() == Some(items::SHAPE));
+        sub.and_then(Row::submenu)
+            .expect("the shape submenu")
+            .to_vec()
+    };
+    let slope_rows = |rows: &[Row]| -> Vec<Row> {
+        let sub = rows.iter().find(|r| r.label() == Some(items::SLOPE));
+        sub.and_then(Row::submenu)
+            .expect("the slope submenu")
+            .to_vec()
+    };
+    let subs = [
+        ("shape submenu", shape_rows(&menus[0].1), 150.0, 78.0),
+        ("slope submenu, Bell", slope_rows(&menus[0].1), 124.0, 78.0),
+        (
+            "slope submenu, Low Cut",
+            slope_rows(&menus[2].1),
+            124.0,
+            78.0,
+        ),
+    ];
+    let tokens = [150.0, 150.0, 150.0, 155.0, 155.0, 155.0, 155.0, 190.0];
+    assert_eq!(menus.len(), tokens.len(), "one width per menu");
+    let tops = menus.iter().zip(tokens).map(|((menu, rows), w)| {
+        let room = w - 46.0;
+        (*menu, rows.clone(), w, room)
+    });
+    for (menu, rows, w, room) in tops.chain(subs) {
+        let laid = Laid::on(&rows, product);
+        assert_eq!(laid.size().width, w, "{menu}: the token width");
+        for row in &rows {
+            let Some(label) = row.label() else { continue };
+            let room = match row {
+                Row::Submenu { .. } => room - 19.0,
+                _ => room,
+            };
+            let width = label_width(label);
+            println!("{menu}: {label} {width:.3} in {room}");
+            assert!(width <= room, "{menu}: {label} {width} in {room}");
+        }
+    }
+    // `Copy all bands` in the background menu's 109.
+    let copy_all = label_width(items::COPY_ALL);
+    println!("Copy all bands: {copy_all:.3} in 109");
+    assert!(copy_all <= 155.0 - 46.0, "{copy_all}");
+}
+
+// The voice's rules 2 and 3, their mechanical parts, on every text the words list changes (rows 6, 8, 11, 21,
+// 22, 25, 34, 38, 40 – 42, 44 – 47, 53): no trailing ".", no two capitals in a row, no "!", no
+// "…"; labels ≤ 12 characters, menu items ≤ 18, the tooltip title ≤ 16.
+#[test]
+fn words_new_texts_follow_the_voice() {
+    let labels = [
+        BUILT_IN,
+        HELP_TEXT,
+        ANALYZER_LABEL_TEXT,
+        KnobId::Freq.label(),
+        KnobId::Gain.label(),
+        Shape::FlatTilt.name(),
+    ];
+    let menu_items = [
+        items::INVERT_GAIN,
+        items::BYPASS_ALL,
+        items::INVERT_ALL,
+        items::CUT_ALL,
+        items::COPY_ALL,
+        items::DELETE_ALL,
+        help::label(DisplaySwitch::AutoRange),
+        help::label(DisplaySwitch::Previews),
+        help::label(DisplaySwitch::ParamBox),
+    ];
+    let groups = [
+        ("label", &labels[..], 12),
+        ("menu item", &menu_items[..], 18),
+        ("tooltip title", &[TIP_TITLE][..], 16),
+    ];
+    for (kind, texts, most) in groups {
+        for &text in texts {
+            let chars: Vec<char> = text.chars().collect();
+            assert!(!text.ends_with('.'), "{kind} {text:?}: trailing full stop");
+            assert!(!text.contains('!'), "{kind} {text:?}: \"!\"");
+            assert!(!text.contains('\u{2026}'), "{kind} {text:?}: \"…\"");
+            let capitals = chars
+                .windows(2)
+                .any(|w| w[0].is_uppercase() && w[1].is_uppercase());
+            assert!(!capitals, "{kind} {text:?}: two capitals in a row");
+            assert!(chars.len() <= most, "{kind} {text:?}: over {most}");
+        }
+    }
+}

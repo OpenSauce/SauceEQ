@@ -1,0 +1,2902 @@
+//! `SauceApp`: the application root the plugin window and the render harness
+//! both drive.
+//!
+//! It owns the UI's [`EqState`] and the [`ParamBackend`] it talks to the host
+//! through. The render harness builds it on a [`MockBackend`](crate::backend::MockBackend)
+//! and renders [`SauceApp::view`], so a scene proves what the plugin shows; the smoke tests
+//! (`smoke_tests.rs`) drive it through iced's `UserInterface` with real mouse events.
+//!
+//! Spike generation: alongside the real state the app can carry
+//! a **throwaway** [`Spike`] (the synthetic 24-band scene, the canvas caches
+//! and the frame metrics; [`SauceApp::with_spike_scene`]). The plugin editor
+//! turns it on, the scene library never does, so every scene draws the real
+//! display ([`graph::view`]). What the spike fixes for good is the **redraw policy**
+//! every later drawing task follows:
+//!
+//! - `Message::Tick` comes from `iced::window::frames()` (one per frame the
+//!   shell actually drew). While something animates (the analyzer here), the
+//!   app subscribes to it, advances the animation and clears only the layers
+//!   that changed; that redraw produces the next tick. When nothing animates the
+//!   subscription is dropped and an idle window does not redraw at all.
+//!   `IcedNiceSettings::always_redraw` stays `false`.
+//! - Every state change clears exactly the caches it affects (see
+//!   [`SauceApp::update`]); nothing else is ever regenerated. Regeneration
+//!   itself is coalesced to one per frame by the shell (`graph/widget` docs).
+//! - Metrics are logged to stderr once per second (`sauceeq-s2 …` lines) from
+//!   the canvas `draw`, i.e. only while frames are drawn: an idle window logs
+//!   nothing at all, and the headless harness never draws twice, so it stays
+//!   silent.
+//!
+//! The live analyzer follows that policy; its wake path is documented in `sauceeq-plugin`'s `editor.rs`.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Instant;
+
+use iced::widget::Stack;
+use iced::{Element, Length, Size, Subscription, window};
+use sauceeq_dsp::band::BandId;
+
+use crate::analyzer_view::{AnalyzerView, BoxedSource, resolution_of};
+use crate::backend::ab::{through_host, with_ui_of};
+use crate::backend::{
+    AbSlots, BandParam, DisplayRange, EqSnapshot, OutputParam, ParamBackend, ParamId, ParamValue,
+    PendingSwitch, SetOutcome,
+};
+use crate::bar::BarState;
+use crate::entry;
+use crate::graph;
+use crate::graph::draw::analyzer::Spectra;
+use crate::graph::interaction::Action;
+use crate::graph::interaction::constants::WHEEL_UNDO_GROUP_MS;
+use crate::graph::widget::{self, GraphEvent, Layers, Metrics, SpikeScene};
+use crate::menus::context::{self, ContextMenu};
+use crate::menus::range::{self, RangeMenu};
+use crate::menus::{self, MenuKind, Menus};
+use crate::model::apply::apply_changes_through;
+use crate::model::undo::{Change, UndoEntry, UndoStack, WheelSource};
+use crate::model::{EqState, apply_snapshot_through, slots_equal};
+use crate::panel;
+use crate::param_display;
+use crate::preset::{self, Preset, PresetError, STORED_FREQ_Q_REL, STORED_GAIN_ABS};
+use crate::regions::Regions;
+
+/// Spike-only measurement switch: `SAUCEEQ_SPIKE_FILLS=selected` fills only the
+/// selected band instead of every band (the
+/// worst case the spec's scene asks for). Removed with the model task.
+const ENV_FILLS: &str = "SAUCEEQ_SPIKE_FILLS";
+
+/// Spike-only: `SAUCEEQ_SPIKE_LOG=<path>` appends every metrics line to that
+/// file as well as stderr, for hosts that swallow a plugin's stderr (Qtractor's
+/// "capture standard output" option). Removed with the model task.
+const ENV_LOG: &str = "SAUCEEQ_SPIKE_LOG";
+
+/// Spike-only: `SAUCEEQ_SPIKE_ANALYZER=0` stops the analyzer placeholder, so
+/// nothing animates, the frames subscription is not installed and the window
+/// must not redraw on its own (idle check: no `sauceeq-s2` line is written
+/// until an input event draws a frame, whose `interval max` is the idle gap).
+const ENV_ANALYZER: &str = "SAUCEEQ_SPIKE_ANALYZER";
+
+/// Messages produced by the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    /// The host may have changed parameters: re-read the snapshot if the
+    /// backend's generation moved. Not wired to a subscription yet.
+    HostChanged,
+    /// A frame was presented; drives animation (analyzer ballistics later).
+    Tick(Instant),
+    /// Something happened on the display.
+    Graph(GraphEvent),
+    /// Pointer input on the display (`graph::Display`), with the display's size: `update`
+    /// has no canvas bounds to build the `Layout` from.
+    Interaction {
+        event: graph::interaction::InputEvent,
+        size: Size,
+    },
+    /// A panel knob's action (`panel::widget`), with the window size: `update` turns it into
+    /// band changes with `panel::handle`.
+    Panel {
+        knob: panel::KnobId,
+        action: crate::knob::KnobAction,
+        size: Size,
+    },
+    /// A click on a panel button (`panel::buttons`), with the window size; the shape button and
+    /// the slope text open and close their menus (`crate::menus`). On ⏻ it ends the gesture its
+    /// press opened ([`Message::PanelPress`]).
+    PanelButton {
+        button: panel::PanelButton,
+        size: Size,
+    },
+    /// A left press on a panel button that acts on its press (⏻: `panel::buttons::BypassHold`),
+    /// with the window size.
+    PanelPress {
+        button: panel::PanelButton,
+        size: Size,
+    },
+    /// A press of such a button ended off it (released elsewhere, the pointer left the window, a
+    /// new press elsewhere): its change is taken back with no undo state.
+    PanelCancel { button: panel::PanelButton },
+    /// A wheel turn on the panel's slope text: its notches (up positive) and Shift
+    /// (`panel::widget::slope_wheel`).
+    PanelSlopeWheel { notches: f32, fine: bool },
+    /// The open menu's layer: a row chosen or a press outside (`crate::menus`).
+    Menu(menus::Event),
+    /// The window was resized to this logical size (the editor persists it;
+    /// the resize→draw latency is timed from the event in `graph/widget`).
+    Resized(Size),
+    /// A click on the lit Undo arrow (`bar`): back one undo state.
+    Undo,
+    /// A click on the lit Redo arrow (`bar`): forward one undo state.
+    Redo,
+    /// A click on ‹ (`bar`): load the previous preset of the list.
+    PreviousPreset,
+    /// A click on › (`bar`): load the next preset of the list.
+    NextPreset,
+    /// A click on "A/B" (`bar`): the other slot becomes live, one undo state
+    /// ([`SauceApp::switch_slot`]).
+    SwitchSlot,
+    /// A click on the lit "Copy" (`bar`): the live slot is copied into the other one, no undo
+    /// state ([`SauceApp::copy_slot`]).
+    CopySlot,
+    /// A click on the analyzer or the output value (`crate::hoverpanel`): it opens or closes that
+    /// value's panel (a click only, never the hover).
+    HoverPanel(crate::hoverpanel::Event),
+    /// A shortcut pressed with no layer above the display taking the key (`crate::keys`);
+    /// nothing while a layer owns the keyboard (`SauceApp::keyboard_taken`).
+    Key(crate::keys::KeyCommand),
+    /// Choose the display range, one undo state (none for the current range).
+    DisplayRange(DisplayRange),
+    /// The range drop-down's layer: open, a press outside or Escape, a row chosen
+    /// (`crate::menus::range`; a row is [`Message::DisplayRange`]'s change).
+    RangeMenu(range::Event),
+    /// The parameter display's layer: the pointer on the box, a click on ⏻ or ✕, 🎧 held
+    /// (`crate::param_display::input`).
+    ParamDisplay(param_display::Event),
+    /// The bottom strip's output controls (`bar`): a click on Bypass, the output-gain drag.
+    Output(crate::bar::OutputEvent),
+    /// The right-click menu's layer: a row chosen, or Escape / a press outside / focus loss
+    /// (`crate::menus::context`; it opens on the display's `Action::ContextMenu`).
+    ContextMenu(context::Event),
+    /// The typed-entry layer (`crate::entry::layer`): the open field's text, its Enter, Escape,
+    /// Tab and click-away.
+    Entry(entry::Event),
+    /// A click on the top bar's light / dark button (`bar`): the window's colour mode becomes the
+    /// other one, through [`SauceApp::set_mode`] alone.
+    /// It carries no mode: the click flips whatever the app shows.
+    FlipMode,
+    /// A left press on the top bar's Help item (`bar`): the Help menu opens
+    /// (`crate::menus::help`; its rows are [`Message::ContextMenu`]'s).
+    OpenHelp,
+    /// A left press on the resize grip (`bar`), or the `?` menu's `Window size` row: the window
+    /// size list opens (`crate::menus::window_size`; its rows are
+    /// [`Message::ContextMenu`]'s).
+    OpenWindowSize(menus::window_size::Opener),
+}
+
+/// Where undo states are recorded:
+/// every parameter change made through the UI goes through [`UndoGate::apply`] or
+/// [`UndoGate::change`]. A gesture is the span between the `BeginGesture` that opens parameters
+/// and the `EndGesture` that leaves none open, however many messages it takes (a dot drag, a knob
+/// turn), with the parameters an `ExtendGesture` of its owner adds (the wheel's Q during a dot
+/// drag); a batch with no open gesture (a creation, a delete) is a gesture of its own.
+/// Its undo state holds the parameters its batches changed, each from its value before the gesture's first
+/// change to it to its value after the last: pushed at the first change, extended by the
+/// later ones, dropped if the gesture ends with every parameter back at its start value. A
+/// gesture that changes nothing pushes nothing (a click that only selects). Host changes never
+/// come here, so no state holds them.
+///
+/// The open gesture belongs to the [`Owner`] whose non-empty `BeginGesture` opened it. A gesture
+/// whose release was lost stays open until the gate closes it (`end_edit` for
+/// every parameter it holds): when a non-empty `BeginGesture` or a one-shot change comes from
+/// another owner (also when they share parameters) or from its own owner touching none of its
+/// parameters, and before Undo / Redo. A continuing `SetBand` or an `EndGesture` is taken only
+/// from the open gesture's owner; from any other source, or with nothing open, it is dropped, so
+/// a closed gesture's owner sends nothing more.
+///
+/// Wheel notches on one target up to [`WHEEL_UNDO_GROUP_MS`] apart share one undo state
+/// ([`UndoGate::apply_from`]): the host still sees each notch
+/// as its own begin / set / end, only the history groups them. The open burst lives in the undo
+/// stack ([`crate::model::undo::WheelGroup`]), which ends it on a push, a retraction, Undo, Redo
+/// and a preset mark; the gate ends it on every other non-empty `BeginGesture`, and decides
+/// whether a notch joins it. A burst whose notches bring every parameter back keeps its state,
+/// with no net change: a joined notch skips the drop of a gesture back at its start
+/// ([`UndoGate::finish`]).
+#[derive(Debug, Default)]
+struct UndoGate {
+    /// Parameters an open gesture holds, across batches (`apply`'s rule: Begin adds, End
+    /// removes every copy).
+    open: Vec<ParamId>,
+    /// The source that began the open gesture; `None` with nothing open.
+    owner: Option<Owner>,
+    /// Whether the open gesture already pushed its undo state (the newest one).
+    pushed: bool,
+    /// The open gesture when it is a self-contained wheel notch ([`UndoGate::apply_from`]):
+    /// what [`UndoGate::record`] joins to the open burst and [`UndoGate::finish`] opens or
+    /// refreshes it with.
+    notch: Option<OpenNotch>,
+}
+
+/// A wheel event the gate carries out ([`UndoGate::apply_from`]): its wheel and its time, whole ms
+/// on that wheel's clock (the display's `t_ms`, the box's `Event::Wheel::t_ms`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Notch {
+    source: WheelSource,
+    t_ms: u64,
+}
+
+/// A self-contained wheel notch whose gesture is open: its [`Notch`], the parameters its
+/// `BeginGesture` named, and whether its change joined the open burst's state.
+#[derive(Debug)]
+struct OpenNotch {
+    notch: Notch,
+    params: Vec<ParamId>,
+    joined: bool,
+}
+
+impl OpenNotch {
+    /// Whether this notch's change joins `undo`'s open burst: the burst's state is the
+    /// newest one, the notch comes from the same wheel, begins the burst's parameters or some of
+    /// them, and follows the burst's last notch by at most [`WHEEL_UNDO_GROUP_MS`] (a time before
+    /// it, a clock that started again, does not).
+    // The gap between neighbours decides: <= 525 ms joins. "The same target" is the same
+    // wheel and the same set of parameters begun, in any order; with several bands selected a
+    // notch on another band of the selection begins the same set and joins; a notch beginning a
+    // subset joins (the slope wheels begin only the slopes that change, so a band at its end drops
+    // out mid-burst), one beginning another parameter (another band or field, Ctrl's gain, a
+    // cut's slope) starts a new state; Shift on the same parameters joins.
+    fn joins(&self, undo: &UndoStack) -> bool {
+        let Some(group) = undo.wheel_group() else {
+            return false;
+        };
+        let near = (self.notch.t_ms.checked_sub(group.last_ms))
+            .is_some_and(|dt| dt <= WHEEL_UNDO_GROUP_MS);
+        group.source == self.notch.source
+            && group.at == undo.past.len()
+            && self.params.iter().all(|p| group.params.contains(p))
+            && near
+    }
+}
+
+/// The source of a batch [`UndoGate`] carries out: the display's pointer (`graph::interaction`),
+/// a panel knob (`panel::handle`, `panel::close_if_hidden`), a one-shot change (a panel
+/// button, a menu row, the display range), or a held ⏻ press (`panel::buttons::BypassHold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    Display,
+    Panel,
+    OneShot,
+    /// ⏻ held: its own owner, so any other source's change closes the hold first and never
+    /// joins its undo state; a cancel can then always retract that state
+    /// ([`UndoGate::revert`]).
+    Hold,
+    /// The bottom strip's output-gain drag (`bar::output::GainDrag`, [`SauceApp::on_bar_output`]).
+    Bar,
+    /// A value drag on the parameter box (`param_display::edit`, [`SauceApp::on_param_display`]).
+    ParamDisplay,
+}
+
+impl UndoGate {
+    /// Carries out `actions` from `owner` with [`graph::interaction::apply`], one gesture at a
+    /// time: the batch is cut after each `EndGesture` that leaves nothing open, so a press that
+    /// ends a lost drag and then creates a band records two states, and before an action that
+    /// closes a stale gesture. Cutting there keeps `apply`'s rules: nothing it opened in the batch
+    /// is open at the cut. An `EndGesture` or a continuing `SetBand` from another source than the
+    /// open gesture's owner is dropped.
+    fn apply(
+        &mut self,
+        owner: Owner,
+        actions: &[Action],
+        eq: &mut EqState,
+        backend: &dyn ParamBackend,
+    ) {
+        self.apply_from(owner, None, actions, eq, backend);
+    }
+
+    /// [`UndoGate::apply`] of a batch that `notch`, a wheel event, made (`None`: no wheel event).
+    /// A notch whose batch is one self-contained gesture ([`lone_gesture`]) with nothing open
+    /// after any stale close is a notch the history groups: its change joins the open
+    /// burst's state ([`OpenNotch::joins`]: `extend_last` instead of `push`), and once its
+    /// gesture ends with its state kept it opens a burst (or, joined, moves the burst's last
+    /// notch to its time). Every other non-empty `BeginGesture` ends the burst. What the host is
+    /// sent is the same either way.
+    // Whatever else begins a
+    // gesture between two notches ends the burst, also one that pushes nothing (a click on a panel
+    // knob begins at once; a click on a dot begins nothing — its drag begins at the threshold — so
+    // it ends nothing, as selection-only actions); a notch inside a held drag (`ExtendGesture`,
+    // `SetBand`) stays in the drag's state and neither joins nor opens a burst; a notch that
+    // changes nothing (at a clamp, the dot still sends begin / set / end) is no neighbour: it
+    // neither joins, nor restarts, nor ends the burst.
+    fn apply_from(
+        &mut self,
+        owner: Owner,
+        notch: Option<Notch>,
+        actions: &[Action],
+        eq: &mut EqState,
+        backend: &dyn ParamBackend,
+    ) {
+        let mut notch = notch.filter(|_| lone_gesture(actions));
+        let mut chunk: Vec<Action> = Vec::new();
+        for action in actions {
+            if starts(action, eq).is_some_and(|touched| self.stale_for(owner, &touched)) {
+                self.flush(&mut chunk, eq, backend);
+                self.close(eq, backend);
+            }
+            match action {
+                Action::BeginGesture(ids) => {
+                    if !ids.is_empty() {
+                        // The batch's one `BeginGesture` (`lone_gesture`): the notch's own if it
+                        // opens a gesture of its own.
+                        match notch.take() {
+                            Some(notch) if self.open.is_empty() => {
+                                let (params, joined) = (ids.clone(), false);
+                                self.notch = Some(OpenNotch {
+                                    notch,
+                                    params,
+                                    joined,
+                                });
+                            }
+                            _ => eq.undo.end_wheel_group(),
+                        }
+                        self.owner = Some(owner);
+                    }
+                    self.open.extend(ids);
+                    chunk.push(action.clone());
+                }
+                // The wheel's Q joins the open dot drag's gesture. Not a new gesture
+                // (`starts` gives none, so no stale close): its parameters are held until the
+                // gesture's `EndGesture` and its changes join the gesture's one undo state. Taken
+                // only from the open gesture's owner, so a closed gesture's owner begins nothing.
+                Action::ExtendGesture(_) if self.owner != Some(owner) => {}
+                Action::ExtendGesture(ids) => {
+                    self.open.extend(ids);
+                    chunk.push(action.clone());
+                }
+                Action::EndGesture(_) if self.owner != Some(owner) => {}
+                Action::EndGesture(ids) => {
+                    let ids: Vec<ParamId> = ids
+                        .iter()
+                        .copied()
+                        .filter(|p| self.open.contains(p))
+                        .collect();
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    self.open.retain(|p| !ids.contains(p));
+                    chunk.push(Action::EndGesture(ids));
+                    if self.open.is_empty() {
+                        self.flush(&mut chunk, eq, backend);
+                    }
+                }
+                Action::SetBand(band, _) if !self.continues(owner, &chunk, *band) => {}
+                _ => chunk.push(action.clone()),
+            }
+        }
+        self.flush(&mut chunk, eq, backend);
+        // A self-contained notch's gesture ended in the batch (`finish` took it); nothing of it
+        // outlives the batch.
+        self.notch = None;
+    }
+
+    /// Whether a `SetBand` of `band` from `owner` after `chunk` belongs to the open gesture: it
+    /// is `owner`'s, and `chunk` begins it or it holds a parameter of `band`.
+    fn continues(&self, owner: Owner, chunk: &[Action], band: BandId) -> bool {
+        let held = |p: &ParamId| matches!(p, ParamId::Band(b, _) if *b == band);
+        self.owner == Some(owner)
+            && (chunk.iter().any(|a| matches!(a, Action::BeginGesture(_)))
+                || self.open.iter().any(held))
+    }
+
+    /// Whether the open gesture is stale for a new gesture or one-shot from `owner` touching
+    /// `touched`: it holds parameters, `touched` names some, and it belongs to another source or
+    /// holds none of them.
+    // A display wheel notch while a knob turn is held is another
+    // owner's gesture: it ends the turn, and the knob's later Sets do nothing.
+    fn stale_for(&self, owner: Owner, touched: &[ParamId]) -> bool {
+        !self.open.is_empty()
+            && !touched.is_empty()
+            && (self.owner != Some(owner) || !touched.iter().any(|p| self.open.contains(p)))
+    }
+
+    /// Carries out `chunk` (emptied) and records what it changed.
+    fn flush(&mut self, chunk: &mut Vec<Action>, eq: &mut EqState, backend: &dyn ParamBackend) {
+        if chunk.is_empty() {
+            return;
+        }
+        let before = eq.snapshot.clone();
+        graph::interaction::apply(chunk, eq, backend);
+        chunk.clear();
+        self.record(eq, &before);
+    }
+
+    /// Records what moved `eq` from `before` in the open gesture's state: pushed at the
+    /// gesture's first change, extended by the later ones (a host change between them is in
+    /// neither snapshot pair, so it is not recorded). A wheel notch that joins the open burst
+    /// ([`OpenNotch::joins`]) extends the burst's state instead of pushing. With nothing open the
+    /// gesture is over.
+    fn record(&mut self, eq: &mut EqState, before: &EqSnapshot) {
+        if self.pushed {
+            eq.undo.extend_last(before, &eq.snapshot);
+        } else {
+            let entry = UndoEntry::between(before, &eq.snapshot);
+            if !entry.changes.is_empty() {
+                match self.notch.as_mut() {
+                    Some(n) if n.joins(&eq.undo) => {
+                        n.joined = true;
+                        eq.undo.extend_last(before, &eq.snapshot);
+                    }
+                    _ => eq.undo.push(entry),
+                }
+                self.pushed = true;
+            }
+        }
+        if self.pushed {
+            eq.undo.past.last_mut().into_iter().for_each(solo_stays_off);
+        }
+        if self.open.is_empty() {
+            self.finish(eq);
+        }
+    }
+
+    /// Ends the gesture: its state is dropped if every parameter is back at its start value, and
+    /// it has no owner any more. A held ⏻ press ([`Owner::Hold`]) that ends — on a release on ⏻
+    /// too — with every parameter at its value before the press (the host put it back) leaves
+    /// what a cancel leaves ([`UndoGate::revert`]): no state, the redo history and "Copy" as
+    /// before the press.
+    ///
+    /// A self-contained wheel notch's end ([`UndoGate::apply_from`]) whose state is kept opens a
+    /// burst on it, or, joined, moves the burst's last notch to its time. A joined notch never
+    /// reaches the drop (`discard_last_if_noop`): one that brought every parameter back leaves
+    /// the burst's state holding no net change, and the burst open.
+    // A gesture that ends exactly where it started drops its state, but the redo history its
+    // first change cleared stays cleared and "Copy" stays lit. A joined wheel notch is the
+    // exception: a burst whose notches cancel bit for bit keeps its state (its Undo changes no
+    // value and the host sees nothing). The same when the burst follows anything other than the
+    // pointer's travel, as a burst starts at its first notch.
+    fn finish(&mut self, eq: &mut EqState) {
+        let mut kept = false;
+        if self.pushed {
+            let back = |e: &UndoEntry| e.is_back_in(&eq.snapshot);
+            let joined = self.notch.as_ref().is_some_and(|n| n.joined);
+            if self.owner == Some(Owner::Hold) && eq.undo.past.last().is_some_and(back) {
+                // The hold's own owner: the newest state is its push alone.
+                eq.undo.retract_last();
+            } else {
+                kept = joined || !eq.undo.discard_last_if_noop();
+            }
+        }
+        if let Some(n) = self.notch.take().filter(|_| kept) {
+            if n.joined {
+                eq.undo.refresh_wheel_group(n.notch.t_ms);
+            } else {
+                eq.undo
+                    .open_wheel_group(n.notch.source, &n.params, n.notch.t_ms);
+            }
+        }
+        self.pushed = false;
+        self.owner = None;
+    }
+
+    /// Takes back the held ⏻ press's open gesture ([`Owner::Hold`], a press ending off the
+    /// button): each parameter of `back` it holds is set to its value inside the
+    /// gesture, except on a band no longer used (deleted by the host meanwhile: it stays
+    /// `used = false`, `enabled = false`), then the gesture ends and its undo
+    /// state is retracted with no trace (the redo history and "Copy" as before it,
+    /// `UndoStack::retract_last`), also when the host already put the value back. The hold's own
+    /// owner guarantees that state is the press's alone. Nothing when the hold holds no open
+    /// gesture (another source has closed it).
+    fn revert(
+        &mut self,
+        back: &[(ParamId, ParamValue)],
+        eq: &mut EqState,
+        backend: &dyn ParamBackend,
+    ) {
+        if self.owner != Some(Owner::Hold) || self.open.is_empty() {
+            return;
+        }
+        let live = |p: &ParamId| !matches!(p, ParamId::Band(b, _) if !eq.is_used(*b));
+        let back: Vec<_> = (back.iter().copied())
+            .filter(|(p, _)| self.open.contains(p) && live(p))
+            .collect();
+        for (p, v) in back {
+            if !eq.snapshot.get(p).same_as(v) && eq.snapshot.set(p, v) {
+                backend.set(p, v);
+            }
+        }
+        for p in self.open.drain(..) {
+            backend.end_edit(p);
+        }
+        if self.pushed {
+            eq.undo.retract_last();
+        }
+        (self.pushed, self.owner) = (false, None);
+    }
+
+    /// Closes the open gesture: `end_edit` for every parameter it holds, its state finished and
+    /// its owner reset.
+    fn close(&mut self, eq: &mut EqState, backend: &dyn ParamBackend) {
+        for p in self.open.drain(..) {
+            backend.end_edit(p);
+        }
+        self.finish(eq);
+    }
+
+    /// A one-shot change (`change` edits the snapshot) as its own gesture: replayed through
+    /// the backend, bracketed, with one undo state if anything changed. An open gesture is closed
+    /// first by the owner rule ([`UndoGate::stale_for`]).
+    fn change(
+        &mut self,
+        eq: &mut EqState,
+        backend: &dyn ParamBackend,
+        change: impl FnOnce(&mut EqState),
+    ) {
+        let before = eq.snapshot.clone();
+        change(eq);
+        let touched = before.diff(&eq.snapshot);
+        if touched.is_empty() {
+            return;
+        }
+        if self.stale_for(Owner::OneShot, &touched) {
+            self.close(eq, backend);
+        }
+        apply_snapshot_through(backend, &before, &eq.snapshot);
+        self.record(eq, &before);
+    }
+
+    /// A change (`change` edits the snapshot) made inside `owner`'s open gesture: replayed
+    /// through the backend, bracketed, and recorded in that gesture's own undo state (pushed now
+    /// if the gesture has none yet), so one Undo takes it back with the gesture (a dot drag's
+    /// release keeping the range it expanded to). With no gesture of `owner` open (another
+    /// source closed it) it is a one-shot ([`UndoGate::change`]).
+    fn change_within(
+        &mut self,
+        owner: Owner,
+        eq: &mut EqState,
+        backend: &dyn ParamBackend,
+        change: impl FnOnce(&mut EqState),
+    ) {
+        if self.owner != Some(owner) || self.open.is_empty() {
+            return self.change(eq, backend, change);
+        }
+        let before = eq.snapshot.clone();
+        change(eq);
+        if before.diff(&eq.snapshot).is_empty() {
+            return;
+        }
+        apply_snapshot_through(backend, &before, &eq.snapshot);
+        // The gesture is open, so `record` extends or pushes its state and does not finish it.
+        self.record(eq, &before);
+    }
+
+    /// Undo (`redo` false) or redo: any open gesture is closed first, then the state's
+    /// parameters are sent to the host as one bracketed gesture, those already at their target
+    /// left out.
+    fn step(&mut self, eq: &mut EqState, backend: &dyn ParamBackend, redo: bool) {
+        self.close(eq, backend);
+        let sent = if redo {
+            eq.step_forward()
+        } else {
+            eq.step_back()
+        };
+        if let Some(sent) = sent {
+            apply_changes_through(backend, &sent);
+        }
+    }
+}
+
+/// The A/B pair a new editor starts with: the backend's, unless the
+/// previous editor closed while a slot transition's host writes were still unconfirmed — the
+/// pair was stored as after it, with a record of the letter it left and the content it entered
+/// ([`PendingSwitch`]). The host's live values then say what became of it, read only in the
+/// parameters the transition wrote ([`left_switch_seen`]: the host parameters in which the left
+/// slot and the entered content differ, with [`slots_equal`]'s tolerances for the host's
+/// round-off):
+/// - **some hold the left slot's value, none the entered value**: it never landed. The
+///   letter goes back, the entered content becomes the other slot, and the left slot's UI state
+///   (display range, analyzer, piano, metering) is written back live, outside the host; the host
+///   parameters stay as the host holds them (the left slot plus any edit or automation).
+/// - **none holds the left slot's value** (some hold the entered value: the host applied the
+///   writes after the close; or every one holds neither: rewritten since), **or a mix of both**:
+///   the pair as stored — the letter it shows, the host's values live
+///   under it, the left slot the other one. In a mix the entered slot's own values for what the
+///   host kept are held nowhere, as after a [`SetOutcome::Mixed`] in an open editor.
+/// - **the two slots hold the same host values** (no parameter differs): the first branch when
+///   the host holds the left slot's values, the pair as stored otherwise; nothing is lost either
+///   way.
+///
+/// Either way the record is dropped and nothing is sent to the host.
+// A SauceEQ safety rule for a host that drops its writes. A parameter the two slots share says
+// nothing — an edit or host automation on it no longer hides a switch that never landed (it lost
+// B before: a GAIN or Q turn on top of a dropped switch). "All neither" keeps the pair as
+// stored: when an edit on top rewrote every parameter the slots differ in, the host's values
+// are the left slot with the edit and equally the entered slot with the edit — the edit was made
+// under the entered letter, so that letter over the host's values with the left slot kept loses
+// nothing, while reading it as never landed put the edit on the left slot and lost its values.
+// A mix keeps the stored letter as the open editor does on Mixed: the
+// host's values are what plays, and naming them by the slot the user last chose is the least
+// surprise. Not done, for the record: storing the pair only after Applied (loses A when the host
+// applies after the close); writing to the host from the editor's Drop (can panic in nice-plug,
+// `clap/context.rs:563`).
+fn resolve_left_switch(backend: &dyn ParamBackend) -> AbSlots {
+    let pair = backend.ab_slots();
+    let Some(record) = backend.pending_switch() else {
+        return pair;
+    };
+    backend.set_pending_switch(None);
+    if pair.active != record.left.other() {
+        return pair;
+    }
+    let live = backend.read_all();
+    let never_landed = match left_switch_seen(&live, &pair.other, &record.entered) {
+        LeftSwitch::NeverLanded => true,
+        LeftSwitch::Landed | LeftSwitch::Mixed => false,
+        LeftSwitch::Tie => slots_equal(&live, &with_ui_of(&pair.other, &live)),
+    };
+    if !never_landed {
+        return pair;
+    }
+    let left_ui: Vec<(ParamId, ParamValue)> = (live.diff(&pair.other).into_iter())
+        .filter(|&p| !through_host(p) && !matches!(p, ParamId::Band(_, BandParam::Solo)))
+        .map(|p| (p, pair.other.get(p)))
+        .collect();
+    apply_changes_through(backend, &left_ui);
+    let back = AbSlots {
+        active: record.left,
+        other: record.entered,
+    };
+    backend.set_ab_slots(&back);
+    back
+}
+
+/// What the host's live values say about a slot transition left pending ([`resolve_left_switch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeftSwitch {
+    /// The left slot and the entered content hold the same host values: the transition wrote
+    /// nothing that tells.
+    Tie,
+    /// Some hold the left slot's value, none the entered value.
+    NeverLanded,
+    /// None holds the left slot's value: some hold the entered value, or every one holds neither
+    /// (rewritten since). The pair as stored.
+    Landed,
+    /// Some hold the left slot's value, some the entered value.
+    Mixed,
+}
+
+/// Reads `live` in the host parameters in which `left` (the slot live before the transition) and
+/// `entered` differ ([`host_value_same`]), each holding `left`'s value, `entered`'s, or neither;
+/// a value within the tolerance of both counts as `left`'s (the branch that loses nothing).
+fn left_switch_seen(live: &EqSnapshot, left: &EqSnapshot, entered: &EqSnapshot) -> LeftSwitch {
+    let (mut wrote, mut holds_left, mut holds_entered) = (false, false, false);
+    for p in ParamId::all().into_iter().filter(|&p| through_host(p)) {
+        if host_value_same(p, left, entered) {
+            continue;
+        }
+        wrote = true;
+        if host_value_same(p, live, left) {
+            holds_left = true;
+        } else if host_value_same(p, live, entered) {
+            holds_entered = true;
+        }
+    }
+    match (wrote, holds_left, holds_entered) {
+        (false, ..) => LeftSwitch::Tie,
+        (true, true, false) => LeftSwitch::NeverLanded,
+        (true, false, _) => LeftSwitch::Landed,
+        (true, true, true) => LeftSwitch::Mixed,
+    }
+}
+
+/// Whether `a` and `b` hold the same value of the host parameter `p` as [`slots_equal`] compares
+/// it: a band's frequency and Q within [`STORED_FREQ_Q_REL`] (relative), its gain, the output
+/// gain and Depth within [`STORED_GAIN_ABS`], everything else exactly; a band unused in both
+/// compares only on being unused (so every one of its parameters but `Used` is the same). Two
+/// slots are [`slots_equal`] in their host parameters exactly when this holds for every one (a
+/// test pins the agreement).
+fn host_value_same(p: ParamId, a: &EqSnapshot, b: &EqSnapshot) -> bool {
+    let rel = |x: f64, y: f64| x == y || (x - y).abs() <= STORED_FREQ_Q_REL * x.abs().max(y.abs());
+    let abs = |x: f64, y: f64| x == y || (x - y).abs() <= STORED_GAIN_ABS;
+    let unused = |s: &EqSnapshot, band: BandId| !s.bands[band.index()].used;
+    let within = |near: &dyn Fn(f64, f64) -> bool| match (a.get(p), b.get(p)) {
+        (ParamValue::Float(x), ParamValue::Float(y)) => near(x, y),
+        (x, y) => x == y,
+    };
+    match p {
+        ParamId::Band(band, param)
+            if param != BandParam::Used && unused(a, band) && unused(b, band) =>
+        {
+            true
+        }
+        ParamId::Band(_, BandParam::Freq | BandParam::Q) => within(&rel),
+        ParamId::Band(_, BandParam::Gain)
+        | ParamId::Output(OutputParam::Gain | OutputParam::GainScale) => within(&abs),
+        _ => a.get(p) == b.get(p),
+    }
+}
+
+/// How many ordinary entries sit above the newest switch entry of the undo history (`redo`
+/// false) or the redo history (`redo` true); `None` when that history holds no switch
+/// (`SauceApp::roll_back_unapplied_switch`).
+fn entries_above_switch(undo: &UndoStack, redo: bool) -> Option<usize> {
+    let side = if redo { &undo.future } else { &undo.past };
+    side.iter().rev().position(UndoEntry::is_switch)
+}
+
+/// Solo is a momentary audition, not an edit ([`SauceApp`]'s 🎧 writes it outside the
+/// gate): an undo state that recorded it (a delete clears it, `EqState::delete_bands`) keeps it
+/// off both ways, so Undo of a delete brings the band back with Solo off and Redo leaves it off.
+// Solo is a hold, never a history entry.
+fn solo_stays_off(entry: &mut UndoEntry) {
+    let off = ParamValue::Bool(false);
+    let solo = |c: &Change| matches!(c.param, ParamId::Band(_, BandParam::Solo));
+    for c in entry.changes.iter_mut().filter(|c| solo(c)) {
+        (c.before, c.after) = (off, off);
+    }
+}
+
+/// Whether `actions` is one self-contained gesture, as a wheel notch's batch is when the history
+/// can group it: a non-empty `BeginGesture`, `SetBand`s, and an
+/// `EndGesture` of the same parameters, with nothing else but hover updates. A notch inside a held
+/// dot drag (`ExtendGesture`, `SetBand`: `graph::interaction::wheel::on_drag`) is not.
+fn lone_gesture(actions: &[Action]) -> bool {
+    let hover = |a: &&Action| matches!(a, Action::SetHover(_) | Action::RefreshHover { .. });
+    let mut rest = actions.iter().filter(|a| !hover(a));
+    let Some(Action::BeginGesture(begun)) = rest.next() else {
+        return false;
+    };
+    let same = |ids: &[ParamId]| {
+        ids.iter().all(|p| begun.contains(p)) && begun.iter().all(|p| ids.contains(p))
+    };
+    !begun.is_empty()
+        && loop {
+            match rest.next() {
+                Some(Action::SetBand(..)) => {}
+                Some(Action::EndGesture(ids)) => break same(ids) && rest.next().is_none(),
+                _ => break false,
+            }
+        }
+}
+
+/// The parameters `action` touches if it starts a gesture or is a one-shot change (a creation in
+/// the slot `eq` would give it, a delete), `None` if it continues a gesture (an `ExtendGesture`
+/// too) or changes no parameter.
+fn starts(action: &Action, eq: &EqState) -> Option<Vec<ParamId>> {
+    let of = |b: BandId, ps: &[BandParam]| -> Vec<ParamId> {
+        ps.iter().map(|&p| ParamId::Band(b, p)).collect()
+    };
+    match action {
+        Action::BeginGesture(ids) => Some(ids.clone()),
+        Action::CreateBand { .. } => eq.next_free_band().map(|b| of(b, &BandParam::ALL)),
+        // `EqState::delete_bands` clears these three.
+        Action::DeleteBands(bands) => {
+            let gone = [BandParam::Used, BandParam::Enabled, BandParam::Solo];
+            Some(bands.iter().flat_map(|&b| of(b, &gone)).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Spike-only state: the synthetic scene, its caches and the
+/// frame metrics. Removed when `graph/layout`, `graph/interaction` and the
+/// real curve math replace the stand-ins.
+#[derive(Debug)]
+pub struct Spike {
+    scene: SpikeScene,
+    layers: Layers,
+    metrics: Metrics,
+    /// Whether the analyzer placeholder runs (unless `SAUCEEQ_SPIKE_ANALYZER=0`).
+    pub(crate) analyzer_running: bool,
+}
+
+impl Spike {
+    /// Creates the app with the synthetic 24-band scene and a running analyzer.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut scene = SpikeScene::synthetic_24();
+        scene.fill_unselected = std::env::var(ENV_FILLS)
+            .ok()
+            .is_none_or(|v| v != "selected");
+        let layers = Layers::new(scene.bands.len());
+        let metrics = Metrics::new();
+        if let Some(log) = std::env::var_os(ENV_LOG).and_then(|path| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .ok()
+        }) {
+            metrics.set_log(log);
+        }
+        Self {
+            scene,
+            layers,
+            metrics,
+            analyzer_running: std::env::var(ENV_ANALYZER)
+                .ok()
+                .is_none_or(|v| v.trim() != "0"),
+        }
+    }
+}
+
+impl Default for Spike {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Application root.
+pub struct SauceApp {
+    backend: Arc<dyn ParamBackend>,
+    state: EqState,
+    /// Backend generation the state was last synchronised at.
+    generation: u64,
+    /// Throwaway spike scene (module docs); `None` for scenes and the harness.
+    pub(crate) spike: Option<Spike>,
+    /// The display's interaction state machine.
+    pub(crate) interaction: graph::interaction::Interaction,
+    /// The band panel's open knob gesture.
+    pub(crate) panel: panel::Gesture,
+    /// ⏻ held: the gesture its press opened.
+    bypass: panel::buttons::BypassHold,
+    /// The open shape / slope menu.
+    menus: Menus,
+    /// The display-range drop-down; one menu at a time with [`Menus`].
+    range_menu: RangeMenu,
+    /// The right-click band / background menu; one menu at a time.
+    context: ContextMenu,
+    /// The Help menu's open submenu as the right-click layer last published it
+    /// (`context::Event::Submenu`): the opening's serial and the parent row. Never read as truth:
+    /// only through [`Self::size_list_open`], which holds it to the current opening.
+    help_sub: Option<(u64, usize)>,
+    /// The copied bands: a private store unless [`SauceApp::with_clipboard`].
+    pub(crate) clipboard: crate::clipboard::BandClipboard,
+    /// The EQ parameter display's visibility and fade.
+    param_display: param_display::Visibility,
+    /// The band its 🎧 solos while held.
+    solo: Option<BandId>,
+    /// The parameter box's open value drag.
+    box_edit: param_display::edit::Edit,
+    /// The open typed-entry field.
+    entry: Option<entry::Open>,
+    /// Where parameter changes push their undo states.
+    undo: UndoGate,
+    /// The live spectra over the plugin's sample sources (module docs); `None` without them.
+    analyzer: Option<AnalyzerView<BoxedSource>>,
+    /// Whether the analyzer drives the frame loop right now.
+    analyzer_active: bool,
+    /// Ticks that changed the spectra; the display clears its analyzer layer when it moves.
+    pub(crate) analyzer_frame: u64,
+    /// Instant of the previous analyzer tick in the running loop.
+    last_tick: Option<Instant>,
+    /// The output meter and its clip warning.
+    meter: crate::meter::Meter,
+    /// Whether the meter drives the frame loop right now: metering on, a bar or hold mark above
+    /// its floor.
+    meter_active: bool,
+    /// The meter's own clock: the previous tick of its running loop (not the analyzer's);
+    /// `None` when the loop stops, so its first tick advances by 0.
+    meter_tick: Option<Instant>,
+    /// The stored `metering` flag at the last take (off takes nothing; the
+    /// first take after it is on again is discarded).
+    metering_seen: bool,
+    /// The window's logical size as last reported (`Resized`, `Interaction`, `Panel`,
+    /// `PanelButton`); the default window (`window::PRODUCT_WINDOW`) until then. The analyzer's canvas bottom depends
+    /// on its height.
+    window: Size,
+    /// The preset files: none unless [`SauceApp::with_presets`], so the
+    /// default constructor never reads or writes a file (only the built-in entry exists then).
+    pub(crate) presets: Option<preset::Store>,
+    /// The loaded preset's name as the bar shows it ([`preset::BUILT_IN`] while none is loaded);
+    /// the backend keeps it across editor opens and in the session.
+    preset_label: Arc<str>,
+    /// The last store error a ‹ › step met (written to stderr once, not again while it repeats).
+    pub(crate) preset_error: Option<PresetError>,
+    /// The newest slot transition the user made whose host writes are not yet known to be taken
+    /// ([`Self::roll_back_unapplied_switch`]).
+    sent_switch: Option<SentSwitch>,
+    /// The bottom strip's hover panels: closed at construction, so a
+    /// reopened editor keeps nothing sticky.
+    pub(crate) hover: crate::hoverpanel::Hover,
+    /// The kept UI settings' holder, the colour mode its first field:
+    /// one of this app's own at the defaults (dark) unless [`SauceApp::with_mode`] (one of its own
+    /// in that mode) or [`SauceApp::with_kept`] (the plug-in editor: the process's, shared by
+    /// every window). Its mode is read by the first statement of [`SauceApp::view`];
+    /// [`SauceApp::set_mode`] is the one point that changes it. Not in the session, a preset, a
+    /// slot or the undo history.
+    kept: crate::settings::KeptHolder,
+    /// Device pixels per logical pixel the window is rasterised at: 1 unless
+    /// [`SauceApp::with_scale`] or [`SauceApp::set_scale`] (the plug-in editor: the window's
+    /// system scale times its zoom; the render harness: the scene's scale). Read by the bar's
+    /// exact-coverage blocks ([`crate::bar::Surface`]) and the plot's grid, near tint and 0 dB
+    /// line, drawn on whole device pixels (`graph::view_held`).
+    scale: f32,
+    /// The layout the app is built on: [`Regions::PRODUCT`] from
+    /// [`SauceApp::new`], [`Regions::REFERENCE`] from [`SauceApp::reference`]. Every layout it
+    /// builds and every layer it shows reads it; it never changes.
+    regions: &'static Regions,
+}
+
+/// A slot transition (A/B, an Undo / Redo of a switch) whose bracketed set the host may still
+/// drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SentSwitch {
+    /// The backend's serial of the transition's set ([`ParamBackend::newest_set`]).
+    set: u64,
+    /// Taking the transition back is a Redo (it was an Undo of a switch, which is now the newest
+    /// redo state), not an Undo (A/B or a Redo of a switch: the newest undo state).
+    back_is_redo: bool,
+}
+
+impl fmt::Debug for SauceApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SauceApp")
+            .field("state", &self.state)
+            .field("generation", &self.generation)
+            .field("spike", &self.spike)
+            .field("analyzer", &self.analyzer)
+            .field("analyzer_active", &self.analyzer_active)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SauceApp {
+    /// Builds the app on `backend`, mirroring its current snapshot, on the product layout
+    /// ([`Regions::PRODUCT`]): what the plug-in shows.
+    #[must_use]
+    pub fn new(backend: Arc<dyn ParamBackend>) -> Self {
+        Self::with_regions(backend, &Regions::PRODUCT)
+    }
+
+    /// The app on `backend` on `regions`: the one constructor [`Self::new`] and the tests' second
+    /// layout (`regions::second_layout`, test-only) build through.
+    #[must_use]
+    pub(crate) fn with_regions(backend: Arc<dyn ParamBackend>, regions: &'static Regions) -> Self {
+        crate::theme::load_fonts();
+        let generation = backend.generation();
+        // Before the live slot is read: a switch left pending may bring back the left UI state.
+        let pair = resolve_left_switch(backend.as_ref());
+        let mut state = EqState::new(backend.read_all());
+        // The pair outlives the editor. Assigned here and nowhere else:
+        // `HostChanged` never re-reads it (switch states in the history assume the letter only
+        // `EqState::slot_transition` changes; a re-read would have to clear the history first).
+        state.ab = pair;
+        state.switches = backend.display_switches();
+        let metering_seen = state.snapshot.output.metering;
+        let mut app = Self {
+            backend,
+            state,
+            generation,
+            spike: None,
+            interaction: graph::interaction::Interaction::default(),
+            panel: panel::Gesture::default(),
+            bypass: panel::buttons::BypassHold::default(),
+            menus: Menus::default(),
+            range_menu: RangeMenu::default(),
+            context: ContextMenu::default(),
+            help_sub: None,
+            clipboard: crate::clipboard::BandClipboard::private(),
+            param_display: param_display::Visibility::default(),
+            solo: None,
+            box_edit: param_display::edit::Edit::default(),
+            entry: None,
+            undo: UndoGate::default(),
+            analyzer: None,
+            analyzer_active: false,
+            analyzer_frame: 0,
+            last_tick: None,
+            meter: crate::meter::Meter::default(),
+            meter_active: false,
+            meter_tick: None,
+            metering_seen,
+            window: Size::new(
+                crate::window::PRODUCT_WINDOW.0,
+                crate::window::PRODUCT_WINDOW.1,
+            ),
+            presets: None,
+            preset_label: Arc::from(preset::BUILT_IN),
+            preset_error: None,
+            sent_switch: None,
+            hover: crate::hoverpanel::Hover::default(),
+            kept: crate::settings::KeptHolder::private(crate::settings::Kept::DEFAULT),
+            scale: 1.0,
+            regions,
+        };
+        app.adopt_preset();
+        // One take now, so peaks waiting in the slot show and its next
+        // block wakes the UI (the tap wakes it only on a slot going from 0); none while off.
+        app.feed_meter(None);
+        app
+    }
+
+    /// The app on `clipboard` (the plug-in editor: the process-wide one, so its instances share
+    /// copies; `crate::clipboard`).
+    #[must_use]
+    pub fn with_clipboard(mut self, clipboard: crate::clipboard::BandClipboard) -> Self {
+        self.clipboard = clipboard;
+        self
+    }
+
+    /// The app in colour mode `mode` (the render harness's mode parameter), on a
+    /// holder of its own that keeps nothing.
+    #[must_use]
+    pub fn with_mode(mut self, mode: crate::theme::Mode) -> Self {
+        self.kept = crate::settings::KeptHolder::private(crate::settings::Kept { mode });
+        self
+    }
+
+    /// The app on the kept UI settings' `holder`, opened ([`crate::settings::KeptHolder::open`]:
+    /// the kept values, read on the calling thread) — the plug-in editor's, on
+    /// [`crate::settings::KeptHolder::process`] (dark with none kept).
+    #[must_use]
+    pub fn with_kept(mut self, holder: crate::settings::KeptHolder) -> Self {
+        holder.open();
+        self.kept = holder;
+        self
+    }
+
+    /// The colour mode the app's windows apply now (its holder's).
+    #[must_use]
+    pub fn mode(&self) -> crate::theme::Mode {
+        self.kept.mode()
+    }
+
+    /// The one point that changes the colour mode (the mode button calls it): the holder takes
+    /// `mode`, every window on it is woken, the settings file is
+    /// written. A failed write is dropped: the windows stay in `mode`, the file keeps its older
+    /// value. No backend call, no undo state, no session or preset field.
+    pub fn set_mode(&mut self, mode: crate::theme::Mode) {
+        let _ = self.kept.set_mode(mode);
+    }
+
+    /// The app rasterised at `scale` device pixels per logical pixel ([`Self::set_scale`]).
+    #[must_use]
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.set_scale(scale);
+        self
+    }
+
+    /// Records the device pixels per logical pixel the window is rasterised at (the plug-in
+    /// editor, on every update: the system scale can change while the window is open). A value
+    /// that is not finite and positive is ignored.
+    pub fn set_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.scale = scale;
+        }
+    }
+
+    /// The app on the preset store `store` (the plug-in editor: `preset::Store::user()`; every
+    /// test and scene: a store under a directory of its own). The loaded preset's name is checked
+    /// against it again ([`Self::adopt_preset`]): one file read, on the calling (UI) thread.
+    #[must_use]
+    pub fn with_presets(mut self, store: preset::Store) -> Self {
+        self.presets = Some(store);
+        self.adopt_preset();
+        self
+    }
+
+    /// The app with a live analyzer over `pre` / `post` (mono samples at `sample_rate`);
+    /// see [`SauceApp::set_analyzer_sources`].
+    #[must_use]
+    pub fn with_analyzer_sources(
+        mut self,
+        pre: BoxedSource,
+        post: BoxedSource,
+        sample_rate: f32,
+    ) -> Self {
+        self.set_analyzer_sources(pre, post, sample_rate);
+        self
+    }
+
+    /// (Re)builds the analyzer over fresh sources — the plugin created new rings on
+    /// `activate` — at the snapshot's resolution and range, and probes them at once so a ring
+    /// that filled before the window opened starts the frame loop. Allocates (UI thread).
+    pub fn set_analyzer_sources(&mut self, pre: BoxedSource, post: BoxedSource, sample_rate: f32) {
+        let resolution = resolution_of(self.state.snapshot.analyzer.resolution);
+        self.analyzer = Some(AnalyzerView::new(
+            pre,
+            post,
+            resolution,
+            sample_rate,
+            self.regions,
+        ));
+        self.analyzer_active = false;
+        self.analyzer_frame += 1;
+        self.wake_analyzer();
+    }
+
+    /// The layout the app is built on ([`Self::new`]: the product; the tests' `Self::reference`:
+    /// [`Regions::REFERENCE`]).
+    #[must_use]
+    pub fn regions(&self) -> &'static Regions {
+        self.regions
+    }
+
+    /// The live analyzer, if the app has sources.
+    #[must_use]
+    pub fn analyzer(&self) -> Option<&AnalyzerView<BoxedSource>> {
+        self.analyzer.as_ref()
+    }
+
+    /// Gives the view the snapshot's resolution and what the display draws down to: the gray
+    /// dB of the canvas bottom at the snapshot's analyzer range in the current window and
+    /// the tilt. New limits re-judge the bins, so a wider range can wake a stopped loop (90 →
+    /// 120 shows bins down to −138 dB); a new resolution restarts the spectra from silence.
+    fn sync_analyzer_settings(&mut self) {
+        let settings = &self.state.snapshot.analyzer;
+        let (window, range) = (self.window, self.state.drawn_range());
+        let layout = graph::layout::Layout::new(window, self.regions, range, self.state.view);
+        let bottom = layout
+            .with_analyzer_range(settings.range)
+            .analyzer_bottom_db() as f32;
+        let tilt = settings.tilt_db_per_oct as f32;
+        let resolution = resolution_of(settings.resolution);
+        // Speed sets only the release τ.
+        let release_tau = crate::analyzer_view::release_tau_of(settings.speed);
+        let Some(view) = self.analyzer.as_mut() else {
+            return;
+        };
+        if view.resolution() != resolution {
+            view.set_resolution(resolution);
+            self.analyzer_frame += 1;
+        }
+        if view.release_tau_s() != release_tau {
+            view.set_release_tau(release_tau);
+        }
+        if view.bottom_db() != bottom || view.tilt_db_per_oct() != tilt {
+            if view.tilt_db_per_oct() != tilt {
+                // The drawn levels move: the analyzer layer redraws.
+                self.analyzer_frame += 1;
+            }
+            view.set_draw_limits(bottom, tilt);
+            if !self.analyzer_active && !view.idle() {
+                self.analyzer_active = true;
+                self.last_tick = None;
+            }
+        }
+    }
+
+    /// Host wake path (`editor.rs` docs): with the loop stopped, drains the sources once; a
+    /// sample at or above the range floor, or a bin above it, starts the frame loop. Zeros and
+    /// sub-floor samples start nothing. A running loop drains on its own ticks.
+    fn wake_analyzer(&mut self) {
+        self.sync_analyzer_settings();
+        if self.analyzer_active {
+            return;
+        }
+        let Some(view) = self.analyzer.as_mut() else {
+            return;
+        };
+        if view.tick(0.0) {
+            self.analyzer_frame += 1;
+        }
+        if !view.idle() {
+            self.analyzer_active = true;
+            self.last_tick = None;
+        }
+    }
+
+    /// One frame of the analyzer loop at `now`: drains, advances the ballistics by the time
+    /// since the previous tick, and stops the loop once idle.
+    fn tick_analyzer(&mut self, now: Instant) {
+        if !self.analyzer_active {
+            return;
+        }
+        let Some(view) = self.analyzer.as_mut() else {
+            return;
+        };
+        let dt = self
+            .last_tick
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+        self.last_tick = Some(now);
+        if view.tick(dt) {
+            self.analyzer_frame += 1;
+        }
+        if view.idle() {
+            self.analyzer_active = false;
+            self.last_tick = None;
+        }
+    }
+
+    /// The layout the output meter's floor and rows are read in: the window, the drawn range and
+    /// view, the snapshot's analyzer range (the gray scale the meter shares).
+    fn meter_layout(&self) -> graph::layout::Layout {
+        let (window, range) = (self.window, self.state.drawn_range());
+        graph::layout::Layout::new(window, self.regions, range, self.state.view)
+            .with_analyzer_range(self.state.snapshot.analyzer.range)
+    }
+
+    /// Takes the output peaks and feeds them to the meter against the floor of the current window
+    /// and analyzer range (recomputed at every feed); starts the meter's
+    /// frame loop if it now moves, its clock from `now` (a tick's instant) or from its first
+    /// tick. With metering off nothing is taken (a take would wake the UI
+    /// again: take → notify → host poll at the poll rate), the bars and holds drop and the loop
+    /// stops; the first take once it is on again is discarded (the maximum since it went off).
+    /// The readout keeps the floor the regions give it (`Regions::readout_floor_db`): the bars'
+    /// floor, or [`Regions::REFERENCE`]'s tracks' where the product's are shorter.
+    fn feed_meter(&mut self, now: Option<Instant>) {
+        let on = self.state.snapshot.output.metering;
+        let was_on = std::mem::replace(&mut self.metering_seen, on);
+        if !on {
+            self.meter.silence();
+            self.stop_meter();
+            return;
+        }
+        let peaks = self.backend.take_output_peaks();
+        if !was_on {
+            return;
+        }
+        let floor = crate::meter::floor_db(&self.meter_layout());
+        let readout_floor = self.regions.readout_floor_db(
+            self.window,
+            self.state.drawn_range(),
+            self.state.view,
+            self.state.snapshot.analyzer.range,
+        );
+        self.meter
+            .feed_with_readout_floor(peaks, floor, readout_floor);
+        if !self.meter_active && self.meter.active() {
+            self.meter_active = true;
+            self.meter_tick = now;
+        }
+    }
+
+    /// One frame of the meter at `now`: a running meter advances by the time since its previous
+    /// tick (a stall by its whole gap), then takes and feeds (the stall's merged maximum); the
+    /// loop stops once nothing is above the floor.
+    fn tick_meter(&mut self, now: Instant) {
+        if self.meter_active {
+            let dt = self
+                .meter_tick
+                .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+            self.meter_tick = Some(now);
+            let floor = crate::meter::floor_db(&self.meter_layout());
+            self.meter.advance(dt, floor);
+        }
+        self.feed_meter(Some(now));
+        if !self.meter.active() {
+            self.stop_meter();
+        }
+    }
+
+    fn stop_meter(&mut self) {
+        self.meter_active = false;
+        self.meter_tick = None;
+    }
+
+    /// After every update: when the snapshot's `metering` differs from the
+    /// flag of the last take — it changed on the UI side (an A/B switch; later the output panel's
+    /// control), where no host wake follows — the take path runs once at once: switched on, it
+    /// takes and discards the maximum since it went off, so the slot is empty and the tap's next
+    /// block wakes the UI (left non-zero, the slot never would: in Bypass no analyzer wake
+    /// comes either); switched off, the bars and holds drop and the loop stops.
+    fn follow_metering(&mut self) {
+        if self.state.snapshot.output.metering != self.metering_seen {
+            self.feed_meter(None);
+        }
+    }
+
+    /// The press on the readout: the readout back to "-INF" and its warning off
+    /// ([`crate::meter::Meter::reset`]; no clip mark is latched), then a
+    /// take and feed in the same update, so under signal the current peak shows at
+    /// once (no "-INF" frame). No undo state, no host call, no
+    /// generation bump. With metering off it does nothing.
+    fn reset_meter(&mut self) {
+        if !self.state.snapshot.output.metering {
+            return;
+        }
+        self.meter.reset();
+        self.feed_meter(None);
+    }
+
+    /// What the display draws of the meter this frame (`graph::Display::meter`): one track on a
+    /// mono instance, the backend's channel count read each frame so a
+    /// re-activation shows on the next one.
+    pub(crate) fn meter_draw(&self) -> crate::meter::MeterDraw {
+        let on = self.state.snapshot.output.metering;
+        crate::meter::MeterDraw::of(&self.meter, on, &self.meter_layout())
+            .with_channels(self.backend.output_channels())
+    }
+
+    /// The output meter (tests).
+    #[must_use]
+    pub fn meter(&self) -> &crate::meter::Meter {
+        &self.meter
+    }
+
+    /// The spectra the display draws this frame (the snapshot's Pre / Post switches).
+    pub(crate) fn spectra(&self) -> Option<Spectra<'_>> {
+        let view = self.analyzer.as_ref()?;
+        let settings = &self.state.snapshot.analyzer;
+        Some(Spectra {
+            pre: settings.pre.then(|| view.pre_bins()),
+            post: settings.post.then(|| view.post_bins()),
+            sample_rate: view.sample_rate(),
+            tilt_db_per_oct: settings.tilt_db_per_oct as f32,
+            frame: self.analyzer_frame,
+        })
+    }
+
+    /// Adds the throwaway spike scene: the display then draws
+    /// the synthetic 24 bands and the moving analyzer placeholder instead of
+    /// the placeholder, and the frame metrics are reported.
+    #[must_use]
+    pub fn with_spike_scene(mut self) -> Self {
+        self.spike = Some(Spike::new());
+        self
+    }
+
+    /// The UI state.
+    #[must_use]
+    pub fn state(&self) -> &EqState {
+        &self.state
+    }
+
+    /// The UI state, mutably. Parameter changes made here do not reach the
+    /// host; push them with [`crate::model::apply_snapshot_through`]. Used by
+    /// the scene library to set selection and hover.
+    pub fn state_mut(&mut self) -> &mut EqState {
+        &mut self.state
+    }
+
+    /// The backend.
+    #[must_use]
+    pub fn backend(&self) -> &dyn ParamBackend {
+        self.backend.as_ref()
+    }
+
+    /// The spike scene, if enabled (tests and the harness).
+    #[must_use]
+    pub fn spike_scene(&self) -> Option<&SpikeScene> {
+        self.spike.as_ref().map(|s| &s.scene)
+    }
+
+    /// Whether a per-frame tick is needed: the spike's placeholder, the live analyzer, the
+    /// output meter or the parameter display's fade.
+    #[must_use]
+    pub fn animating(&self) -> bool {
+        self.spike.as_ref().is_some_and(|s| s.analyzer_running)
+            || self.analyzer_active
+            || self.meter_active
+            || self.param_display.animating()
+            || self.hover.animating()
+            || self.menus.animating()
+    }
+
+    /// Handles a message, clearing only the layers the change touches. Parameter changes made
+    /// through the UI record one undo state per gesture (`UndoGate`; wheel notches up to 525 ms
+    /// apart on one target share one); `HostChanged` never does. Afterwards the meter
+    /// follows a `metering` flag the message changed ([`Self::follow_metering`]).
+    pub fn update(&mut self, message: Message) {
+        self.handle(message);
+        self.follow_metering();
+    }
+
+    /// [`Self::update`] without the meter's follow-up.
+    fn handle(&mut self, message: Message) {
+        match message {
+            Message::HostChanged => {
+                // Before the re-read, while the live slot still holds what the switch entered.
+                self.roll_back_unapplied_switch();
+                let generation = self.backend.generation();
+                if generation != self.generation {
+                    self.generation = generation;
+                    self.state.apply_host_snapshot(self.backend.read_all());
+                    // A restored session may hold other Help-menu switches.
+                    self.state.switches = self.backend.display_switches();
+                    // A session restored with the window open may name another preset.
+                    let name = self.backend.preset_name();
+                    if *name.as_deref().unwrap_or(preset::BUILT_IN) != *self.preset_label {
+                        self.adopt_preset();
+                    }
+                }
+                // The audio thread's notification arrives as the same poll event.
+                self.wake_analyzer();
+                // Also the output meter's (its tap wakes the UI with the first block that carries
+                // signal after a take, also in Bypass and with the analyzer off).
+                self.feed_meter(None);
+            }
+            Message::Tick(now) => {
+                // Only subscribed while animating; the frame metrics are
+                // recorded and reported by the canvas program's `draw`.
+                if let Some(spike) = self.spike.as_mut()
+                    && spike.analyzer_running
+                {
+                    spike.scene.advance_analyzer();
+                    spike.layers.analyzer.clear();
+                }
+                self.tick_analyzer(now);
+                self.tick_meter(now);
+                self.param_display.tick(now);
+                self.hover.tick(now);
+            }
+            Message::Graph(GraphEvent::Press { band }) => {
+                let Some(spike) = self.spike.as_mut() else {
+                    return;
+                };
+                if spike.scene.selected != Some(band) {
+                    spike.scene.selected = Some(band);
+                    // The band moves from its layer-3 cache (simply not drawn
+                    // any more) to layer 5; nothing else is regenerated.
+                    spike.layers.selected.clear();
+                }
+            }
+            // Dot drags are `graph::interaction`.
+            Message::Graph(GraphEvent::Drag { .. } | GraphEvent::Release) => {}
+            Message::Interaction { event, size } => {
+                self.window = size;
+                self.keep_expanded_range_on_release(event);
+                // The chosen range, not the drawn one: a dot drag keeps the px per dB it started
+                // with while the display expands (+18.16 dB for 336 px at 12 dB).
+                let range = self.state.snapshot.display_range;
+                // The frequency view the scale's drag set: hit tests, creation,
+                // hover and drags all read the axis drawn.
+                let layout = graph::layout::Layout::new(size, self.regions, range, self.state.view);
+                let actions =
+                    graph::interaction::handle(&mut self.interaction, &self.state, &layout, event);
+                let kept =
+                    (self.context.is_open() || self.menus.beside_box()).then_some(self.state.hover);
+                // The display's wheel notches up to 525 ms apart on one target are one
+                // undo state, on the event's own clock.
+                let notch = match event {
+                    graph::interaction::InputEvent::Scroll { t_ms, .. } => Some(Notch {
+                        source: WheelSource::Display,
+                        t_ms,
+                    }),
+                    _ => None,
+                };
+                self.undo.apply_from(
+                    Owner::Display,
+                    notch,
+                    &actions,
+                    &mut self.state,
+                    self.backend.as_ref(),
+                );
+                // The hover beneath an open right-click menu stays (the band's parameter box
+                // stays visible), also through a release or a leave that reaches the display. The
+                // right press opens the menu, one menu at a time. The same under the slope menu
+                // the box opened, whose moves pass on (`crate::menus` rule 3): its box does not
+                // fade under it, wherever the pointer is.
+                if let Some(hover) = kept {
+                    self.state.hover = hover;
+                }
+                if let Some((target, at)) = context::opening(&actions) {
+                    self.range_menu.close();
+                    self.menus.close();
+                    self.context.open(target, at);
+                }
+                // The readout's press.
+                if actions.contains(&Action::ResetMeter) {
+                    self.reset_meter();
+                }
+                // No hover beneath the open range drop-down. What
+                // still reaches the display while it is open (the release of a button held from
+                // before it opened, `menus::range`; the pointer leaving) ends that press there,
+                // and the hover waits for the first move after the menu closes.
+                if self.range_menu.is_open() {
+                    self.state.hover = None;
+                }
+            }
+            // A double-click on a knob opens its typed entry.
+            Message::Panel {
+                knob,
+                action: crate::knob::KnobAction::RequestTextEntry,
+                size,
+            } => {
+                self.window = size;
+                if let Some(band) = panel::shown_band(&self.state) {
+                    self.open_entry(entry::Place::Panel, band, entry::field_of(knob));
+                }
+            }
+            Message::Panel { knob, action, size } => {
+                self.window = size;
+                let range = self.state.snapshot.display_range;
+                let layout = graph::layout::Layout::new(size, self.regions, range, self.state.view);
+                let actions = panel::handle(&mut self.panel, &self.state, &layout, knob, action);
+                self.undo.apply(
+                    Owner::Panel,
+                    &actions,
+                    &mut self.state,
+                    self.backend.as_ref(),
+                );
+            }
+            Message::PanelButton { button, size } => {
+                self.window = size;
+                let menu = match button {
+                    panel::PanelButton::Shape => Some(MenuKind::Shape),
+                    panel::PanelButton::Slope => Some(MenuKind::Slope),
+                    _ => None,
+                };
+                if let Some(kind) = menu {
+                    self.range_menu.close();
+                    self.context.close();
+                    self.menus.toggle(&self.state, kind);
+                } else {
+                    // ⏻'s release on it ends its press's gesture: one undo state.
+                    let (owner, actions) = if button.acts_on_press() {
+                        (Owner::Hold, self.bypass.release())
+                    } else {
+                        (
+                            Owner::OneShot,
+                            panel::buttons::on_click(&self.state, button),
+                        )
+                    };
+                    let backend = self.backend.as_ref();
+                    self.undo.apply(owner, &actions, &mut self.state, backend);
+                }
+            }
+            // ⏻ shows its change while held; a press still held (its release
+            // lost) is taken back first.
+            Message::PanelPress { button, size } => {
+                self.window = size;
+                if button == panel::PanelButton::Bypass {
+                    self.cancel_bypass(false);
+                    let actions = self.bypass.press(&self.state);
+                    self.undo.apply(
+                        Owner::Hold,
+                        &actions,
+                        &mut self.state,
+                        self.backend.as_ref(),
+                    );
+                }
+            }
+            Message::PanelCancel { button } => {
+                if button == panel::PanelButton::Bypass {
+                    self.cancel_bypass(false);
+                }
+            }
+            // One gesture per wheel event, so one undo state. Not grouped as the
+            // box's and the dot's notches are: it passes no
+            // wheel source, so it ends their burst and never joins one.
+            Message::PanelSlopeWheel { notches, fine } => {
+                // Any slope menu open, the panel's own or the one the parameter box opened, keeps
+                // the slope: the wheel does nothing then, and the same with either (as
+                // `slope_wheel`'s rule).
+                let menu = self.menus.kind();
+                let actions = panel::widget::slope_wheel(&self.state, menu, notches, fine);
+                let backend = self.backend.as_ref();
+                self.undo
+                    .apply(Owner::OneShot, &actions, &mut self.state, backend);
+            }
+            // A chosen row is one gesture, so one undo state (none for the current row).
+            Message::Menu(event) => {
+                let actions = self.menus.on_event(&self.state, event);
+                self.undo.apply(
+                    Owner::OneShot,
+                    &actions,
+                    &mut self.state,
+                    self.backend.as_ref(),
+                );
+            }
+            Message::Resized(size) => {
+                // Caches re-run by themselves when the bounds change. The
+                // resize→draw timing starts in `graph/widget` on the window
+                // event itself; this message arrives up to a poll tick later.
+                // The analyzer's canvas bottom follows (`sync_analyzer_settings` below).
+                self.window = size;
+            }
+            // Undo / Redo with the range drop-down open close it first. A gesture
+            // left open by a lost release is closed before the step: the
+            // display's press ends as on a leave and the knob's turn is dropped, so the next
+            // move writes nothing back over the undone values. A held ⏻ press is taken back as
+            // on a release off ⏻, so the step acts on the history before the press and the later
+            // release does nothing.
+            Message::Undo | Message::Redo => self.step_history(message == Message::Redo),
+            Message::PreviousPreset | Message::NextPreset => {
+                self.step_preset(message == Message::NextPreset);
+            }
+            Message::SwitchSlot => self.switch_slot(),
+            Message::CopySlot => self.copy_slot(),
+            Message::HoverPanel(event) => self.hover.update(event),
+            Message::Key(command) => self.on_key(command),
+            Message::DisplayRange(range) => self.set_display_range(range),
+            // One menu at a time: opening the drop-down closes the shape / slope menu, and clears a
+            // hover the display still showed (no hover beneath it while it is
+            // open). A row of a drop-down already closed (a stale message) does nothing. The wheel
+            // over the closed button steps the range, one undo state per notch.
+            Message::RangeMenu(event) => match event {
+                range::Event::Open => {
+                    self.menus.close();
+                    self.context.close();
+                    self.range_menu.open();
+                    self.state.hover = None;
+                }
+                range::Event::Dismiss => self.range_menu.close(),
+                range::Event::Choose(r) if self.range_menu.is_open() => {
+                    self.range_menu.close();
+                    self.set_display_range(r);
+                }
+                range::Event::Choose(_) => {}
+                // Past the ends a notch changes nothing, so no more notches than rows are stepped.
+                range::Event::Step(notches) => {
+                    let rows = DisplayRange::ALL.len();
+                    for _ in (0..notches.unsigned_abs()).take(rows) {
+                        let from = self.state.snapshot.display_range;
+                        self.set_display_range(range::wheel_step(from, notches > 0));
+                    }
+                }
+            },
+            Message::ParamDisplay(event) => self.on_param_display(event),
+            Message::Output(event) => self.on_bar_output(event),
+            // The Help menu's submenu opened or closed (a hover fact, rule 3): its own route
+            // — only `help_sub`, for the current opening; no backend
+            // call, no undo gate, no menu opened or closed, none of the tail below.
+            Message::ContextMenu(context::Event::Submenu(serial, parent)) => {
+                if self.context.current().is_some_and(|o| o.serial == serial) {
+                    self.help_sub = parent.map(|row| (serial, row));
+                }
+                return;
+            }
+            // A chosen row is one gesture, so one undo state (none for the current shape / slope,
+            // Select all, or nothing to change), as `Message::Menu`'s.
+            Message::ContextMenu(event) => {
+                self.toggle_chosen_switch(event);
+                self.take_window_choice(event);
+                let actions = self.context.on_event(&self.state, &self.clipboard, event);
+                let backend = self.backend.as_ref();
+                self.undo
+                    .apply(Owner::OneShot, &actions, &mut self.state, backend);
+            }
+            Message::Entry(event) => self.on_entry(event),
+            // The mode and nothing else: no backend call, no undo state,
+            // no overlay closed — set_mode is the one point that changes the mode.
+            Message::FlipMode => self.set_mode(match self.mode() {
+                crate::theme::Mode::Dark => crate::theme::Mode::Light,
+                crate::theme::Mode::Light => crate::theme::Mode::Dark,
+            }),
+            // One menu at a time: the Help menu takes the right-click menu's
+            // place (`menus::help`) and closes the range drop-down and the shape / slope menu. A
+            // press on Help with it open opens it again, as the range button does.
+            // A solo still held (its release lost) ends first, as for the box's ⌄ and slope menu.
+            // Not `end_open_presses`: it drops a knob turn without closing
+            // its host gesture, which only a following undo step or command closes.
+            // On the product its `Window size ▸` row's lists are asked here, once per opening
+            // (`window_size::Lists::ask`; the size rows greyed from the
+            // first frame they show): the X query is paid by every `?` opening.
+            Message::OpenHelp => {
+                self.set_solo(None);
+                self.range_menu.close();
+                self.menus.close();
+                let lists = menus::help::has_window_size(self.regions)
+                    .then(|| menus::window_size::Lists::ask(self.backend.as_ref()));
+                self.context
+                    .open(context::Target::Help(lists), iced::Point::ORIGIN);
+            }
+            // As `OpenHelp`: one menu at a time, a held solo ended first. The window's model and
+            // the monitor are asked here, once per opening (`window_size::Lists::ask`). The grip
+            // is the one opener (`Opener::Grip`).
+            Message::OpenWindowSize(_) => {
+                self.set_solo(None);
+                self.range_menu.close();
+                self.menus.close();
+                let lists = menus::window_size::Lists::ask(self.backend.as_ref());
+                let target = context::Target::WindowSize(lists);
+                self.context.open(target, iced::Point::ORIGIN);
+            }
+        }
+        // A knob gesture left open by a panel that hid mid-turn is closed, and so is a menu whose
+        // panel hid or moved to another band. A held ⏻ press is taken back once the panel no
+        // longer shows its band (hidden, or moved by a right press on another dot).
+        let end = panel::close_if_hidden(&mut self.panel, &self.state);
+        self.undo
+            .apply(Owner::Panel, &end, &mut self.state, self.backend.as_ref());
+        self.cancel_bypass(true);
+        self.menus.close_if_stale(&self.state);
+        self.context.close_if_stale(&self.state);
+        // An open field whose band went or is no longer shown closes untouched (`entry::stale`).
+        let stale = |o: &entry::Open| entry::stale(&self.state, o, self.window, self.regions);
+        if self.entry.as_ref().is_some_and(stale) {
+            self.entry = None;
+        }
+        // The parameter display follows the hover any message may have changed.
+        let used = |b| self.state.snapshot.band(b).used;
+        let hovered = param_display::hovered_band(&self.state);
+        self.param_display.observe(hovered, used);
+        self.refresh_drawn_range();
+        // Any message may have changed the analyzer range or resolution.
+        self.sync_analyzer_settings();
+    }
+
+    /// A row of the open Help menu chosen by `event` (`menus::help`): its switch toggled, kept in
+    /// the state and written through the backend (saved with the session). No host parameter, no
+    /// gesture, no undo state; the gates read the state from the next frame on
+    /// (`refresh_drawn_range` at the end of this message). An event of another menu or of an
+    /// opening already closed does nothing.
+    fn toggle_chosen_switch(&mut self, event: context::Event) {
+        let open = self.context.current();
+        let help = open.filter(|o| matches!(o.target, context::Target::Help(_)));
+        if let (Some(open), context::Event::Choose(serial, context::Command::Switch(switch))) =
+            (help, event)
+            && serial == open.serial
+        {
+            let switches = self.state.switches;
+            self.state.switches = switches.with(switch, !switches.get(switch));
+            self.backend.set_display_switches(self.state.switches);
+        }
+    }
+
+    /// A row of the open window size list chosen by `event` (`menus::window_size`):
+    /// a size → `choose_size` (the scaling kept), a step → `choose_step`. The window follows
+    /// through its own `Resized`; no host parameter, no gesture, no undo state. A greyed row
+    /// publishes no choice (the layer's rule 2). The same from the grip's list and from the `?`
+    /// menu's. An event of another menu or of an opening already closed does
+    /// nothing.
+    fn take_window_choice(&mut self, event: context::Event) {
+        let open = self.context.current();
+        let lists = open.filter(|o| {
+            matches!(
+                o.target,
+                context::Target::WindowSize(_) | context::Target::Help(_)
+            )
+        });
+        let (Some(open), context::Event::Choose(serial, command)) = (lists, event) else {
+            return;
+        };
+        if serial != open.serial {
+            return;
+        }
+        match command {
+            context::Command::WindowSize(size) => {
+                let _state = self.backend.choose_size(size);
+            }
+            context::Command::Scaling(scaling) => {
+                let _taken = self.backend.choose_step(scaling);
+            }
+            _ => {}
+        }
+    }
+
+    /// Undo (`redo` false) or Redo, as the bar's arrows: everything open closed first
+    /// ([`Self::close_for_command`]), then one history step; then the A/B pair stored, as the
+    /// step may have been a switch's (the step does not say). A step that is a switch's
+    /// does nothing while the host is behind ([`Self::host_behind`]); an ordinary edit's is not
+    /// held back (it rewrites no slot). Whether the step is a switch's is decided again after the
+    /// closing path: a held ⏻'s state on top of a switch is taken back there, leaving the switch
+    /// the step.
+    fn step_history(&mut self, redo: bool) {
+        let next_is_switch = |state: &EqState| {
+            let undo = &state.undo;
+            let next = if redo {
+                undo.future.last()
+            } else {
+                undo.past.last()
+            };
+            next.is_some_and(UndoEntry::is_switch)
+        };
+        if next_is_switch(&self.state) && self.host_behind() {
+            return;
+        }
+        self.close_for_command();
+        let switch = next_is_switch(&self.state);
+        if switch && self.host_behind() {
+            return;
+        }
+        let before = self.backend.newest_set();
+        self.undo.step(&mut self.state, self.backend.as_ref(), redo);
+        self.backend.set_ab_slots(&self.state.ab);
+        if switch {
+            self.remember_switch(before, !redo);
+        }
+    }
+
+    /// The one closing path before a command that rewrites the state: an Undo / Redo step (a
+    /// switch's too), A/B, Copy and a preset load. The range
+    /// drop-down, the right-click and Help menus, the shape / slope menu and the typed field
+    /// close; every press left open ends ([`Self::end_open_presses`]); then any gesture still
+    /// open is closed (`end_edit` for each of its parameters: a lost release of the bar's
+    /// output-gain drag too, whose later values [`Self::on_bar_output`] then drops). So the old
+    /// gesture's end comes before the command's first write, and its owner sends nothing after.
+    // Undo / Redo close the right-click menu too. The shape /
+    // slope menu and a typed field cannot be open when the bar's arrows or a key reach a step
+    // (the menu's layer takes the press, the field's click-away swallows it, `keyboard_taken`).
+    fn close_for_command(&mut self) {
+        self.range_menu.close();
+        self.context.close();
+        self.menus.close();
+        self.entry = None;
+        self.end_open_presses();
+        self.undo.close(&mut self.state, self.backend.as_ref());
+    }
+
+    /// A/B: everything open closed ([`Self::close_for_command`]: a held 🎧 is ended
+    /// first, as the switch carries the live Solo into the entered slot and never sends it), then
+    /// the switch ([`EqState::switch_slot`]: one undo state, the other slot live, nothing
+    /// selected or hovered), its differing parameters sent as one bracketed set of gestures, and
+    /// the pair stored in the backend.
+    // A switch is one undo state, Redo cleared, the slots keep their contents; every host value
+    // follows the entered slot, so the host is told, one gesture per parameter as a preset load
+    // or an Undo.
+    fn switch_slot(&mut self) {
+        if self.host_behind() {
+            return;
+        }
+        self.close_for_command();
+        let before = self.backend.newest_set();
+        let sent = self.state.switch_slot();
+        apply_changes_through(self.backend.as_ref(), &sent);
+        self.backend.set_ab_slots(&self.state.ab);
+        self.remember_switch(before, false);
+    }
+
+    /// Keeps the slot transition just made for [`Self::roll_back_unapplied_switch`]: its set (the
+    /// backend's newest, if it moved from `before`; a transition between equal slots sends
+    /// nothing and is not kept) and the direction that takes it back. Replaces any transition
+    /// kept before. The backend keeps its record beside the pair just stored: the letter it left
+    /// and the content it entered, for the next editor
+    /// ([`resolve_left_switch`]) if this one closes before the outcome is known; none when not
+    /// kept.
+    fn remember_switch(&mut self, before: u64, back_is_redo: bool) {
+        let set = self.backend.newest_set();
+        self.sent_switch = (set != before).then_some(SentSwitch { set, back_is_redo });
+        let record = self.sent_switch.map(|_| PendingSwitch {
+            left: self.state.ab.active.other(),
+            entered: AbSlots::slot_of(&self.state.snapshot),
+        });
+        self.backend.set_pending_switch(record.as_ref());
+    }
+
+    /// Takes back a slot transition the host never applied. Once the kept transition's set is no
+    /// longer pending it is
+    /// forgotten and its pending-switch record cleared; if the host took none of its writes
+    /// ([`SetOutcome::Ignored`]), the transition is taken back locally as Undo / Redo steps would
+    /// take it: everything open closed once ([`Self::close_for_command`]), then every ordinary
+    /// entry above the switch in its history (the undo history, or the redo history after an
+    /// Undo of a switch) stepped back, newest first, and then the switch itself, each step
+    /// through `UndoGate::step` (the switch's through `EqState::slot_transition`) with its
+    /// parameters sent as one bracketed set; then the pair stored. Called on `HostChanged` before
+    /// the re-read, while the live slot still holds what the transition entered and the edits on
+    /// it: afterwards the left slot's content is live under its letter, the entered slot's
+    /// content (without the edits) is the other slot, and the switch and then the edits are in
+    /// the other history, so Redo (Undo) replays them in the order made.
+    ///
+    /// The switch is found by its kind: the newest switch entry of its history is the kept one,
+    /// as every later transition replaces the kept one ([`Self::remember_switch`]) and nothing
+    /// else adds a switch entry or takes the kept one out but the limit (it would take 100 edits
+    /// on top within the outcome's ≈ 150 – 300 ms) or, after an Undo of a switch, a new edit,
+    /// which clears the redo history: no rollback then. A Copy or a preset load cannot sit above
+    /// it: until the poll that resolves the set Ignored at least one of its writes awaits the
+    /// host, so [`Self::host_behind`] refuses both (and every other transition) up to that poll,
+    /// whose `HostChanged` runs this first.
+    ///
+    /// The closing path runs with no user input, as for any command that rewrites the state:
+    /// an open menu or range drop-down closes, a typed field closes and its typed text is lost, a
+    /// held 🎧 or knob press ends (its later moves and release send nothing; a knob turned so far
+    /// is an entry above the switch), and a held ⏻ is taken back (its state leaves the history),
+    /// all before the rollback's first write. When the switch is gone from its history nothing
+    /// closes and nothing is rolled back (a held knob keeps sending). In a real host a held ⏻'s
+    /// take-back makes its own writes, so they are pending at once: Ctrl+Z while ⏻ is held on top of a switch never undoes the switch — the first press
+    /// takes the hold back and its switch step is refused ([`Self::step_history`]), a second
+    /// press, once the host has caught up, undoes the switch (a SauceEQ rule, consistent with the
+    /// guard).
+    ///
+    /// No rollback when only some writes timed out (host automation overriding a parameter of
+    /// the set: the live slot keeps the host's value for it). The rollback's own sets are never
+    /// kept, so at most one rollback follows each transition the user made: it cannot loop.
+    // A SauceEQ safety rule for a host that drops its writes: an edit on top is stepped back
+    // with the switch, not left to lose B.
+    fn roll_back_unapplied_switch(&mut self) {
+        let Some(sent) = self.sent_switch else {
+            return;
+        };
+        let outcome = self.backend.set_outcome(sent.set);
+        if outcome == SetOutcome::Pending {
+            return;
+        }
+        self.sent_switch = None;
+        self.backend.set_pending_switch(None);
+        if outcome != SetOutcome::Ignored {
+            return;
+        }
+        // The switch is looked for before anything closes: with
+        // none left there is nothing to roll back, and a held press or an open field stays as it
+        // is. Its depth is counted after the closing path, which can take a held ⏻'s entry out
+        // but never adds or removes a switch entry.
+        if entries_above_switch(&self.state.undo, sent.back_is_redo).is_none() {
+            return;
+        }
+        self.close_for_command();
+        let Some(above) = entries_above_switch(&self.state.undo, sent.back_is_redo) else {
+            return;
+        };
+        let backend = self.backend.as_ref();
+        for _ in 0..=above {
+            self.undo.step(&mut self.state, backend, sent.back_is_redo);
+        }
+        self.backend.set_ab_slots(&self.state.ab);
+    }
+
+    /// Copy: everything open closed ([`Self::close_for_command`]), then the live slot
+    /// copied into the other one ([`EqState::copy_slot`]: Copy goes dim, no undo state, Redo
+    /// kept) and the pair stored in the backend. No parameter changes: no host call.
+    // "Copy dim; Redo still bright". The closing path before it, as for a switch (with one
+    // pointer only a lost release needs it).
+    fn copy_slot(&mut self) {
+        if self.host_behind() {
+            return;
+        }
+        self.close_for_command();
+        self.state.copy_slot();
+        self.backend.set_ab_slots(&self.state.ab);
+    }
+
+    /// Whether the host has not yet taken every write the UI sent
+    /// ([`ParamBackend::writes_pending`]), so a command that rewrites a slot — A/B, an Undo / Redo
+    /// of a switch, Copy, a preset load — does nothing: no press ends, no menu closes, nothing is
+    /// sent or recorded, and the bar shows what it showed. With a
+    /// host that processes or flushes the writes this lasts until its next echo; a user meets it
+    /// only with a host that does neither. Copy sends nothing, but it would overwrite the slot a
+    /// switch the host may still drop has just left, the only copy of that slot's content, which
+    /// the rollback ([`Self::roll_back_unapplied_switch`]) brings back.
+    // A SauceEQ safety rule for a host that drops its writes. It
+    // caps the host's queue at one switch's set (≤ 519 events of the CLAP wrapper's 2048) and
+    // never stacks a slot transition on values the host may still drop.
+    fn host_behind(&self) -> bool {
+        self.backend.writes_pending()
+    }
+
+    /// Ends what a press left open before a step or a key command: the display's press as on a
+    /// leave, the knob's turn dropped (its next move writes nothing), a held ⏻ taken back as on a
+    /// release off it, a held 🎧 ended as on its release, so
+    /// its host gesture is closed before the command's own and the later release sends nothing.
+    /// None of them changes the selection.
+    fn end_open_presses(&mut self) {
+        let end = graph::interaction::end_lost(&mut self.interaction);
+        self.undo
+            .apply(Owner::Display, &end, &mut self.state, self.backend.as_ref());
+        self.panel = panel::Gesture::default();
+        self.cancel_bypass(false);
+        self.set_solo(None);
+        self.close_box_edit();
+    }
+
+    /// Whether a layer owns the keyboard, so the shortcuts do nothing and that layer's own keys
+    /// work: the range drop-down, a shape / slope menu or a typed-entry field open. The display
+    /// delivers every shortcut those layers let through (they take only the keys they use), so
+    /// this is the one gate.
+    #[must_use]
+    pub(crate) fn keyboard_taken(&self) -> bool {
+        self.range_menu.is_open()
+            || self.menus.kind().is_some()
+            || self.context.is_open()
+            || self.entry.is_some()
+    }
+
+    /// A shortcut, each the button it mirrors: Undo / Redo the
+    /// arrows (nothing where the arrow is dim); Delete the panel's ✕, one undo state, after the
+    /// presses left open end (nothing with nothing selected); Select All the lasso's selection
+    /// of every band in band order, no parameter and no undo state (nothing with no band, or
+    /// while a press is held on the display: a drag keeps its selection); Copy and Paste the
+    /// right-click menus', Copy on the selected bands.
+    fn on_key(&mut self, command: crate::keys::KeyCommand) {
+        use crate::keys::KeyCommand;
+        if self.keyboard_taken() {
+            return;
+        }
+        let actions = match command {
+            KeyCommand::Undo | KeyCommand::Redo => {
+                let (undo, redo) = (&self.state.undo, command == KeyCommand::Redo);
+                if (redo && undo.can_redo()) || (!redo && undo.can_undo()) {
+                    self.step_history(redo);
+                }
+                return;
+            }
+            // The presses ended move no band and change no selection: ✕'s actions stay the same.
+            KeyCommand::Delete => {
+                let actions = panel::buttons::delete(&self.state);
+                if actions.is_empty() {
+                    return;
+                }
+                self.end_open_presses();
+                actions
+            }
+            KeyCommand::SelectAll => {
+                let bands = self.state.used_bands();
+                let idle = self.interaction.mode == graph::interaction::Mode::Idle;
+                if bands.is_empty() || !idle {
+                    return;
+                }
+                vec![Action::SetSelection(bands)]
+            }
+            // The menus' Copy on the selected bands: no parameter, no undo state;
+            // with nothing selected the clipboard is kept.
+            KeyCommand::Copy => {
+                let bands = context::actions::selected(&self.state);
+                if !bands.is_empty() {
+                    self.clipboard.set(bands);
+                }
+                return;
+            }
+            // The menus' Paste, after the presses left open end, as Delete.
+            KeyCommand::Paste => {
+                let actions = context::actions::paste(&self.state, &self.clipboard.bands());
+                if actions.is_empty() {
+                    return;
+                }
+                self.end_open_presses();
+                actions
+            }
+        };
+        let backend = self.backend.as_ref();
+        self.undo
+            .apply(Owner::OneShot, &actions, &mut self.state, backend);
+    }
+
+    /// Sets [`EqState::expanded_range`] from the interaction as any message left it: while a dot
+    /// drag is held, the first range from the chosen one upward that the
+    /// dragged nodes stay within 1.1 × of ([`graph::geometry::drag_range`], evaluated on every move
+    /// so the chosen range returns the moment they are back within it); otherwise, after the release or
+    /// any other end of the drag, none (a release while expanded has made the expanded range the
+    /// chosen one first, [`Self::keep_expanded_range_on_release`]). Nothing else expands the
+    /// range: typed or knob-set values, the wheel, Undo / Redo or a host change with no drag held.
+    /// With the Help menu's auto range off nothing expands it at all.
+    fn refresh_drawn_range(&mut self) {
+        let chosen = self.state.snapshot.display_range;
+        // Auto-expand range off → the expansion rule is not
+        // applied, the chosen range stays. The one gate: no expanded range, so
+        // a release keeps none either (`keep_expanded_range_on_release`). Switched off
+        // during a held expanded drag, the chosen range returns at once (this runs after every
+        // message); the drag keeps its px per dB and its ±30 dB clamp (the interaction never
+        // reads the drawn range).
+        let auto = self.state.switches.auto_range;
+        let drawn = match &self.interaction.mode {
+            graph::interaction::Mode::DragNode(drag) if auto => {
+                let snapshot = &self.state.snapshot;
+                let slots = drag.start.iter().map(|&(band, _)| snapshot.band(band));
+                let dragged = slots.filter(|s| s.used).map(|s| s.params);
+                graph::geometry::drag_range(chosen, dragged)
+            }
+            _ => chosen,
+        };
+        self.state.expanded_range = (drawn != chosen).then_some(drawn);
+    }
+
+    /// A dot drag released while the
+    /// drawn range is expanded keeps it, and the chosen range becomes it (the drop-down checks
+    /// it). One Undo takes back the gain and the range together, so the range is set
+    /// inside the drag's still open gesture, before `event` ends it: one undo state, the host's
+    /// value bracketed once. Done before the machine runs, so the release's hover is judged at the
+    /// range the display then draws. A node already back inside has dropped the expansion
+    /// and nothing changes.
+    // A dot drag's left release counts inside or outside the window, and also with no pointer
+    // position: the display sends that release as a `Leave` (`graph::Display`), the only `Leave` a
+    // held dot drag gets (the pointer leaving the window with the button held is a `LeaveHeld`, and the drag
+    // goes on). Only a real release keeps the range; a drag ended otherwise (a lost
+    // release ended by the next press, Undo / Redo during the drag, its band deleted by the host)
+    // draws the chosen range again, as the expansion is dropped when the drag leaves the machine.
+    // The same at every range; Redo brings the dropped values and the expanded range again, from
+    // the same state.
+    fn keep_expanded_range_on_release(&mut self, event: graph::interaction::InputEvent) {
+        use graph::interaction::{Button, InputEvent};
+        let release = matches!(
+            event,
+            InputEvent::Release {
+                button: Button::Left,
+                ..
+            } | InputEvent::Leave
+        );
+        // Set only while a dot drag is held (`refresh_drawn_range` after every message).
+        let Some(expanded) = self.state.expanded_range.filter(|_| release) else {
+            return;
+        };
+        let backend = self.backend.as_ref();
+        self.undo
+            .change_within(Owner::Display, &mut self.state, backend, |eq| {
+                eq.snapshot.display_range = expanded;
+            });
+    }
+
+    /// Takes back a held ⏻ press (`only_if_band_not_shown`: only once the panel no longer shows
+    /// the band it showed at the press): every changed `Enabled` of a band still used back, the
+    /// gesture ended, no undo state ([`UndoGate::revert`]).
+    fn cancel_bypass(&mut self, only_if_band_not_shown: bool) {
+        let back = if only_if_band_not_shown {
+            self.bypass.cancel_if_band_not_shown(&self.state)
+        } else {
+            self.bypass.cancel()
+        };
+        if let Some(back) = back {
+            let backend = self.backend.as_ref();
+            self.undo.revert(&back, &mut self.state, backend);
+        }
+    }
+
+    /// The display range `range` as one undo state, none when it is the current one.
+    fn set_display_range(&mut self, range: DisplayRange) {
+        let backend = self.backend.as_ref();
+        self.undo.change(&mut self.state, backend, |eq| {
+            eq.snapshot.display_range = range;
+        });
+    }
+
+    /// The parameter display's events. All but a solo's end and a
+    /// drag's end come with the pointer on the box of a band that exists, or with a value drag of
+    /// that band held: that band stays hovered, with no creation preview, so the box stays at
+    /// full opacity (not while the range drop-down is open). ⏻ toggles that
+    /// band's bypass and ✕ deletes it, one undo state each; the deleted band leaves the selection
+    /// like any deleted band, and its box goes with it. A value drag is one gesture through the
+    /// gate ([`Owner::ParamDisplay`]), begun at its first change, one undo state, ended on its
+    /// release; a wheel notch on a value one gesture per event, notches up to 525 ms apart on one
+    /// value one undo state ([`UndoGate::apply_from`]). ⌄'s press
+    /// ([`param_display::Event::Menu`]) opens the band's menu, with the selection a right press on
+    /// its dot gives, closing any other menu first; a right press on the box
+    /// opens nothing (only [`param_display::Event::Over`]). A click on the slope
+    /// value or ⇕ ([`param_display::Event::SlopeMenu`]) opens the band's slope menu beside the
+    /// box, closing any other menu first, and changing nothing.
+    /// Every box event but a drag step ends a value drag still open (its release lost), and so
+    /// does a step for a band no longer used; a double-click on a value (typed entry)
+    /// does nothing yet.
+    fn on_param_display(&mut self, event: param_display::Event) {
+        use param_display::Event as E;
+        if !matches!(event, E::Drag { .. }) {
+            self.close_box_edit();
+        }
+        let band = match event {
+            E::SoloRelease => return self.set_solo(None),
+            E::DragEnd => return,
+            E::Over(b) | E::Bypass(b) | E::Delete(b) | E::SoloPress(b) => b,
+            E::Drag { band, .. } | E::Wheel { band, .. } | E::Entry { band, .. } => band,
+            E::Menu { band, .. } | E::SlopeMenu { band, .. } => band,
+        };
+        if !self.state.is_used(band) {
+            return self.close_box_edit();
+        }
+        if !self.range_menu.is_open() {
+            self.state.hover = Some(crate::model::Hover::band(band));
+        }
+        let params = self.state.snapshot.band(band).params;
+        // As the panel's knobs: the window and the chosen range (the travel cancels out).
+        let (window, range) = (self.window, self.state.snapshot.display_range);
+        let (regions, view) = (self.regions, self.state.view);
+        let layout = move || graph::layout::Layout::new(window, regions, range, view);
+        let (owner, actions) = match event {
+            E::Bypass(_) => (Owner::OneShot, param_display::input::bypass(&params, band)),
+            // The box's band, not the selection; no "select another band" (that is the panel's
+            // ✕).
+            E::Delete(_) => (Owner::OneShot, vec![Action::DeleteBands(vec![band])]),
+            E::SoloPress(_) => return self.set_solo(Some(band)),
+            // ⌄ opens the band menu on the
+            // press, and that press selects the box's band (B2, B1 dropped), by a right press on
+            // the dot's rule (`band_menu`). (A right press on the box opens nothing: it is only
+            // `Over`, `param_display::input`.) One menu at a time; a solo still held (its release
+            // lost) ends first, as for 🎧; the band stays hovered, so its box stays under the menu
+            // (the hover kept there, `Message::Interaction`).
+            E::Menu { at, .. } => {
+                self.set_solo(None);
+                self.range_menu.close();
+                self.menus.close();
+                self.state.hover = Some(crate::model::Hover::band(band));
+                let pos = graph::geometry::Point::new(f64::from(at.x), f64::from(at.y));
+                let actions = graph::interaction::band_menu(&self.state, band, pos);
+                let backend = self.backend.as_ref();
+                self.undo
+                    .apply(Owner::OneShot, &actions, &mut self.state, backend);
+                if let Some((target, at)) = context::opening(&actions) {
+                    self.context.open(target, at);
+                }
+                return;
+            }
+            // A click on
+            // the box's slope value or ⇕ opens the band's slope menu beside the box, its current
+            // row marked, also with a multi-selection; opening it changes nothing (no host call,
+            // no undo state, the selection as it is). A row is `Message::Menu` (`menus::choose`).
+            // One menu at a time; a solo still held (its release lost) ends first, as for ⌄.
+            // Where it opens is the layout's (beside the box on [`Regions::REFERENCE`], one of
+            // three places on the product; `param_display::slope_menu_anchor`).
+            // The box as the layer placed it: in the canvas's size, which a resize changes before
+            // `Message::Resized` reaches `self.window`.
+            E::SlopeMenu { at, size, .. } => {
+                self.set_solo(None);
+                self.range_menu.close();
+                self.context.close();
+                let shown = self.param_display();
+                let regions = self.regions;
+                let anchor =
+                    param_display::slope_menu_anchor(regions, shown.as_ref(), size, band, at);
+                if let Some(anchor) = anchor {
+                    self.menus.open_from_box(&self.state, band, anchor);
+                }
+                return;
+            }
+            E::Drag {
+                field,
+                delta,
+                start,
+                ..
+            } => {
+                let (e, eq) = (&mut self.box_edit, &self.state);
+                let actions =
+                    param_display::edit::drag(e, eq, &layout(), (band, field), delta, start);
+                (Owner::ParamDisplay, actions)
+            }
+            // The box's wheel notches up to 525 ms apart on one value are one undo state,
+            // on the box's own clock; each is still one host gesture.
+            E::Wheel {
+                field,
+                notches,
+                fine,
+                t_ms,
+                ..
+            } => {
+                let at = (band, field);
+                let actions = param_display::edit::wheel(&self.state, &layout(), at, notches, fine);
+                let notch = Some(Notch {
+                    source: WheelSource::Box,
+                    t_ms,
+                });
+                let (eq, backend) = (&mut self.state, self.backend.as_ref());
+                return (self.undo).apply_from(Owner::OneShot, notch, &actions, eq, backend);
+            }
+            E::Over(_) | E::Entry { .. } | E::SoloRelease | E::DragEnd => return,
+        };
+        let backend = self.backend.as_ref();
+        self.undo.apply(owner, &actions, &mut self.state, backend);
+    }
+
+    /// Ends the parameter box's open value drag, if any: its host gesture closed (begun only at
+    /// its first change), so the held press's later moves and release send nothing.
+    fn close_box_edit(&mut self) {
+        let end = param_display::edit::close(&mut self.box_edit);
+        let backend = self.backend.as_ref();
+        self.undo
+            .apply(Owner::ParamDisplay, &end, &mut self.state, backend);
+    }
+
+    /// 🎧 held: a solo still held ends first (`Solo` back to false, its host gesture
+    /// ended), then `band`'s `Solo` is set true inside a host gesture opened on it, which its end
+    /// closes. Neither records an undo state, and the undo gate never sees them.
+    // Momentary solo while held: a momentary audition is not an edit, so no undo state.
+    fn set_solo(&mut self, band: Option<BandId>) {
+        let id = |b| ParamId::Band(b, BandParam::Solo);
+        let backend = self.backend.as_ref();
+        if let Some(b) = self.solo.take() {
+            let off = ParamValue::Bool(false);
+            self.state.snapshot.set(id(b), off);
+            backend.set(id(b), off);
+            backend.end_edit(id(b));
+        }
+        if let Some(b) = band.filter(|&b| self.state.is_used(b)) {
+            let on = ParamValue::Bool(true);
+            backend.begin_edit(id(b));
+            self.state.snapshot.set(id(b), on);
+            backend.set(id(b), on);
+            self.solo = Some(b);
+        }
+    }
+
+    /// The parameter display's box as drawn now (band, values, opacity), if any.
+    #[must_use]
+    pub fn param_display(&self) -> Option<param_display::Model> {
+        param_display::model(&self.state, self.regions, &self.param_display)
+    }
+
+    /// Renders the window: the graph, the range drop-down's and the right-click menu's shields
+    /// ([`range::Shield`]: they draw nothing), the band panel ([`crate::panel`], drawn while a
+    /// band is selected), the top and bottom strips, with the parameter display
+    /// ([`crate::param_display`]) at its layout's place among them (`HoverBox::layer`: over the
+    /// graph on [`Regions::REFERENCE`], over the band panel on the product), the hover panels' layer ([`crate::hoverpanel::layer`]), the range drop-down's
+    /// layer ([`crate::menus::range`]), the right-click menu's
+    /// ([`crate::menus::context`]), the open shape / slope menu ([`crate::menus`]) and the
+    /// typed-entry field on top ([`crate::entry::layer`]), all filling the window
+    /// ([`crate::bar`]). Without the spike
+    /// the graph is [`graph::view`] of the live state (bands, selection, range), which every
+    /// scene renders.
+    #[must_use]
+    pub fn view(&self) -> Element<'_, Message> {
+        // The mode first, so every colour read while this tree is built or drawn
+        // on this (the window's) thread comes from its palette (`theme::palette`).
+        crate::theme::use_mode(self.kept.mode());
+        let regions = self.regions;
+        let graph = match &self.spike {
+            Some(spike) => widget::view(&spike.scene, &spike.layers, &spike.metrics, regions),
+            None => {
+                let held = graph::draw::held(&self.interaction.mode);
+                let menu_open = self.context.is_open() || self.range_menu.is_open();
+                let meter = (
+                    self.meter_draw(),
+                    held,
+                    menu_open,
+                    self.scale,
+                    self.range_menu.is_open(),
+                    self.interaction.drawing_out(),
+                );
+                let size_list = self.size_list_open();
+                graph::view_held(&self.state, regions, self.spectra(), meter, size_list)
+            }
+        };
+        let name = Arc::clone(&self.preset_label);
+        let (state, output, look) = (self.bar_state(), self.bar_output(), self.bar_look());
+        let surface = self.bar_surface();
+        let bars = crate::bar::view(state, output, name, regions, look, surface);
+        // Both shields take a press on a box under them, over a dot too; a box over them keeps
+        // their rule itself (the menus' cells, below).
+        let shown_box = self.param_display();
+        // Its control shows open only for a menu it opened (not the box's slope menu). The block
+        // is one layer at the band controls' fade.
+        let menu = self.menus.panel_kind();
+        let shown = panel::Model::of(&self.state).map(|m| panel::Model { menu, ..m });
+        let panel = panel::Panel::new(shown, regions)
+            .faded(self.panel_fade())
+            .into();
+        // The drop-down shows and checks the chosen range; the closed button's text is the
+        // graph's, at the drawn range. It cannot be open during a dot drag: the press
+        // that would start one closes it. Its shield sits below the panel and the bars, so of a
+        // press that closed the menu it sees only what reaches the display.
+        let (range, shield, range_passed) =
+            range::view(self.range_menu, &self.state, regions, shown_box);
+        let menus = menus::view(&self.state, regions, &self.menus);
+        // The right-click menu above the drop-down; its shield beside the drop-down's. A right
+        // press during the display's own left press goes on to it (its machine opens nothing then).
+        let display_held = self.interaction.mode != graph::interaction::Mode::Idle;
+        let (context, context_shield, context_passed) = context::view(
+            self.context,
+            &self.state,
+            regions,
+            &self.clipboard,
+            display_held,
+            shown_box,
+        );
+        // A box over the band controls lies above the menus' shields and below both menu layers,
+        // and keeps the shields' rule for a press on it on the cells they read: set by the
+        // layers for each press before it reaches the box.
+        let cells = Some((range_passed, context_passed));
+        let param_display = param_display::view(
+            &self.state,
+            regions,
+            &self.param_display,
+            cells,
+            param_display::box_open(shown_box.as_ref(), self.context, &self.menus),
+        );
+        // The typed-entry layer above every other one (`crate::entry::layer`).
+        let entry = entry::layer::view(&self.state, regions, self.entry.as_ref());
+        // The hover panels above the bars, below the lists, menus and the entry field.
+        let hover = crate::hoverpanel::layer::view(&self.hover, regions);
+        let mut layers = vec![
+            graph,
+            shield,
+            context_shield,
+            panel,
+            bars,
+            hover,
+            range,
+            context,
+            menus,
+            entry,
+        ];
+        layers.insert(
+            param_display::stack_index(regions.hover_box.layer),
+            param_display,
+        );
+        Stack::with_children(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// The band controls' fade value, the opacity the whole block is drawn at: 1 while a band is
+    /// shown, 0 when none — at once, in the update that selects or deselects
+    /// (`panel::widget::fade_at_once`). A later hold and fades will set this value through the
+    /// frames between.
+    #[must_use]
+    pub fn panel_fade(&self) -> f32 {
+        panel::widget::fade_at_once(panel::Model::of(&self.state).is_some())
+    }
+
+    /// The open shape / slope menu.
+    #[must_use]
+    pub fn menus(&self) -> &Menus {
+        &self.menus
+    }
+
+    /// The open typed-entry field.
+    #[must_use]
+    pub fn entry(&self) -> Option<&entry::Open> {
+        self.entry.as_ref()
+    }
+
+    /// Opens the typed-entry field `field` of `band` at `place` (the panel's knobs, the parameter
+    /// box or the dot), on its opening text, selected. Nothing where
+    /// `entry::open` refuses (a band not used or not shown there, a locked knob); a field
+    /// already open is replaced (a press anywhere else has closed it first).
+    fn open_entry(
+        &mut self,
+        place: entry::Place,
+        band: BandId,
+        field: crate::widgets::entry_logic::FieldId,
+    ) {
+        if let Some(open) = entry::open(&self.state, place, band, field) {
+            self.entry = Some(open);
+        }
+    }
+
+    /// The open field's events (`entry::handle`): text kept as typed, nothing applied; a commit
+    /// applied first, one undo state with balanced host begin / end — FREQ / GAIN / Q through
+    /// `panel::gesture::typed` as [`Owner::Panel`], the slope through `menus::choose` as
+    /// [`Owner::OneShot`] — then the field closes, stays (invalid text, selected again) or Tab
+    /// opens the next one from the band's values after the commit (`entry::tab`).
+    fn on_entry(&mut self, event: entry::Event) {
+        let Some(open) = self.entry.as_mut() else {
+            return;
+        };
+        let handled = match event {
+            entry::Event::Input(text) => return open.set_text(text),
+            entry::Event::Field(event) => entry::handle(open, &self.state, &event),
+            entry::Event::Away => entry::away(open, &self.state),
+        };
+        let band = open.band();
+        let (owner, actions) = match handled.apply {
+            Some(entry::Apply::Knob(knob, value)) => {
+                let (window, range) = (self.window, self.state.snapshot.display_range);
+                let layout =
+                    graph::layout::Layout::new(window, self.regions, range, self.state.view);
+                let actions =
+                    panel::gesture::typed(&mut self.panel, &self.state, &layout, knob, value);
+                (Owner::Panel, actions)
+            }
+            Some(entry::Apply::Slope(slope)) => {
+                let item = menus::Item::Slope(slope);
+                (Owner::OneShot, menus::choose(&self.state, band, item))
+            }
+            None => (Owner::OneShot, Vec::new()),
+        };
+        let backend = self.backend.as_ref();
+        self.undo.apply(owner, &actions, &mut self.state, backend);
+        let keep = match handled.then {
+            entry::Then::Stay => true,
+            entry::Then::Close => false,
+            entry::Then::Tab(direction) => self
+                .entry
+                .as_mut()
+                .is_some_and(|open| entry::tab(open, &self.state, direction)),
+        };
+        if !keep {
+            self.entry = None;
+        }
+    }
+
+    /// The display-range drop-down.
+    #[must_use]
+    pub fn range_menu(&self) -> RangeMenu {
+        self.range_menu
+    }
+
+    /// The right-click band / background menu.
+    #[must_use]
+    pub fn context_menu(&self) -> ContextMenu {
+        self.context
+    }
+
+    /// Whether the window size list is open: what the display's dots read
+    /// (`graph::Display::size_list`, every dot drawn as if not selected).
+    /// The list the grip opens (`Target::WindowSize`), and the `?` menu's `Window size ▸` submenu:
+    /// the layer's last `Submenu` event for this same Help opening
+    /// names as its parent the row that is `Window size ▸` among the rows the layer was handed
+    /// for it (`items::rows_for`, as `context::view` builds them). A closed, replaced or reopened
+    /// menu has another serial (or none), so a stale event never counts; [`Regions::REFERENCE`]'s
+    /// `?` has no such row.
+    #[must_use]
+    pub fn size_list_open(&self) -> bool {
+        let Some(open) = self.context.current() else {
+            return false;
+        };
+        match open.target {
+            context::Target::WindowSize(_) => true,
+            context::Target::Help(Some(lists)) => self.help_sub.is_some_and(|(serial, row)| {
+                serial == open.serial
+                    && menus::help::has_window_size(self.regions)
+                    && context::items::rows_for(&self.state, open.target, &[]).get(row)
+                        == Some(&menus::window_size::help_row(&lists))
+            }),
+            _ => false,
+        }
+    }
+
+    /// What the bars show of the undo history and the A/B slots.
+    #[must_use]
+    pub fn bar_state(&self) -> BarState {
+        let undo = &self.state.undo;
+        BarState {
+            can_undo: undo.can_undo(),
+            can_redo: undo.can_redo(),
+            copy_lit: self.state.copy_lit(),
+            active_slot: self.state.ab.active,
+            differs_from_preset: undo.differs_from_preset(),
+            help_open: self
+                .context
+                .current()
+                .is_some_and(|o| matches!(o.target, context::Target::Help(_))),
+        }
+    }
+
+    /// What the bar shows open and on: the panel open from its opening
+    /// click to its closing click (`sticky`, not the fade's `shown`, one at a time) and the
+    /// analyzer's freeze.
+    #[must_use]
+    pub fn bar_look(&self) -> crate::bar::BarLook {
+        use crate::hoverpanel::Which;
+        let panels = self.hover.panels();
+        let mut panel = [Which::Analyzer, Which::Output].into_iter();
+        crate::bar::BarLook {
+            panel: panel.find(|&w| panels.sticky(w)),
+            freeze: self.state.snapshot.analyzer.freeze,
+            // The layers that consume a press outside them.
+            covered: self.menus.open().is_some() || self.entry.is_some(),
+            // The grip's own list only, never the `?` path's size list (`Target::Help`), and
+            // never keyed on the opener.
+            grip_open: self
+                .context
+                .current()
+                .is_some_and(|o| matches!(o.target, context::Target::WindowSize(_))),
+            plate: self.readout_plate_over_grip(),
+        }
+    }
+
+    /// The hover readout's plate as the display draws it (`graph::draw::readout::place` at the
+    /// window and the drawn range) while it reaches the grip's rectangle, else `None`
+    /// (the bars leave it out of the grip; `None` elsewhere keeps the
+    /// bars' cache through every other pointer move).
+    fn readout_plate_over_grip(&self) -> Option<iced::Rectangle> {
+        let x = self.state.hover.and_then(|h| h.readout_x)?;
+        let (window, range) = (self.window, self.state.drawn_range());
+        let layout = graph::layout::Layout::new(window, self.regions, range, self.state.view);
+        let (_, _, plate) = graph::draw::readout::place(&layout, x)?;
+        let grip = crate::menus::window_size::grip(self.regions, window)?;
+        plate.intersects(&grip).then_some(plate)
+    }
+
+    /// The window the bar is drawn in: the app's colour mode and scale.
+    #[must_use]
+    pub fn bar_surface(&self) -> crate::bar::Surface {
+        crate::bar::Surface {
+            mode: self.kept.mode(),
+            scale: self.scale,
+        }
+    }
+
+    /// The loaded preset's name as the bar shows it ([`preset::BUILT_IN`] while none is loaded).
+    #[must_use]
+    pub fn preset_label(&self) -> &str {
+        &self.preset_label
+    }
+
+    /// Takes the loaded preset's name from the backend (it outlives the editor and is saved with
+    /// the session) and decides whether the state is that preset's: a
+    /// named preset only if it still loads and the state holds it ([`Preset::is_in`]), the
+    /// built-in one if the state is the empty EQ. With no name the state the editor opened on
+    /// counts as the preset's, as before presets existed (the bar draws as it did). The history
+    /// position is marked accordingly ([`crate::model::UndoStack::mark_preset`]).
+    pub(crate) fn adopt_preset(&mut self) {
+        let name = self.backend.preset_name();
+        self.preset_label = Arc::from(name.as_deref().unwrap_or(preset::BUILT_IN));
+        let here = name.is_none_or(|name| {
+            (self.stored_preset(&name)).is_ok_and(|p| p.is_in(&self.state.snapshot))
+        });
+        self.state.undo.mark_preset(here);
+    }
+
+    /// The preset `name` from the store; without a store only the built-in one exists.
+    fn stored_preset(&self, name: &str) -> Result<Preset, PresetError> {
+        match &self.presets {
+            Some(store) => store.load(name),
+            None if name == preset::BUILT_IN => Ok(Preset::default()),
+            None => Err(PresetError::NotFound),
+        }
+    }
+
+    /// ‹ (`forward` false) or ›: loads the previous / next entry of
+    /// the store's list relative to the loaded name, wrapping at the ends; with a name no longer
+    /// listed › loads the first entry and ‹ the last ([`Self::load_named`]). The list reads every
+    /// preset file, on this (the UI) thread.
+    fn step_preset(&mut self, forward: bool) {
+        let names = match &self.presets {
+            Some(store) => store.list().names,
+            None => vec![preset::BUILT_IN.to_owned()],
+        };
+        let last = names.len() - 1;
+        let at = names.iter().position(|n| **n == *self.preset_label);
+        let next = match (at, forward) {
+            (Some(i), true) if i < last => i + 1,
+            (Some(_) | None, true) => 0,
+            (Some(0) | None, false) => last,
+            (Some(i), false) => i - 1,
+        };
+        self.load_named(&names[next]);
+    }
+
+    /// Loads the preset `name` from the store ([`Self::load_preset`]). A store error (the file
+    /// gone or broken since the list read it) changes nothing and is written to stderr, as the
+    /// crate's other diagnostics (`analyzer_view`, `graph::widget`), once: not again while the
+    /// same error repeats.
+    pub(crate) fn load_named(&mut self, name: &str) {
+        // A load rewrites the live slot: nothing while the host is behind (`host_behind`).
+        if self.host_behind() {
+            return;
+        }
+        match self.stored_preset(name) {
+            Ok(loaded) => {
+                self.preset_error = None;
+                self.load_preset(name, &loaded);
+            }
+            Err(e) => {
+                if self.preset_error.as_ref() != Some(&e) {
+                    eprintln!("sauceeq: preset \"{name}\" not loaded: {e}");
+                }
+                self.preset_error = Some(e);
+            }
+        }
+    }
+
+    /// Loads `loaded` as `name`: the open menus and typed field close,
+    /// every press left open ends as before a key command ([`Self::end_open_presses`]: a held 🎧
+    /// ended, the display's press ended as on a leave, a held ⏻ taken back) and any gesture
+    /// still open is closed; then [`Preset::apply`] through [`UndoGate::change`]: one bracketed
+    /// host gesture over every changed parameter and one undo state; then nothing is selected or
+    /// hovered, so the panel hides. A preset the state already holds changes nothing and records
+    /// no state. Either way the name becomes the loaded one and the position the preset's.
+    // A load writes the live slot only (the other one and the letter stay), and the name is one
+    // for both slots.
+    fn load_preset(&mut self, name: &str, loaded: &Preset) {
+        if !loaded.is_in(&self.state.snapshot) {
+            self.close_for_command();
+            let backend = self.backend.as_ref();
+            self.undo.change(&mut self.state, backend, |eq| {
+                loaded.apply(&mut eq.snapshot);
+            });
+            self.state.clear_selection();
+            self.state.hover = None;
+        }
+        self.backend.set_preset_name(Some(name));
+        self.preset_label = Arc::from(name);
+        self.state.undo.mark_preset(true);
+    }
+
+    /// What the bars show of the output section: the snapshot's, so a host
+    /// change shows at the next snapshot.
+    #[must_use]
+    pub fn bar_output(&self) -> crate::bar::Output {
+        crate::bar::Output::of(&self.state.snapshot.output)
+    }
+
+    /// The bottom strip's output controls. Bypass toggles as one host gesture
+    /// outside the undo gate, so no undo state; the output-gain drag is one gesture through the
+    /// gate ([`Owner::Bar`]): begun at the threshold, a value per move, one undo state, ended on
+    /// the release. A value after another source closed the gesture (Undo, a display gesture)
+    /// is dropped, as is the drag's later end.
+    fn on_bar_output(&mut self, event: crate::bar::OutputEvent) {
+        use crate::backend::OutputParam;
+        use crate::bar::OutputEvent as E;
+        let backend = self.backend.as_ref();
+        let gain = ParamId::Output(OutputParam::Gain);
+        let db = match event {
+            E::ToggleBypass => {
+                let id = ParamId::Output(OutputParam::Bypass);
+                let on = ParamValue::Bool(!self.state.snapshot.output.bypass);
+                backend.begin_edit(id);
+                self.state.snapshot.set(id, on);
+                backend.set(id, on);
+                return backend.end_edit(id);
+            }
+            E::DragStart(db) => {
+                let begin = [Action::BeginGesture(vec![gain])];
+                self.undo
+                    .apply(Owner::Bar, &begin, &mut self.state, backend);
+                db
+            }
+            E::DragTo(db) => db,
+            E::DragEnd => {
+                let end = [Action::EndGesture(vec![gain])];
+                return self.undo.apply(Owner::Bar, &end, &mut self.state, backend);
+            }
+            // Ctrl+click → 0 dB: a whole drag in one event through the same gate
+            // (begin, the value, end: one undo state), after the end of a drag whose release was
+            // lost (dropped when none is open); nothing at all when already there.
+            E::Reset => {
+                use crate::bar::output::OUTPUT_GAIN_RESET_DB as ZERO;
+                self.on_bar_output(E::DragEnd);
+                let there = self
+                    .state
+                    .snapshot
+                    .get(gain)
+                    .same_as(ParamValue::Float(ZERO));
+                if !there {
+                    self.on_bar_output(E::DragStart(ZERO));
+                    self.on_bar_output(E::DragEnd);
+                }
+                return;
+            }
+        };
+        let v = ParamValue::Float(db);
+        let open = self.undo.owner == Some(Owner::Bar) && self.undo.open.contains(&gain);
+        if !open || self.state.snapshot.get(gain).same_as(v) {
+            return;
+        }
+        let before = self.state.snapshot.clone();
+        if self.state.snapshot.set(gain, v) {
+            backend.set(gain, v);
+            self.undo.record(&mut self.state, &before);
+        }
+    }
+
+    /// Frame ticks while animating (none otherwise: an idle window does not
+    /// redraw), plus window resizes.
+    pub fn subscription(&self) -> Subscription<Message> {
+        let resized = window::resize_events().map(|(_, size)| Message::Resized(size));
+        if self.animating() {
+            Subscription::batch([window::frames().map(Message::Tick), resized])
+        } else {
+            resized
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{BandParam, MockBackend, ParamId};
+    use sauceeq_dsp::band::BandId;
+
+    /// The kept expanded range's mechanism on the gate: [`UndoGate::change_within`] joins
+    /// its owner's open gesture. The range is sent at once, bracketed, while the gesture stays
+    /// open, and recorded in the gesture's own state: one Undo takes back the gain and the range.
+    /// A gesture that has pushed no state yet gets one from the range, kept at its end (not
+    /// dropped as unchanged). With another owner's gesture open it is a one-shot of its own,
+    /// closing that gesture first.
+    #[test]
+    fn change_within_records_in_the_owners_open_gesture() {
+        use crate::backend::{Call, DisplayRange, EqSnapshot};
+        let b = BandId::new(0).expect("id");
+        let (gain, range) = (ParamId::Band(b, BandParam::Gain), ParamId::DisplayRange);
+        let mut snapshot = EqSnapshot {
+            display_range: DisplayRange::Db12,
+            ..EqSnapshot::default()
+        };
+        snapshot.bands[0].used = true;
+        let to_30 = |eq: &mut EqState| eq.snapshot.display_range = DisplayRange::Db30;
+        let set_gain = |eq: &EqState, db: f64| {
+            let mut p = eq.snapshot.band(b).params;
+            p.gain_db = db;
+            Action::SetBand(b, p)
+        };
+        let on_range = |mock: &MockBackend| -> Vec<Call> {
+            let calls = mock.calls().into_iter();
+            calls
+                .filter(
+                    |c| matches!(c, Call::Begin(p) | Call::Set(p, _) | Call::End(p) if *p == range),
+                )
+                .collect()
+        };
+        let end = [Action::EndGesture(vec![gain])];
+
+        // A gesture that has changed the gain.
+        let mock = MockBackend::new(snapshot.clone());
+        let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+        let begin = [Action::BeginGesture(vec![gain]), set_gain(&eq, 5.0)];
+        gate.apply(Owner::Display, &begin, &mut eq, &mock);
+        gate.change_within(Owner::Display, &mut eq, &mock, to_30);
+        assert_eq!(
+            on_range(&mock).len(),
+            3,
+            "Begin / Set / End: {:?}",
+            mock.calls()
+        );
+        assert!(
+            !mock.calls().contains(&Call::End(gain)),
+            "the gesture is open"
+        );
+        assert_eq!(mock.snapshot().display_range, DisplayRange::Db30);
+        gate.apply(Owner::Display, &end, &mut eq, &mock);
+        assert_eq!(eq.undo.past.len(), 1, "one state");
+        eq.step_back().expect("a state");
+        let p = &eq.snapshot;
+        assert_eq!(
+            (p.band(b).params.gain_db, p.display_range),
+            (0.0, DisplayRange::Db12)
+        );
+        mock.assert_bracketed();
+
+        // A gesture that has changed nothing yet.
+        let mock = MockBackend::new(snapshot.clone());
+        let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+        let begin = [Action::BeginGesture(vec![gain])];
+        gate.apply(Owner::Display, &begin, &mut eq, &mock);
+        gate.change_within(Owner::Display, &mut eq, &mock, to_30);
+        gate.apply(Owner::Display, &end, &mut eq, &mock);
+        assert_eq!(eq.undo.past.len(), 1, "the range's state, kept");
+        mock.assert_bracketed();
+
+        // Another owner's gesture open: closed first, then a one-shot state.
+        let mock = MockBackend::new(snapshot);
+        let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+        let begin = [Action::BeginGesture(vec![gain]), set_gain(&eq, 5.0)];
+        gate.apply(Owner::Panel, &begin, &mut eq, &mock);
+        gate.change_within(Owner::Display, &mut eq, &mock, to_30);
+        assert!(mock.calls().contains(&Call::End(gain)), "the knob's closed");
+        assert_eq!(
+            (eq.undo.past.len(), gate.owner),
+            (2, None),
+            "a state of its own"
+        );
+        mock.assert_bracketed();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mode_tests;
+
+#[cfg(test)]
+mod meter_tests;
+
+#[cfg(test)]
+pub(crate) mod ab_confirm_tests;
+
+/// Headless render of the spike scene through the harness primitives (feature
+/// `render`): proves the layered program draws under tiny-skia exactly as the
+/// `default-empty` scene does. Writes the PNG to `$SAUCEEQ_SPIKE_OUT` when set.
+#[cfg(all(test, feature = "render"))]
+mod render_tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use iced::advanced::clipboard;
+    use iced::advanced::renderer::{Headless, Style};
+    use iced::theme::Base;
+    use iced::{Event, Font, Pixels, Renderer, Size, Theme, mouse, window};
+    use iced_test::runtime::UserInterface;
+    use iced_test::runtime::user_interface::Cache;
+
+    use super::SauceApp;
+    use crate::backend::MockBackend;
+
+    #[test]
+    fn spike_scene_renders_headless_with_tiny_skia() {
+        let mut app = SauceApp::new(Arc::new(MockBackend::default())).with_spike_scene();
+        let size = Size::new(1200.0, 720.0);
+        app.update(super::Message::Resized(size));
+        let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
+            Font::with_name("Fira Sans"),
+            Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let theme = Theme::Dark;
+        let base = theme.base();
+        let cursor = mouse::Cursor::Unavailable;
+
+        let mut ui = UserInterface::build(app.view(), size, Cache::default(), &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Window(
+                window::Event::RedrawRequested(Instant::now()),
+            )],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &Style {
+                text_color: base.text_color,
+            },
+            cursor,
+        );
+        let rgba = renderer.screenshot(Size::new(1200, 720), 1.0, base.background_color);
+        assert_eq!(rgba.len(), 1200 * 720 * 4);
+
+        let distinct: std::collections::HashSet<&[u8; 4]> =
+            rgba.as_chunks::<4>().0.iter().collect();
+        assert!(
+            distinct.len() > 256,
+            "only {} distinct colours",
+            distinct.len()
+        );
+
+        if let Ok(path) = std::env::var("SAUCEEQ_SPIKE_OUT") {
+            let image = crate::scenes::render::Rendered {
+                width: 1200,
+                height: 720,
+                rgba,
+            };
+            let png = crate::scenes::render::encode_png(&image).expect("png");
+            crate::scenes::render::write_png(std::path::Path::new(&path), &png).expect("write");
+        }
+    }
+}

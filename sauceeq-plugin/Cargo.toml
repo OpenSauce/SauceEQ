@@ -1,0 +1,87 @@
+[package]
+name = "sauceeq-plugin"
+description = "SauceEQ nice-plug plugin: parameters, audio processing, nice-plug-iced editor glue, CLAP/VST3/standalone."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# `lib` is needed in addition to `cdylib` so the standalone binary can link the plugin.
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "sauceeq-plugin"
+path = "src/main.rs"
+# The standalone binary only exists when the feature is on; plain `cargo build` builds the
+# plugin library alone.
+required-features = ["standalone"]
+
+[features]
+default = []
+# nice-plug standalone host (dev/iteration tool):
+# `cargo build --release -p sauceeq-plugin --features standalone`.
+# nice-plug itself has no baseview dependency, so this no longer drags a windowing feature
+# into the editor shell. `nice-plug/unsafe_standalone_dpi_fix` stays off: it is a no-op on X11
+# and upstream lists "baseview used with winit" as unsound — this binary links winit through
+# sauceeq-ui's `iced` (iced_winit is in the lock).
+standalone = ["nice-plug/standalone"]
+
+[dependencies]
+# Default features → editor, vst3, tracing-subscriber. `standalone` is opt-in above.
+# `unsafe_flush_denormals`: nice-plug 0.4 only sets flush-to-zero in its process wrapper
+# behind this opt-in (nih-plug always did). Upstream calls FTZ "technically UB" for Rust's
+# float semantics; every audio plugin relies on it in practice. sauceeq-dsp filters must still
+# be denormal-safe on their own (tests run without FTZ).
+nice-plug = { workspace = true, features = ["unsafe_flush_denormals"] }
+# Renderer feature set identical to sauceeq-ui's `iced` features.
+# `web-colors` makes the wgpu window blend sRGB-coded colours like the tiny-skia harness instead
+# of linear light: it does not touch
+# tiny-skia, so the scene renders are unchanged. It is listed here so this crate's renderer
+# states it; the entry that matters is sauceeq-ui's (one `iced_graphics` in the lock, features
+# unified). Same blending is not the same rasteriser: wgpu still interpolates gradient stops with
+# smoothstep, covers edges with MSAA x4 and honours `Frame::with_clip`, where tiny-skia
+# interpolates linearly, covers edges analytically and ignores the clip
+# Do not add `crisp`, `fira-sans`, `thread-pool` or
+# `basic-shaping`: cargo unifies iced features across the workspace, so they would change
+# rendering or the executor for sauceeq-ui too.
+nice-plug-iced = { workspace = true, features = [
+    "wgpu",
+    "tiny-skia",
+    "canvas",
+    "advanced",
+    "tokio",
+    "x11",
+    "web-colors",
+] }
+# iced_baseview 0.6.0 calls `futures::executor::block_on` (`src/shell/mod.rs:297`) but its
+# manifest only asks `futures` for `std` + `async-await`; the `executor` feature normally arrives
+# through `thread-pool`, which we do not enable (see above). Lighting the feature here, on the
+# same `futures` package, is the minimum that makes the shell compile without touching the
+# executor or the renderer. Nothing in this crate uses `futures` directly. Remove this line
+# when iced_baseview's manifest declares `futures/executor` itself.
+futures = { version = "0.3", default-features = false, features = ["executor"] }
+rtrb = "0.4"
+sauceeq-dsp = { path = "../sauceeq-dsp" }
+sauceeq-ui = { path = "../sauceeq-ui" }
+
+# `src/screen.rs` asks the X server for the monitor's usable size:
+# the pure-Rust `RustConnection` (never Xlib / x11-dl) and RandR `GetMonitors`. Same locked
+# package baseview already pulls (0.13.2), and `randr` is already compiled in through it, so
+# this adds no package to Cargo.lock — it only makes x11rb a direct dependency. Linux only:
+# elsewhere the module returns `None`. `resource_manager` is named for `window_editor::xft_scale`
+# (Xft.dpi); baseview already enables it, so it too adds no package.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13.2", default-features = false, features = ["randr", "resource_manager"] }
+
+[dev-dependencies]
+# `assert_process_allocs` arms nice-plug's own `process_wrapper` (the wrapper around the
+# CLAP/VST3/standalone `process` entry points) in debug builds only. It does NOT check a test
+# that calls `SauceEq::process` directly; such a test wraps the call in
+# `nice_assert_no_alloc::assert_no_alloc` itself (`tests/rt_safety.rs`).
+# Same package id as above, so this is still one nice-plug in Cargo.lock; the feature is only
+# unified into test/bench/example builds (resolver 3).
+nice-plug = { workspace = true, features = ["assert_process_allocs"] }
+# Same package nice-plug already pulls (no new entry in Cargo.lock), named here so the tests
+# can call it. nice-plug enables its default `disable_release` feature, so the guard only
+# exists in debug builds; `tests/rt_safety.rs` carries its own counting allocator for release.
+nice-assert-no-alloc = "1.0"

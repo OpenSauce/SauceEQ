@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # The directory holding the scene renders' HASHES file and `<scene-id>/sauceeq.png`, relative to
+  # the repository root. Empty: the directory of the one tracked `*/scenes/HASHES` file.
+  SCENES_DIR: ""
+
+jobs:
+  checks:
+    name: checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings
+        # Windows runners check out with CRLF by default; the scripts and the test fixtures need LF.
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build packages
+        if: runner.os == 'Linux'
+        run: sudo scripts/ci/linux-deps.sh
+      - name: Toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install || rustup show
+          rustc --version
+          cargo clippy --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo fmt
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace
+      - name: Scene check
+        if: runner.os == 'Linux'
+        run: scripts/ci/scenes-check.sh
+      - name: Upload the scene renders
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scene-renders
+          path: target/scene-check/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  bundles:
+    name: bundles (${{ matrix.platform }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [checks]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: macos-14
+            platform: macos-universal
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings
+        # Windows runners check out with CRLF by default; the scripts and the test fixtures need LF.
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build packages
+        if: runner.os == 'Linux'
+        run: sudo scripts/ci/linux-deps.sh
+      - name: Toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install || rustup show
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bundle
+      - name: Bundle
+        run: scripts/ci/bundle.sh ${{ matrix.platform }}
+      - name: Upload the bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SauceEQ-${{ matrix.platform }}-${{ github.sha }}
+          path: |
+            target/bundled/SauceEQ.clap
+            target/bundled/SauceEQ.vst3
+          retention-days: 30
+          if-no-files-found: error

@@ -1,0 +1,41 @@
+[workspace]
+members = ["sauceeq-dsp", "sauceeq-ui", "sauceeq-plugin", "xtask"]
+# Vendored third-party crates are path dependencies via [patch.crates-io] below, not
+# members: the fmt/clippy/test gates stay on SauceEQ code.
+exclude = ["vendor"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0-alpha"
+edition = "2024"
+license = "MIT"
+
+# Framework dependencies are pinned once here so every crate (and xtask) resolves the same
+# versions (nice-plug + nice-plug-iced from crates.io; no git dependencies). Bump them here
+# only.
+[workspace.dependencies]
+nice-plug = "0.4.2"
+nice-plug-iced = { version = "0.5.0", default-features = false }
+nice-plug-xtask = "0.1.1"
+
+# iced_baseview 0.6.0, vendored with a local patch: it repaints on
+# baseview platform damage (first map, show, resize, expose). Every change against the published
+# crate is listed in `vendor/iced_baseview/PATCHES.md`. Drop this once upstream ships the fix.
+[patch.crates-io]
+iced_baseview = { path = "vendor/iced_baseview" }
+
+# Audio DSP and canvas rendering are unusable at opt-level 0 (same lesson as rustortion).
+# Any performance claim must still come from --release.
+[profile.dev]
+opt-level = 1
+
+# Dependencies carry no debug info. Measured on a full `cargo xtask verify` from scratch at
+# 16 jobs: the memory peak falls from 6.5 GB to 2.9 GB and target/ from 16 GB to 6.7 GB, so three
+# builds fit where one did. Code generation is unchanged — every test and all 50 scene hashes pass
+# as before. Our own crates keep full debug info.
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

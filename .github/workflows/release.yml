@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  notes:
+    name: release notes
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Notes from CHANGELOG.md
+        # Fails when CHANGELOG.md has no section for this tag, or an empty one.
+        run: |
+          scripts/ci/release-notes.sh "$GITHUB_REF_NAME" > release-notes.md
+          cat release-notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: notes
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: macos-14
+            platform: macos-universal
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings
+        # Windows runners check out with CRLF by default; the scripts and the test fixtures need LF.
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build packages
+        if: runner.os == 'Linux'
+        run: sudo scripts/ci/linux-deps.sh
+      - name: Toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install || rustup show
+          rustc --version
+      - name: Bundle
+        run: scripts/ci/bundle.sh ${{ matrix.platform }}
+      - name: Package
+        run: scripts/ci/package.sh "$GITHUB_REF_NAME" ${{ matrix.platform }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cp artifacts/dist-*/* dist/
+          (cd dist && sha256sum -c ./*.sha256)
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "SauceEQ $TAG" \
+            --notes-file artifacts/release-notes/release-notes.md \
+            --verify-tag \
+            "${prerelease[@]}"

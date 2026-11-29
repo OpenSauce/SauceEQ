@@ -1,0 +1,61 @@
+[package]
+name = "sauceeq-ui"
+description = "SauceEQ iced 0.14 widgets, app state (generic over a ParamBackend-style trait) and the headless scene render harness. No nih-plug dependency."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Boundary: no `nih_plug`, no `baseview` / `iced_baseview`.
+# Enforced by tests/boundaries.rs. Both renderers stay available so the headless harness
+# (tiny-skia) and the plugin window (wgpu) draw with the same widget code.
+#
+# Feature notes:
+# - `x11`: `iced` always links `iced_winit`, which fails to compile with no platform feature.
+#   Plugin windows never use winit (baseview is the shell); this only satisfies the build.
+# - `advanced`: `iced::advanced` (Widget/Renderer/text traits) for the custom widgets
+#   (knob, value entry, graph hit-testing) so later tasks need no Cargo.toml edit.
+# - `tokio`: without an executor feature iced_futures' default executor is the *null* one
+#   (drops every future, no `time::every`), and `iced_baseview::executor::Default` is that
+#   same type. `tokio` is the backend that provides `iced::time::every` (same as rustortion).
+# - `web-colors`: turns iced's
+#   gamma correction off, so wgpu draws sRGB-coded colours into a non-sRGB target and blends
+#   them like tiny-skia. Without it the plugin window blends in linear light and every α tuned
+#   on a render looks about twice as bright live. tiny-skia ignores the feature (scene renders
+#   are unchanged). This is the entry that matters: every build of the window links this crate
+#   and `cargo test -p sauceeq-ui` sees only this manifest; `src/lib.rs` fails the build if
+#   gamma correction comes back.
+# The headless scene render harness:
+# `cargo run -p sauceeq-ui --features render --bin render-scenes -- <scene-id>…`.
+# Off by default so the plugin build never links the harness. `iced_test` is used for its
+# re-exports of `iced_runtime::UserInterface` and the headless `iced_renderer::Renderer`
+# (not for `Simulator::snapshot`, which hard-codes scale factor 2.0); it also turns on
+# `iced_renderer/fira-sans`, the embedded font that makes text deterministic across machines.
+[features]
+render = ["dep:iced_test", "dep:png"]
+
+[[bin]]
+name = "render-scenes"
+path = "src/bin/render_scenes.rs"
+required-features = ["render"]
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = [
+    "canvas",
+    "tiny-skia",
+    "wgpu",
+    "x11",
+    "advanced",
+    "tokio",
+    "web-colors",
+] }
+sauceeq-dsp = { path = "../sauceeq-dsp" }
+# Preset files (`src/preset/`): the versions already in Cargo.lock through
+# nice-plug, so no package is added. `float_roundtrip` (no dependency of its own) makes the
+# parser read every written number back bit for bit.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+iced_test = { version = "0.14", optional = true }
+png = { version = "0.18", optional = true }
+
+[dev-dependencies]
+iced_test = "0.14"

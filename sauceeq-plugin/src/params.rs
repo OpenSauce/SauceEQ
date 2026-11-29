@@ -1,0 +1,943 @@
+//! Host-visible parameters: 24 band
+//! slots × {Exists, Active, Frequency, Gain, Q, Shape, Slope}, Output gain,
+//! Bypass, Depth, Phase invert and Auto gain, with these host
+//! value semantics:
+//!
+//! - The names are SauceEQ's.
+//! - Plain values, ranges and index orders:
+//!   Frequency is log2(Hz), Q is a 0…1 log position, Shape and Slope are
+//!   menu indices. Host automation is therefore linear in log-frequency and
+//!   log-Q.
+//! - Display strings and typed-entry parsing come from `sauceeq_dsp::units`,
+//!   so the host shows exactly the UI's strings and parses text like the UI
+//!   (numbers clamp to the range, impossible tokens reject).
+//! - Band params have no smoothers: coefficient transitions belong to the EQ
+//!   processor. Nor has `output_gain`: `SauceEq::run` ramps it.
+//! - [`SauceEqParams::band`] / [`SauceEqParams::band_used`] are the snapshot
+//!   API for the audio path and the UI backend: pure and allocation-free.
+//!
+//! Ids are stable (hosts key saved state on them): the derive suffixes the
+//! per-band ids with the 1-based slot, `band_freq_1` … `band_freq_24`; the
+//! names are built per slot because the derive only prefixes the *group*.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::{Arc, Mutex};
+
+use nice_plug::prelude::*;
+use sauceeq_dsp::band::{BandParams, DEFAULT_FREQ_HZ, DEFAULT_GAIN_DB, MAX_BANDS, Shape, Slope};
+use sauceeq_dsp::units::{format, freq, gain, parse, q};
+use sauceeq_ui::backend::AbKept;
+use sauceeq_ui::backend::params::{GAIN_SCALE_MAX, GAIN_SCALE_MIN};
+
+/// Sentinel used for "−∞ dB" on the output gain (nice-plug's convention,
+/// `util::MINUS_INFINITY_DB`). Values at or below it display and parse as `-inf`.
+pub(crate) const OUTPUT_GAIN_MIN_DB: f32 = util::MINUS_INFINITY_DB;
+/// Output gain upper bound (−∞ … +36 dB).
+pub(crate) const OUTPUT_GAIN_MAX_DB: f32 = 36.0;
+
+/// Stable id of [`SauceEqParams::gain_scale`] (the `#[id]` attribute takes a
+/// literal; `id_list_is_exact_unique_and_stable` ties the two).
+pub(crate) const GAIN_SCALE_ID: &str = "gain_scale";
+/// Stable id of [`SauceEqParams::phase_invert`].
+pub(crate) const PHASE_INVERT_ID: &str = "phase_invert";
+/// Stable id of [`SauceEqParams::auto_gain`].
+pub(crate) const AUTO_GAIN_ID: &str = "auto_gain";
+
+/// Depth default: host value 1.0 = 100 % (a
+/// fresh output button reads "100%").
+pub(crate) const GAIN_SCALE_DEFAULT: f32 = 1.0;
+/// Phase invert default: off.
+pub(crate) const PHASE_INVERT_DEFAULT: bool = false;
+/// Auto gain default: off.
+pub(crate) const AUTO_GAIN_DEFAULT: bool = false;
+const _: () = assert!(GAIN_SCALE_DEFAULT == 1.0 && !PHASE_INVERT_DEFAULT && !AUTO_GAIN_DEFAULT);
+
+/// Host Slope index → slope, the "Band n Slope" order: 0, 6, 12, 18, 24,
+/// 30, 36, 48, 72, 96 dB/oct, Brickwall (index
+/// 4 = 24 VERIFIED by SET5, index 0 = 0 dB/oct INFERRED "0?", order as in
+/// the slope menu's). Shape-independent: an index illegal
+/// for the band's shape is resolved by [`Shape::clamp_slope`] in
+/// [`SauceEqParams::band`].
+pub const SLOPE_BY_INDEX: [Slope; 11] = [
+    Slope::DbPerOct(0.0),
+    Slope::DbPerOct(6.0),
+    Slope::DbPerOct(12.0),
+    Slope::DbPerOct(18.0),
+    Slope::DbPerOct(24.0),
+    Slope::DbPerOct(30.0),
+    Slope::DbPerOct(36.0),
+    Slope::DbPerOct(48.0),
+    Slope::DbPerOct(72.0),
+    Slope::DbPerOct(96.0),
+    Slope::Brickwall,
+];
+
+/// Highest host Shape index (10 shapes, `Shape::ALL` order = the shape menu's order).
+const SHAPE_INDEX_MAX: i32 = 9;
+/// Highest host Slope index (Brickwall).
+const SLOPE_INDEX_MAX: i32 = 10;
+/// Default host Slope index: 12 dB/oct.
+const DEFAULT_SLOPE_INDEX: i32 = 2;
+/// Default host Shape index: Bell.
+const DEFAULT_SHAPE_INDEX: i32 = 0;
+
+const _: () = assert!(SHAPE_INDEX_MAX as usize + 1 == Shape::ALL.len());
+const _: () = assert!(SLOPE_INDEX_MAX as usize + 1 == SLOPE_BY_INDEX.len());
+
+/// Host-visible parameters.
+#[derive(Params)]
+pub struct SauceEqParams {
+    /// The 24 band slots. Ids `band_<param>_<n>`, groups "Band n".
+    #[nested(array, group = "Band")]
+    pub bands: [BandParamSet; MAX_BANDS],
+
+    /// Output gain in dB. Range −∞ … +36 dB, default 0 dB.
+    /// Stored in dB with `OUTPUT_GAIN_MIN_DB` standing in for −∞; the knob
+    /// taper the UI shows is a UI concern (`sauceeq_ui`), not the host range.
+    /// The id `output_gain` is stable (saved states key on it).
+    #[id = "output_gain"]
+    pub output_gain: FloatParam,
+
+    /// Global bypass, the host's bypass switch.
+    #[id = "bypass"]
+    pub bypass: BoolParam,
+
+    /// Depth: every gain band's dB gain × this factor before it reaches
+    /// the EQ (`BandParams::with_gain_scale`). Linear
+    /// `GAIN_SCALE_MIN` … `GAIN_SCALE_MAX` of `sauceeq_ui` (0 … 2, UNVERIFIED
+    /// there), default 1.0 = 100 %. No smoother: the EQ glides the scaled
+    /// gains itself (`EqProcessor::set_band`).
+    #[id = "gain_scale"]
+    pub gain_scale: FloatParam,
+
+    /// Phase invert: the processed output negated in `SauceEq::run`, at once
+    /// from the block that carries the change. No
+    /// smoother.
+    #[id = "phase_invert"]
+    pub phase_invert: BoolParam,
+
+    /// Auto gain: `SauceEq::run` reads
+    /// it and applies the dsp law's make-up gain (`EqProcessor::auto_gain_target`)
+    /// through a 10 ms ramp.
+    #[id = "auto_gain"]
+    pub auto_gain: BoolParam,
+
+    /// UI state that is not a host parameter (metering, analyzer settings,
+    /// display range, piano display), saved with the project. Keys and encoding belong to `crate::backend`
+    /// Missing keys read as defaults.
+    #[persist = "ui"]
+    pub ui_state: Mutex<BTreeMap<String, f64>>,
+
+    /// The name of the preset the instance is on: saved with the
+    /// session under the key "preset" (`null` when none). A session saved before it has no such
+    /// key and loads into a new instance as none. Read and written by the editor only
+    /// (`crate::backend`, UI thread); nothing in `process` touches it.
+    #[persist = "preset"]
+    pub preset_name: Mutex<Option<String>>,
+
+    /// The soloed band: 0 = none, n = band slot n (1-based).
+    /// Neither a host parameter nor saved: no attribute,
+    /// so the derive skips it and a project never reloads with a solo stuck
+    /// on. Written by the editor (`crate::backend`), read once per block by
+    /// the audio thread.
+    pub solo: AtomicU8,
+
+    /// The A/B pair: the
+    /// live slot's letter and the other slot's content, with the record of a switch whose host
+    /// writes were still unconfirmed. Kept by the instance, so it
+    /// survives the editor closing; no attribute, so the derive skips it and it is not saved with
+    /// the session: a reload, like a new instance, starts with A live and B at the defaults (and
+    /// no record), and a host state load writes only the host parameters (the live slot). Read
+    /// and written by the editor only (`crate::backend`, UI thread); nothing in `process` touches
+    /// it.
+    // INFERRED: the state chunk is the same with B at defaults, B used, B = A and B live.
+    pub ab: Mutex<AbKept>,
+
+    /// The Gain-Q switch: one setting for the
+    /// instance, off when it is created (the fresh start's value). Neither a host parameter nor
+    /// saved: no attribute, so the derive skips it — the switch changes no host parameter and
+    /// not the state chunk — and a host state load leaves it as
+    /// it was. The instance keeps it across editor closes. Read and written by the editor only
+    /// (`crate::backend`, UI thread); nothing in `process` touches it (Gain-Q has no effect on
+    /// the sound, only on what a gesture writes).
+    pub gain_q: AtomicBool,
+}
+
+/// One band slot's host parameters, in the per-band index order.
+#[derive(Params)]
+pub struct BandParamSet {
+    /// "Band n Exists": whether the slot holds a band. Default off.
+    #[id = "band_used"]
+    pub used: BoolParam,
+    /// "Band n Active": the band's bypass light. Default on.
+    #[id = "band_enabled"]
+    pub enabled: BoolParam,
+    /// "Band n Frequency": log2(Hz), linear over log2(10) … log2(30000).
+    #[id = "band_freq"]
+    pub freq: FloatParam,
+    /// "Band n Gain": dB, −30 … +30.
+    #[id = "band_gain"]
+    pub gain: FloatParam,
+    /// "Band n Q": v ∈ 0…1, Q = 0.025 · 1600^v (`units::q::normalized_to_q`).
+    #[id = "band_q"]
+    pub q: FloatParam,
+    /// "Band n Shape": index into `Shape::ALL` (the shape menu's order).
+    #[id = "band_shape"]
+    pub shape: IntParam,
+    /// "Band n Slope": index into [`SLOPE_BY_INDEX`].
+    #[id = "band_slope"]
+    pub slope: IntParam,
+}
+
+impl SauceEqParams {
+    /// Band slot `i` (0-based) as clamped plain values: unsmoothed host
+    /// values converted to Hz / dB / Q / `Shape` / `Slope`, then
+    /// [`BandParams::clamp`] (so a slope index illegal for the shape lands on
+    /// the shape's nearest legal slope). Pure and allocation-free; called per
+    /// block. An index ≥ [`MAX_BANDS`] returns the default band instead of
+    /// panicking (audio-thread safety).
+    #[must_use]
+    pub fn band(&self, i: usize) -> BandParams {
+        self.bands
+            .get(i)
+            .map_or_else(BandParams::default, BandParamSet::snapshot)
+    }
+
+    /// Whether band slot `i` (0-based) holds a band. `false` for an index
+    /// ≥ [`MAX_BANDS`]. Pure and allocation-free.
+    #[must_use]
+    pub fn band_used(&self, i: usize) -> bool {
+        self.bands.get(i).is_some_and(|b| b.used.value())
+    }
+}
+
+impl BandParamSet {
+    /// Band slot `number` (1-based, as in the host names "Band 1 …").
+    fn new(number: usize) -> Self {
+        let name = |what: &str| format!("Band {number} {what}");
+        Self {
+            used: BoolParam::new(name("Exists"), false),
+            enabled: BoolParam::new(name("Active"), true),
+            freq: FloatParam::new(
+                name("Frequency"),
+                hz_to_log2(DEFAULT_FREQ_HZ),
+                FloatRange::Linear {
+                    min: hz_to_log2(freq::FREQ_MIN),
+                    max: hz_to_log2(freq::FREQ_MAX),
+                },
+            )
+            .with_value_to_string(Arc::new(|v| format::format_frequency(log2_to_hz(v))))
+            .with_string_to_value(Arc::new(|text| {
+                parse::parse_frequency(text)
+                    .map(|hz| hz_to_log2(freq::clamp_hz(hz, DEFAULT_FREQ_HZ)))
+            })),
+            gain: FloatParam::new(
+                name("Gain"),
+                DEFAULT_GAIN_DB as f32,
+                FloatRange::Linear {
+                    min: gain::GAIN_MIN as f32,
+                    max: gain::GAIN_MAX as f32,
+                },
+            )
+            .with_value_to_string(Arc::new(|db| format::format_gain(f64::from(db))))
+            .with_string_to_value(Arc::new(|text| {
+                parse::parse_gain(text).map(|db| gain::clamp_db(db, DEFAULT_GAIN_DB) as f32)
+            })),
+            q: FloatParam::new(
+                name("Q"),
+                q::q_to_normalized(q::Q_DEFAULT) as f32,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_value_to_string(Arc::new(|v| format::format_q(norm_to_q(v))))
+            .with_string_to_value(Arc::new(|text| {
+                parse::parse_q(text)
+                    .map(|value| q::q_to_normalized(q::clamp_q(value, q::Q_DEFAULT)) as f32)
+            })),
+            shape: IntParam::new(
+                name("Shape"),
+                DEFAULT_SHAPE_INDEX,
+                IntRange::Linear {
+                    min: 0,
+                    max: SHAPE_INDEX_MAX,
+                },
+            )
+            .with_value_to_string(Arc::new(|i| shape_from_index(i).name().to_owned()))
+            .with_string_to_value(Arc::new(shape_index_from_name)),
+            slope: IntParam::new(
+                name("Slope"),
+                DEFAULT_SLOPE_INDEX,
+                IntRange::Linear {
+                    min: 0,
+                    max: SLOPE_INDEX_MAX,
+                },
+            )
+            .with_value_to_string(Arc::new(|i| format::format_slope(slope_from_index(i))))
+            .with_string_to_value(Arc::new(|text| {
+                parse::parse_slope(text).map(slope_to_index)
+            })),
+        }
+    }
+
+    /// This slot's unsmoothed values as clamped [`BandParams`].
+    fn snapshot(&self) -> BandParams {
+        band_from_plain(
+            self.shape.value(),
+            self.slope.value(),
+            self.freq.value(),
+            self.gain.value(),
+            self.q.value(),
+            self.enabled.value(),
+        )
+    }
+}
+
+/// Host plain values → clamped [`BandParams`]. Pure, allocation-free.
+fn band_from_plain(
+    shape: i32,
+    slope: i32,
+    freq_log2: f32,
+    gain_db: f32,
+    q_norm: f32,
+    enabled: bool,
+) -> BandParams {
+    BandParams {
+        shape: shape_from_index(shape),
+        slope: slope_from_index(slope),
+        freq_hz: log2_to_hz(freq_log2),
+        gain_db: f64::from(gain_db),
+        q: q::normalized_to_q(f64::from(q_norm)),
+        enabled,
+    }
+    .clamp()
+}
+
+/// Hz → host Frequency plain value (log2 Hz).
+fn hz_to_log2(hz: f64) -> f32 {
+    hz.log2() as f32
+}
+
+/// Significant digits the decoded frequency is rounded to.
+/// The host stores log2 Hz as f32, so 2^v carries up to 3.3e-7 relative
+/// noise (1 kHz reads 999.99985 Hz). Six digits is coarser than that noise
+/// everywhere in 10 Hz … 30 kHz (half a step ≥ 5e-6 relative), so 1 kHz and
+/// every typed value of ≤ 6 digits come back exact, and finer than the
+/// 5-digit display (`format_frequency`), so no shown value changes.
+const FREQ_SIGNIFICANT_DIGITS: i32 = 6;
+
+/// Host Frequency plain value → Hz: rounded to
+/// [`FREQ_SIGNIFICANT_DIGITS`], then clamped to the band range. Display and
+/// [`SauceEqParams::band`] both use it, so the host string is the UI's
+/// string of the value `band()` returns. Allocation-free.
+fn log2_to_hz(v: f32) -> f64 {
+    let hz = f64::from(v).exp2();
+    let rounded = if hz.is_finite() && hz > 0.0 {
+        // `exponent` is 0…5 inside the clamp range, so `scale` is an exact
+        // power of ten and the division is correctly rounded.
+        let exponent = hz.log10().floor() as i32;
+        let scale = 10f64.powi(FREQ_SIGNIFICANT_DIGITS - 1 - exponent);
+        (hz * scale).round() / scale
+    } else {
+        hz
+    };
+    freq::clamp_hz(rounded, DEFAULT_FREQ_HZ)
+}
+
+/// Host Q plain value (0…1) → Q, clamped.
+fn norm_to_q(v: f32) -> f64 {
+    q::clamp_q(q::normalized_to_q(f64::from(v)), q::Q_DEFAULT)
+}
+
+/// Host Shape index → shape; out-of-range indices clamp to the ends.
+fn shape_from_index(i: i32) -> Shape {
+    let i = usize::try_from(i.clamp(0, SHAPE_INDEX_MAX)).unwrap_or(0);
+    Shape::ALL[i]
+}
+
+/// Shape name (as shown in the menu, any case) → host Shape index.
+fn shape_index_from_name(text: &str) -> Option<i32> {
+    let text = text.trim();
+    Shape::ALL
+        .iter()
+        .position(|s| s.name().eq_ignore_ascii_case(text))
+        .and_then(|i| i32::try_from(i).ok())
+}
+
+/// Host Slope index → slope; out-of-range indices clamp to the ends.
+fn slope_from_index(i: i32) -> Slope {
+    let i = usize::try_from(i.clamp(0, SLOPE_INDEX_MAX)).unwrap_or(0);
+    SLOPE_BY_INDEX[i]
+}
+
+/// Typed slope → host Slope index. Brickwall → 10; a dB/oct value (at
+/// display precision, [`Slope::quantised`]) → the nearest table entry, ties
+/// to the shallower one, so out-of-range numbers clamp to 0 / 96 like the
+/// UI's. The host Slope is an index, so a fractional slope ("7.7") lands on
+/// its nearest index (SauceEQ's choice; the host handling of typed
+/// fractional slopes is UNVERIFIED).
+fn slope_to_index(slope: Slope) -> i32 {
+    let Slope::DbPerOct(typed) = slope.quantised() else {
+        return SLOPE_INDEX_MAX;
+    };
+    let mut best = (0, f32::INFINITY);
+    for (index, entry) in (0..).zip(SLOPE_BY_INDEX) {
+        if let Slope::DbPerOct(db) = entry {
+            let distance = (typed - db).abs();
+            if distance < best.1 {
+                best = (index, distance);
+            }
+        }
+    }
+    best.0
+}
+
+impl Default for SauceEqParams {
+    fn default() -> Self {
+        Self {
+            bands: std::array::from_fn(|i| BandParamSet::new(i + 1)),
+            output_gain: FloatParam::new(
+                "Output gain",
+                0.0,
+                FloatRange::Linear {
+                    min: OUTPUT_GAIN_MIN_DB,
+                    max: OUTPUT_GAIN_MAX_DB,
+                },
+            )
+            .with_unit(" dB")
+            .with_value_to_string(Arc::new(|db| {
+                if db <= OUTPUT_GAIN_MIN_DB {
+                    String::from("-inf")
+                } else {
+                    format!("{db:.1}")
+                }
+            }))
+            .with_string_to_value(Arc::new(|text| {
+                // Strip an optional, case-insensitive "dB" unit suffix.
+                let text = text.trim();
+                let text = ["dB", "db", "DB", "Db"]
+                    .iter()
+                    .find_map(|unit| text.strip_suffix(unit))
+                    .unwrap_or(text)
+                    .trim();
+                if text.eq_ignore_ascii_case("-inf") || text == "-∞" {
+                    Some(OUTPUT_GAIN_MIN_DB)
+                } else {
+                    text.parse().ok()
+                }
+            })),
+            bypass: BoolParam::new("Bypass", false).make_bypass(),
+            gain_scale: FloatParam::new(
+                "Depth",
+                GAIN_SCALE_DEFAULT,
+                FloatRange::Linear {
+                    min: GAIN_SCALE_MIN as f32,
+                    max: GAIN_SCALE_MAX as f32,
+                },
+            )
+            .with_unit(" %")
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
+            phase_invert: BoolParam::new("Phase invert", PHASE_INVERT_DEFAULT),
+            auto_gain: BoolParam::new("Auto gain", AUTO_GAIN_DEFAULT),
+            ui_state: Mutex::new(BTreeMap::new()),
+            preset_name: Mutex::new(None),
+            solo: AtomicU8::new(0),
+            ab: Mutex::new(AbKept::default()),
+            gain_q: AtomicBool::new(false),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::f64::consts::LOG2_10;
+
+    use sauceeq_dsp::units::format::{format_frequency, format_gain, format_q, format_slope};
+
+    use super::*;
+
+    /// Per-band ids in the per-band order (Used, Enabled, Frequency,
+    /// Gain, Q, Shape, Slope), before the derive's `_<n>` suffix (`band_freq_1`).
+    const BAND_IDS: [&str; 7] = [
+        "band_used",
+        "band_enabled",
+        "band_freq",
+        "band_gain",
+        "band_q",
+        "band_shape",
+        "band_slope",
+    ];
+
+    const fn db(s: f32) -> Slope {
+        Slope::DbPerOct(s)
+    }
+
+    fn display<P: Param>(p: &P, plain: P::Plain) -> String {
+        p.normalized_value_to_string(p.preview_normalized(plain), true)
+    }
+
+    fn parse<P: Param>(p: &P, text: &str) -> Option<P::Plain> {
+        p.string_to_normalized_value(text)
+            .map(|n| p.preview_plain(n))
+    }
+
+    fn assert_close(actual: f64, expected: f64, tol: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() <= tol,
+            "{what}: {actual} vs {expected} (tol {tol})"
+        );
+    }
+
+    /// `parse(display(x)) ≈ x` within `tol`, and the parsed value displays
+    /// the same string (the host text is a fixed point).
+    fn assert_float_round_trip(p: &FloatParam, values: &[f32], tol: f64) {
+        for &x in values {
+            let text = display(p, x);
+            let back = parse(p, &text).unwrap_or_else(|| panic!("{} parses {text:?}", p.name()));
+            assert_close(f64::from(back), f64::from(x), tol, p.name());
+            assert_eq!(display(p, back), text, "{} {x}", p.name());
+        }
+    }
+
+    // Spec: 24 × 7 band ids + output_gain + bypass + gain_scale +
+    // phase_invert + auto_gain, unique, exact
+    // strings; per-band ids carry the 1-based slot suffix, groups are "Band n".
+    #[test]
+    fn id_list_is_exact_unique_and_stable() {
+        let params = SauceEqParams::default();
+        let map = params.param_map();
+        let ids: Vec<&str> = map.iter().map(|(id, _, _)| id.as_str()).collect();
+        let mut expected: Vec<String> = (1..=24)
+            .flat_map(|n| BAND_IDS.iter().map(move |base| format!("{base}_{n}")))
+            .collect();
+        for id in [
+            "output_gain",
+            "bypass",
+            "gain_scale",
+            "phase_invert",
+            "auto_gain",
+        ] {
+            expected.push(id.to_owned());
+        }
+        assert_eq!(ids, expected);
+        assert_eq!(ids.len(), 173);
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 173, "ids unique");
+        // The id constants `SauceEq::filter_state` fills are the attributes'.
+        assert_eq!(
+            [ids[170], ids[171], ids[172]],
+            [GAIN_SCALE_ID, PHASE_INVERT_ID, AUTO_GAIN_ID]
+        );
+        for id in [
+            "band_used_1",
+            "band_freq_1",
+            "band_q_12",
+            "band_freq_24",
+            "band_slope_24",
+            "output_gain",
+            "bypass",
+        ] {
+            assert!(ids.contains(&id), "{id}");
+        }
+        let group = |id: &str| {
+            map.iter()
+                .find(|(i, _, _)| i == id)
+                .map(|(_, _, g)| g.clone())
+        };
+        assert_eq!(group("band_freq_1").as_deref(), Some("Band 1"));
+        assert_eq!(group("band_slope_24").as_deref(), Some("Band 24"));
+        assert_eq!(group("output_gain").as_deref(), Some(""));
+    }
+
+    // The host names, character for character; ids, ranges and
+    // formatters are untouched. The Shape value of index 8 shows "Even Tilt".
+    #[test]
+    fn host_parameter_names() {
+        let params = SauceEqParams::default();
+        // Exact names joined with "|", one literal per checked band.
+        let cases = [
+            (
+                0,
+                "Band 1 Exists|Band 1 Active|Band 1 Frequency|Band 1 Gain|Band 1 Q|Band 1 Shape|Band 1 Slope",
+            ),
+            (
+                11,
+                "Band 12 Exists|Band 12 Active|Band 12 Frequency|Band 12 Gain|Band 12 Q|Band 12 Shape|Band 12 Slope",
+            ),
+            (
+                23,
+                "Band 24 Exists|Band 24 Active|Band 24 Frequency|Band 24 Gain|Band 24 Q|Band 24 Shape|Band 24 Slope",
+            ),
+        ];
+        for (i, names) in cases {
+            let b = &params.bands[i];
+            let actual = [
+                b.used.name(),
+                b.enabled.name(),
+                b.freq.name(),
+                b.gain.name(),
+                b.q.name(),
+                b.shape.name(),
+                b.slope.name(),
+            ];
+            assert_eq!(actual.join("|"), names);
+        }
+        assert_eq!(params.bypass.name(), "Bypass");
+        assert!(params.bypass.flags().contains(ParamFlags::BYPASS));
+        assert_eq!(params.output_gain.name(), "Output gain");
+        assert_eq!(params.gain_scale.name(), "Depth");
+        assert_eq!(params.phase_invert.name(), "Phase invert");
+        assert_eq!(params.auto_gain.name(), "Auto gain");
+        let shape = &params.bands[0].shape;
+        assert_eq!(display(shape, 8), "Even Tilt");
+    }
+
+    // Depth is linear 0 … 2 (sauceeq_ui's
+    // GAIN_SCALE_MIN / MAX, UNVERIFIED there), default 1.0 = "100 %"
+    // (VERIFIED: host value 1.0 = 100 %), shown and typed as a
+    // percentage; no smoother (the EQ glides). Phase Invert and Auto Gain
+    // default off.
+    #[test]
+    fn gain_scale_range_default_and_text() {
+        let params = SauceEqParams::default();
+        let p = &params.gain_scale;
+        assert!(matches!(p.range(), FloatRange::Linear { .. }));
+        assert_eq!(p.preview_plain(0.0), 0.0);
+        assert_eq!(p.preview_plain(1.0), 2.0);
+        assert_eq!(p.preview_plain(0.5), 1.0);
+        assert_eq!(p.default_plain_value(), 1.0);
+        assert_eq!(p.value(), 1.0);
+        assert_eq!(display(p, 1.0), "100 %");
+        assert_eq!(display(p, 0.5), "50 %");
+        assert_eq!(display(p, 2.0), "200 %");
+        for text in ["50", "50%", "50 %"] {
+            assert_eq!(parse(p, text), Some(0.5), "{text:?}");
+        }
+        assert_eq!(parse(p, "100 %"), Some(1.0));
+        assert_eq!(parse(p, "loud"), None);
+        assert!(matches!(p.smoothed.style, SmoothingStyle::None));
+        assert!(!params.phase_invert.value());
+        assert!(!params.auto_gain.value());
+        assert!(!params.phase_invert.default_plain_value());
+        assert!(!params.auto_gain.default_plain_value());
+    }
+
+    // Table: Frequency = log2(Hz), linear over 3.32193 … 14.87267;
+    // 1 kHz = 9.96578, 20 Hz = 4.32193 (VERIFIED). "50%" →
+    // 547.72 Hz (geometric midpoint).
+    #[test]
+    fn frequency_plain_is_log2_hz() {
+        let params = SauceEqParams::default();
+        let f = &params.bands[0].freq;
+        assert!(matches!(f.range(), FloatRange::Linear { .. }));
+        assert_close(
+            f64::from(f.preview_plain(0.0)),
+            LOG2_10,
+            1e-5,
+            "min = log2(10) = 3.32193",
+        );
+        assert_close(f64::from(f.preview_plain(1.0)), 14.87267, 1e-5, "max");
+        assert_close(f64::from(f.default_plain_value()), 9.96578, 1e-5, "1 kHz");
+        let typed_20 = parse(f, "20 Hz").expect("20 Hz");
+        assert_close(f64::from(typed_20), 4.32193, 1e-5, "20 Hz");
+        let typed_1k = parse(f, "1k").expect("1k");
+        assert_close(f64::from(typed_1k), 9.96578, 1e-5, "1k");
+        assert_eq!(display(f, 9.96578), format_frequency(1000.0));
+        assert_close(log2_to_hz(f.preview_plain(0.5)), 547.72, 0.01, "50 %");
+        assert_eq!(
+            f.normalized_value_to_string(0.5, true),
+            format_frequency(547.72)
+        );
+        let typed_half = f.string_to_normalized_value("50%").expect("50%");
+        assert_close(f64::from(typed_half), 0.5, 1e-6, "typed 50%");
+        // Numbers clamp to 10 Hz … 30 kHz, impossible tokens reject (units::parse rule).
+        assert_eq!(f.string_to_normalized_value("50k"), Some(1.0));
+        assert_eq!(f.string_to_normalized_value("5"), Some(0.0));
+        assert_eq!(f.string_to_normalized_value("loud"), None);
+    }
+
+    // Table: Gain plain dB, −30 … +30, default 0.
+    #[test]
+    fn gain_plain_is_db() {
+        let params = SauceEqParams::default();
+        let g = &params.bands[0].gain;
+        assert!(matches!(g.range(), FloatRange::Linear { .. }));
+        assert_eq!(g.preview_plain(0.0), -30.0);
+        assert_eq!(g.preview_plain(1.0), 30.0);
+        assert_eq!(g.default_plain_value(), 0.0);
+        assert_eq!(display(g, -30.0), format_gain(-30.0));
+        assert_eq!(display(g, 30.0), format_gain(30.0));
+        assert_eq!(g.string_to_normalized_value("40 dB"), Some(1.0));
+        assert_eq!(g.string_to_normalized_value("loud"), None);
+    }
+
+    // Table: Q plain v ∈ 0…1, q = 0.025·1600^v, v 0.5 = Q 1; ends 0.025 / 40
+    // SET5: Q 2.5 at v 0.6242.
+    #[test]
+    fn q_plain_is_log_position() {
+        let params = SauceEqParams::default();
+        let p = &params.bands[0].q;
+        assert!(matches!(p.range(), FloatRange::Linear { .. }));
+        assert_eq!(p.preview_plain(0.0), 0.0);
+        assert_eq!(p.preview_plain(1.0), 1.0);
+        assert_eq!(p.default_plain_value(), 0.5);
+        assert_eq!(band_from_plain(0, 2, 9.96578, 0.0, 0.5, true).q, 1.0);
+        assert_close(norm_to_q(0.0), 0.025, 1e-12, "Q min");
+        assert_close(norm_to_q(1.0), 40.0, 1e-9, "Q max");
+        assert_close(norm_to_q(0.6242), 2.5, 1e-3, "SET5 Q 2.5");
+        assert_eq!(p.normalized_value_to_string(0.5, true), format_q(1.0));
+        assert_eq!(display(p, 0.0), format_q(0.025));
+        assert_eq!(display(p, 1.0), format_q(40.0));
+        assert_eq!(p.string_to_normalized_value("Q: 100"), Some(1.0));
+        assert_eq!(p.string_to_normalized_value("0.001"), Some(0.0));
+        assert_eq!(p.string_to_normalized_value("wide"), None);
+    }
+
+    // Spec: string_to_value(value_to_string(x)) ≈ x at 5 values incl. the ends.
+    // Tolerances = the display precision: frequency 5 significant digits
+    // (≤ 5e-5 relative Hz ≈ 7.2e-5 in log2), gain 0.01 dB, Q 3 decimals
+    // (≤ 3.2e-3 relative at Q 0.158 ≈ 4.3e-4 in v).
+    #[test]
+    fn display_round_trips_at_five_values() {
+        let params = SauceEqParams::default();
+        let b = &params.bands[0];
+        // 10 Hz, 20 Hz, 547.72 Hz, 1 kHz, 30 kHz.
+        let freq = [
+            std::f32::consts::LOG2_10,
+            4.321928,
+            9.097301,
+            9.965784,
+            14.872675,
+        ];
+        assert_float_round_trip(&b.freq, &freq, 1e-4);
+        assert_float_round_trip(&b.gain, &[-30.0, -12.5, 0.0, 2.48, 30.0], 0.0051);
+        assert_float_round_trip(&b.q, &[0.0, 0.25, 0.5, 0.6242, 1.0], 5e-4);
+        for i in 0..=9 {
+            assert_eq!(parse(&b.shape, &display(&b.shape, i)), Some(i), "shape {i}");
+        }
+        for i in 0..=10 {
+            assert_eq!(parse(&b.slope, &display(&b.slope, i)), Some(i), "slope {i}");
+        }
+        for on in [false, true] {
+            assert_eq!(parse(&b.used, &display(&b.used, on)), Some(on));
+            assert_eq!(parse(&b.enabled, &display(&b.enabled, on)), Some(on));
+        }
+    }
+
+    // Bell, 1 kHz, 0 dB, Q 1, 12 dB/oct, enabled;
+    // every slot unused; Bypass off. Exact: the 6-significant-digit rounding
+    // in `log2_to_hz` turns the f32 log2(1000) (999.99985 Hz) back into 1000.
+    #[test]
+    fn defaults_are_bell_1khz_unused() {
+        let expected = BandParams {
+            shape: Shape::Bell,
+            slope: db(12.0),
+            freq_hz: 1000.0,
+            gain_db: 0.0,
+            q: 1.0,
+            enabled: true,
+        };
+        assert_eq!(expected, BandParams::default_for(Shape::Bell));
+        let params = SauceEqParams::default();
+        for i in 0..24 {
+            assert_eq!(params.band(i), expected, "band {i}");
+            assert!(!params.band_used(i), "band {i} used");
+        }
+        assert_eq!(params.band(24), BandParams::default());
+        assert!(!params.band_used(24));
+        assert!(!params.bypass.value());
+        assert_eq!(params.output_gain.default_plain_value(), 0.0);
+    }
+
+    // Rev 2: typed frequencies come back exactly through `band()` (6
+    // significant digits). The param is rebuilt with the typed value as its
+    // default because nice-plug's setters are `unsafe`; `band()` then reads
+    // it like any host value. 12345.6 and 547.723 need all 6 digits; 10 Hz
+    // and 30 kHz are the range ends.
+    #[test]
+    fn typed_frequency_round_trips_exactly_through_band() {
+        let cases = [
+            ("1234.5", 1234.5),
+            ("12345.6", 12_345.6),
+            ("547.723", 547.723),
+            ("20", 20.0),
+            ("10", 10.0),
+            ("30k", 30_000.0),
+        ];
+        for (text, hz) in cases {
+            let mut params = SauceEqParams::default();
+            let typed = parse(&params.bands[3].freq, text).expect(text);
+            let range = params.bands[3].freq.range();
+            params.bands[3].freq = FloatParam::new("typed", typed, range);
+            assert_eq!(params.band(3).freq_hz, hz, "{text:?}");
+        }
+    }
+
+    // Table: Shape index in menu order 0 Bell … 9 All Pass.
+    #[test]
+    fn shape_index_table_is_menu_order() {
+        let table = [
+            ("Bell", Shape::Bell),
+            ("Low Shelf", Shape::LowShelf),
+            ("Low Cut", Shape::LowCut),
+            ("High Shelf", Shape::HighShelf),
+            ("High Cut", Shape::HighCut),
+            ("Notch", Shape::Notch),
+            ("Band Pass", Shape::BandPass),
+            ("Tilt Shelf", Shape::TiltShelf),
+            ("Even Tilt", Shape::FlatTilt),
+            ("All Pass", Shape::AllPass),
+        ];
+        let params = SauceEqParams::default();
+        let p = &params.bands[0].shape;
+        assert_eq!(p.preview_plain(0.0), 0);
+        assert_eq!(p.preview_plain(1.0), 9);
+        assert_eq!(p.default_plain_value(), 0);
+        for (i, (name, shape)) in (0..).zip(table) {
+            assert_eq!(display(p, i), name);
+            assert_eq!(parse(p, name), Some(i));
+            assert_eq!(parse(p, &name.to_lowercase()), Some(i));
+            assert_eq!(band_from_plain(i, 2, 9.96578, 0.0, 0.5, true).shape, shape);
+        }
+        assert_eq!(parse(p, "Shelf"), None);
+        assert_eq!(shape_from_index(-1), Shape::Bell);
+        assert_eq!(shape_from_index(42), Shape::AllPass);
+    }
+
+    // Table: Slope index 0 → 0 (INFERRED), 1 → 6, 2 → 12, 3 → 18, 4 → 24
+    // (VERIFIED SET5), 5 → 30, 6 → 36, 7 → 48, 8 → 72, 9 → 96, 10 → Brickwall.
+    #[test]
+    fn slope_index_table() {
+        let db_table = [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 48.0, 72.0, 96.0];
+        let table = db_table.map(db).into_iter().chain([Slope::Brickwall]);
+        let params = SauceEqParams::default();
+        let p = &params.bands[0].slope;
+        assert_eq!(p.preview_plain(0.0), 0);
+        assert_eq!(p.preview_plain(1.0), 10);
+        assert_eq!(p.default_plain_value(), 2);
+        for (i, slope) in (0..).zip(table) {
+            // Low Cut (shape 2) allows every entry, so nothing is clamped.
+            assert_eq!(band_from_plain(2, i, 9.96578, 0.0, 0.5, true).slope, slope);
+            assert_eq!(display(p, i), format_slope(slope));
+            assert_eq!(parse(p, &format_slope(slope)), Some(i));
+        }
+        // Typed slopes off the table: nearest index, ties shallower, numbers
+        // clamp (SauceEQ choice; host handling of fractional slopes UNVERIFIED).
+        assert_eq!(parse(p, "7.7"), Some(1));
+        assert_eq!(parse(p, "9"), Some(1));
+        assert_eq!(parse(p, "42 dB/oct"), Some(6));
+        assert_eq!(parse(p, "100"), Some(9));
+        assert_eq!(parse(p, "-3"), Some(0));
+        assert_eq!(parse(p, "brickwall"), Some(10));
+        assert_eq!(parse(p, "steep"), None);
+    }
+
+    // Spec: an index invalid for the shape lands on the shape's nearest legal
+    // slope (Shape::clamp_slope; the shape's minimums).
+    #[test]
+    fn slope_index_illegal_for_shape_snaps_to_legal_slope() {
+        let slope =
+            |shape: i32, index: i32| band_from_plain(shape, index, 9.96578, 0.0, 0.5, true).slope;
+        assert_eq!(slope(0, 10), db(96.0), "Brickwall on Bell");
+        assert_eq!(slope(0, 0), db(12.0), "0 dB/oct on Bell");
+        assert_eq!(slope(0, 1), db(12.0), "6 dB/oct on Bell");
+        assert_eq!(slope(5, 1), db(12.0), "6 dB/oct on Notch");
+        assert_eq!(slope(1, 0), db(6.0), "0 dB/oct on Low Shelf");
+        assert_eq!(slope(9, 10), db(96.0), "Brickwall on All Pass");
+        assert_eq!(slope(4, 10), Slope::Brickwall, "Brickwall on High Cut");
+        assert_eq!(slope(6, 0), db(0.0), "0 dB/oct on Band Pass");
+        assert_eq!(slope_from_index(-1), db(0.0));
+        assert_eq!(slope_from_index(11), Slope::Brickwall);
+    }
+
+    #[test]
+    fn plain_conversion_and_hostile_input() {
+        let band = band_from_plain(3, 4, 4.321928, 2.48, 0.6242, false);
+        assert_eq!(band.shape, Shape::HighShelf);
+        assert_eq!(band.slope, db(24.0));
+        assert_close(band.freq_hz, 20.0, 1e-4, "20 Hz");
+        assert_close(band.gain_db, 2.48, 1e-6, "gain");
+        assert_close(band.q, 2.5, 1e-3, "Q");
+        assert!(!band.enabled);
+        let nan = band_from_plain(0, 2, f32::NAN, f32::NAN, f32::NAN, true);
+        assert_eq!(nan, BandParams::default_for(Shape::Bell));
+        let wide = band_from_plain(0, 2, 20.0, 99.0, 2.0, true);
+        assert_eq!((wide.freq_hz, wide.gain_db, wide.q), (30_000.0, 30.0, 40.0));
+    }
+
+    // Spec: no smoothers on band params; nor on output_gain
+    // (`SauceEq::run`'s own 150 ms ramp, linear in
+    // amplitude, replaces the 50 ms linear-in-dB host smoother).
+    #[test]
+    fn band_params_have_no_smoothers() {
+        let params = SauceEqParams::default();
+        for b in &params.bands {
+            assert!(matches!(b.freq.smoothed.style, SmoothingStyle::None));
+            assert!(matches!(b.gain.smoothed.style, SmoothingStyle::None));
+            assert!(matches!(b.q.smoothed.style, SmoothingStyle::None));
+            assert!(matches!(b.shape.smoothed.style, SmoothingStyle::None));
+            assert!(matches!(b.slope.smoothed.style, SmoothingStyle::None));
+        }
+        assert!(matches!(
+            params.output_gain.smoothed.style,
+            SmoothingStyle::None
+        ));
+    }
+
+    #[test]
+    fn output_gain_default_is_zero_db_and_range_is_out_008() {
+        let params = SauceEqParams::default();
+        assert_eq!(params.output_gain.default_plain_value(), 0.0);
+        assert_eq!(
+            params.output_gain.preview_plain(1.0),
+            OUTPUT_GAIN_MAX_DB,
+            "upper bound +36 dB"
+        );
+        assert_eq!(
+            params.output_gain.normalized_value_to_string(0.0, false),
+            "-inf",
+            "normalized 0 displays as -inf"
+        );
+    }
+
+    #[test]
+    fn output_gain_formats_and_parses_minus_infinity() {
+        let params = SauceEqParams::default();
+        let min_normalized = params.output_gain.preview_normalized(OUTPUT_GAIN_MIN_DB);
+        assert_eq!(
+            params
+                .output_gain
+                .normalized_value_to_string(min_normalized, true),
+            "-inf dB"
+        );
+        let parsed = params
+            .output_gain
+            .string_to_normalized_value("-inf")
+            .expect("parse -inf");
+        assert_eq!(parsed, 0.0);
+        for text in ["36 dB", "36dB", "36 DB", "36 db", "36"] {
+            let parsed = params
+                .output_gain
+                .string_to_normalized_value(text)
+                .unwrap_or_else(|| panic!("parse {text:?}"));
+            assert_eq!(parsed, 1.0, "{text:?}");
+        }
+    }
+
+    // The Gain-Q switch is off when the instance is
+    // created and is neither a host parameter nor a saved field: with it on, the host parameter
+    // list is still the 24 × 7 + 5 ids `id_list_is_exact_unique_and_stable` pins, and the saved
+    // fields are still the two attributes' ("preset", "ui") with the values of a new instance.
+    #[test]
+    fn gain_q_is_off_and_neither_a_host_parameter_nor_saved() {
+        use std::sync::atomic::Ordering;
+        let params = SauceEqParams::default();
+        assert!(!params.gain_q.load(Ordering::Relaxed), "off when created");
+        params.gain_q.store(true, Ordering::Relaxed);
+        assert_eq!(params.param_map().len(), 24 * 7 + 5);
+        let fields = params.serialize_fields();
+        let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["preset", "ui"]);
+        assert_eq!(fields, SauceEqParams::default().serialize_fields());
+    }
+}

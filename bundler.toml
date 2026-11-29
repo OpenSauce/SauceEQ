@@ -1,0 +1,4 @@
+# Metadata for nice-plug-xtask's `cargo xtask bundle <package>`.
+# Output: target/bundled/SauceEQ.clap and target/bundled/SauceEQ.vst3.
+[sauceeq-plugin]
+name = "SauceEQ"

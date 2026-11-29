@@ -1,0 +1,7 @@
+[toolchain]
+# Pinned to the dev machine's stable (1.98.1) so CI checks exactly what the dev
+# machine checks. Moving the pin is a task of its own, together with the lint fixes the newer clippy asks for
+# (on 1.100.1: sauceeq-dsp/src/filter/prototype.rs:893 approx_constant, sauceeq-ui/src/graph/draw/analyzer.rs:1017
+# needless_range_loop).
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]

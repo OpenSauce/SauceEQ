@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+description = "Build helper: `cargo xtask bundle sauceeq-plugin --release` wraps nice-plug-xtask. Never a release artifact."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nice-plug-xtask = { workspace = true }
+# Both already in the tree through nice-plug-xtask (same versions): no new entries in Cargo.lock.
+anyhow = "1"
+cargo_metadata = "0.23"
+# sha256 of scene renders for `cargo xtask verify`; 0.10.9 is already in Cargo.lock.
+sha2 = "0.10"
