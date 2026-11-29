@@ -1823,7 +1823,8 @@ fn tokens_drawn_widths() {
 /// `--mt-warn`, `--mt-warn-text` (the meter's warning); `--out-dial-arc`,
 /// `--out-dial-hover`, `--sz-out-*`, `--sz-out-dial-text-x` (the output drawer);
 /// `--sz-drawer-label-y`, `--sz-vc-*`, `--sz-slider-*`, `--sz-anlz-*` (inside
-/// the drawers); `--r-hint`, `--r-hint-badge`, `--sz-hint-*` (the hints);
+/// the drawers); the other `--sz-hint-*` (the help hint's own wrap and column; its block's
+/// radii, insets and badge are the failure message's rows);
 /// `--sz-about-*` (the about box); `--c-anlz-prism-*`, `--c-anlz-heat-*`,
 /// `--f-anlz-prism-*`, `--db-anlz-heat-*`; `--sz-pick-*`, `--sz-pick-off` (the
 /// creation-shape picker's slice); the `--c-anlz-twotone-*` rows are
@@ -1910,6 +1911,9 @@ fn every_token_has_its_constant() {
         "--c-meter-lit" |p| p.meter_bar, Some(METER_BAR) => hex(0xE0107A), hex(0xE0107A);
         "--c-meter-hold" |p| p.meter_hold, Some(METER_HOLD) => hex(0x1D1524), hex(0xF2F2F2);
         "--c-meter-over" |p| p.meter_clip, Some(METER_CLIP) => hex(0xC42B3A), hex(0xFF5C64);
+        // The failure message's roles that borrow a value (`= --c-meter-over`, `= --c-plot`).
+        "--c-fail" Palette::fail, Some(FAIL) => hex(0xC42B3A), hex(0xFF5C64);
+        "--c-fail-on" Palette::fail_on, Some(FAIL_ON) => hex(0xFFFFFF), hex(0x0B0B0B);
         "--c-on-neutral-overlay / --c-on-pop-overlay" |p| p.panel_step_fill, Some(PANEL_STEP_FILL)
             => rgba(29, 21, 36, 0.07), rgba(11, 11, 11, 0.16);
         "--mn-block" |p| p.menu_bg, Some(MENU_BG) => hex(0xDFD9E7), hex(0x252525);
@@ -2070,6 +2074,8 @@ fn every_token_has_its_constant() {
         "--r-cmark" CMARK_RADIUS => 4.0;
         "--r-caret" entry::CARET_R => 1.0;
         "--r-select" entry::SELECT_R => 2.0;
+        "--r-hint" HINT_RADIUS => 12.0;
+        "--r-hint-badge" HINT_BADGE_RADIUS => 5.0;
         // Strokes.
         "--sw-sum" curves::COMPOSITE_PX => 3.0;
         "--sw-band" curves::BAND_PX => 1.5;
@@ -2090,6 +2096,16 @@ fn every_token_has_its_constant() {
         "--dash-preview (off)" PREVIEW_DASH[1] => 5.0;
         // Sizes.
         "--sz-bar-h" crate::chrome::constants::BAR_HEIGHT => 25.0;
+        // The hint's block as the failure message builds it.
+        "--sz-hint-pad-y" HINT_PAD_Y => 5.0;
+        "--sz-hint-pad-x" HINT_PAD_X => 10.0;
+        "--sz-hint-in" HINT_TEXT_IN => 31.0;
+        "--sz-hint-badge" HINT_BADGE => 16.0;
+        "--sz-hint-badge-x" HINT_BADGE_X => 8.0;
+        "--sz-hint-badge-y" HINT_BADGE_Y => 4.5;
+        "--sz-msg-mark-w" MSG_MARK.0 => 8.0;
+        "--sz-msg-mark-h" MSG_MARK.1 => 2.0;
+        "--sz-msg-off" MSG_OFF => 4.0;
         "--sz-item-y" BLOCK_ROWS.0 => 3.0;
         "--sz-item-h" BLOCK_ROWS.1 - BLOCK_ROWS.0 + 1.0 => 19.0;
         "--sz-ld-x" ld.x => 96.0;

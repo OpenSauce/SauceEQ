@@ -1982,8 +1982,9 @@ mod b3 {
     /// while top ≥ 4), 3 beside (left = box right + 17, or right edge = box left − 4 when the
     /// menu with its row tooltip, 8 + 92 px, would pass W − 4; top level with the box's top,
     /// moved up only as far as H − 4 needs). At 1187 × 712 a cut's box opens it in place 1; at
-    /// 384 in place 3 for box tops in (H − 22 − h_m, h_m + 3) (the clause's 120 … 245 for its
-    /// 120 × 243 menu, 11 rows — the layout's size); the drag tab rule: its left
+    /// 384 in place 3 for box tops in (H − 22 − h_m, h_m + 3) (141 … 224 for the 120 × 222 menu,
+    /// 10 rows — the layout's size; the clause's 120 … 245 is the 11-row menu with the Brickwall
+    /// row, back when its filter exists); the drag tab rule: its left
     /// edge ≥ 19 (the dragged tab inside).
     #[test]
     fn box_slope_menu_places() {
@@ -1993,8 +1994,8 @@ mod b3 {
         let (w_m, h_m) = size_of(f);
         assert_eq!(
             (w_m, h_m, f.rows),
-            (120.0, 243.0, 11),
-            "the layout's size (120 × (21 · 11 + 12))"
+            (120.0, 222.0, 10),
+            "the layout's size (120 × (21 · 10 + 12))"
         );
         // At 712: a cut's box, place 1, from the slope value's right edge (w − 6: 120 at w 126).
         let placed = b1::product(cut, WINDOW);
@@ -2021,7 +2022,7 @@ mod b3 {
 
         // At 384: place 3 for every box top between the two.
         let (first, last) = (SMALL.height - 22.0 - h_m + 1.0, h_m + 2.0);
-        assert_eq!((first, last), (120.0, 245.0), "H − 22 − h_m + 1 … h_m + 2");
+        assert_eq!((first, last), (141.0, 224.0), "H − 22 − h_m + 1 … h_m + 2");
         assert_eq!(at(a_box(400.0, first - 1.0, 126.0), SMALL).1, first + 17.0);
         for t in [first, (first + last) / 2.0, last] {
             let (left, top, right, bottom) = at(a_box(400.0, t, 126.0), SMALL);

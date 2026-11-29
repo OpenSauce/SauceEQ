@@ -40,9 +40,10 @@ pub(crate) fn low_cut(slope: Slope) -> BandParams {
 }
 
 /// A selected Low Cut at 12 dB/oct, the pointer on the panel's slope text:
-/// each notch up steps 18, 24, 30, 36, 48, 72, 96, Brickwall — the slope alone, begin / set / end
-/// on it once, one undo state each, the text redrawn; up at Brickwall nothing. Down runs the list
-/// back to 0 (96 … 12, 6, 0) and down at 0 does nothing. Undo takes back one notch.
+/// each notch up steps 18, 24, 30, 36, 48, 72, 96 (no Brickwall until its filter exists) — the
+/// slope alone, begin / set / end
+/// on it once, one undo state each, the text redrawn; up at 96 nothing. Down runs the list
+/// back to 0 (72 … 12, 6, 0) and down at 0 does nothing. Undo takes back one notch.
 #[test]
 fn the_wheel_on_the_panel_slope_text_steps_a_low_cut_through_the_app() {
     let db = Slope::DbPerOct;
@@ -54,7 +55,7 @@ fn the_wheel_on_the_panel_slope_text_steps_a_low_cut_through_the_app() {
     rig.move_to(x, y);
     let before = rig.frame();
     let up = [24.0, 30.0, 36.0, 48.0, 72.0, 96.0].map(db);
-    let up = [db(18.0)].into_iter().chain(up).chain([Slope::Brickwall]);
+    let up = [db(18.0)].into_iter().chain(up);
     for (n, want) in up.enumerate() {
         rig.mock.clear_calls();
         notch(&mut rig, 1.0);
@@ -72,9 +73,9 @@ fn the_wheel_on_the_panel_slope_text_steps_a_low_cut_through_the_app() {
     }
     rig.mock.clear_calls();
     notch(&mut rig, 1.0);
-    assert!(rig.mock.calls().is_empty(), "Brickwall is the top");
-    assert_eq!(undo_depth(&rig), 8);
-    let down = [96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(db);
+    assert!(rig.mock.calls().is_empty(), "96 is the top");
+    assert_eq!(undo_depth(&rig), 7);
+    let down = [72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(db);
     for want in down {
         notch(&mut rig, -1.0);
         assert_eq!(rig.only().slope, want, "down");
@@ -82,7 +83,7 @@ fn the_wheel_on_the_panel_slope_text_steps_a_low_cut_through_the_app() {
     rig.mock.clear_calls();
     notch(&mut rig, -1.0);
     assert!(rig.mock.calls().is_empty(), "0 is the bottom");
-    assert_eq!((rig.only().slope, undo_depth(&rig)), (db(0.0), 18));
+    assert_eq!((rig.only().slope, undo_depth(&rig)), (db(0.0), 16));
     assert_eq!(rig.mock.snapshot(), rig.app.state().snapshot);
     assert_eq!(rig.app.state().selection.bands(), &[id], "still selected");
     rig.app.update(Message::Undo);

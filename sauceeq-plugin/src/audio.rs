@@ -81,6 +81,9 @@ pub struct AnalyzerTaps {
     since_notify: usize,
     dropped: u64,
     capacity: usize,
+    /// Samples the last `push_pre` wrote, which the next `push_post` writes too: the post
+    /// ring always receives exactly the pre ring's samples (issue #4: no false fill on a flat EQ).
+    post_quota: usize,
 }
 
 impl std::fmt::Debug for AnalyzerTaps {
@@ -146,6 +149,7 @@ impl AnalyzerTaps {
                 since_notify: 0,
                 dropped: 0,
                 capacity,
+                post_quota: 0,
             },
             AnalyzerConsumers {
                 pre: RingSource {
@@ -199,15 +203,29 @@ impl AnalyzerTaps {
     pub fn reset(&mut self) {
         self.since_notify = 0;
         self.dropped = 0;
+        self.post_quota = 0;
     }
 
     /// Pushes the mono sum of `channels` into the pre-EQ ring and notifies
     /// the UI every [`NOTIFY_EVERY_SAMPLES`] samples. Call before the EQ runs.
+    ///
+    /// Writes only as many samples as **both** rings have room for, and the
+    /// following [`Self::push_post`] writes the same count, so a full ring drops
+    /// the same samples on both sides. The UI drains the two rings one after the
+    /// other; when they are full, a block pushed between the two drains would
+    /// otherwise be kept by the pre ring and dropped by the post ring, and the
+    /// post stream would run a block ahead of the pre stream from then on — two
+    /// spectra of the same signal, differing wherever a window holds less than a
+    /// few cycles (the lowest bins; issue #4). The post ring cannot lose room
+    /// before `push_post` (only the consumer acts in between, and it frees slots).
     pub fn push_pre(&mut self, channels: &[&mut [f32]]) {
         if self.bypass {
+            self.post_quota = 0;
             return;
         }
-        let (pushed, dropped) = push_mono(&mut self.pre, channels);
+        let room = self.post.slots();
+        let (pushed, dropped) = push_mono(&mut self.pre, channels, room);
+        self.post_quota = pushed;
         self.dropped += dropped as u64;
         self.since_notify += pushed;
         if self.since_notify >= NOTIFY_EVERY_SAMPLES {
@@ -216,28 +234,37 @@ impl AnalyzerTaps {
         }
     }
 
-    /// Pushes the mono sum of `channels` into the post-EQ ring. Call after the
-    /// EQ has run.
+    /// Pushes the mono sum of `channels` into the post-EQ ring: the count the
+    /// preceding [`Self::push_pre`] wrote, the rest counted as dropped. Call
+    /// after the EQ has run, once per `push_pre`.
     pub fn push_post(&mut self, channels: &[&mut [f32]]) {
+        let quota = std::mem::take(&mut self.post_quota);
         if self.bypass {
             return;
         }
-        let (_, dropped) = push_mono(&mut self.post, channels);
+        let (pushed, dropped) = push_mono(&mut self.post, channels, quota);
+        // The post ring cannot lose room between the taps and gets the channels `push_pre` got,
+        // so it takes the whole quota; a caller that breaks this lets pre run ahead (debug only).
+        debug_assert_eq!(pushed, quota, "push_post wrote less than push_pre");
         self.dropped += dropped as u64;
     }
 }
 
-/// Writes `mean(channels)` per sample into `producer`, as many as fit.
-/// Returns `(pushed, dropped)`. No allocation, no blocking, no panics: the
-/// sample count is the shortest channel and the write is bounded by the free
-/// slots.
-fn push_mono(producer: &mut Producer<f32>, channels: &[&mut [f32]]) -> (usize, usize) {
+/// Writes `mean(channels)` per sample into `producer`, as many as fit and at
+/// most `limit`. Returns `(pushed, dropped)`. No allocation, no blocking, no
+/// panics: the sample count is the shortest channel and the write is bounded by
+/// the free slots.
+fn push_mono(
+    producer: &mut Producer<f32>,
+    channels: &[&mut [f32]],
+    limit: usize,
+) -> (usize, usize) {
     let samples = channels.iter().map(|c| c.len()).min().unwrap_or(0);
     if samples == 0 {
         return (0, 0);
     }
     let scale = 1.0 / channels.len() as f32;
-    let fit = samples.min(producer.slots());
+    let fit = samples.min(producer.slots()).min(limit);
     let pushed = match producer.write_chunk_uninit(fit) {
         Ok(chunk) if fit > 0 => chunk
             .fill_from_iter((0..fit).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() * scale)),
@@ -247,7 +274,7 @@ fn push_mono(producer: &mut Producer<f32>, channels: &[&mut [f32]]) -> (usize, u
 }
 
 /// `rtrb::Consumer` as the UI's [`SampleSource`]: one `read_chunk` of
-/// everything queued, handed over as the ring's (at most two) slices.
+/// what is queued (up to the limit), handed over as the ring's (at most two) slices.
 pub struct RingSource {
     consumer: Consumer<f32>,
 }
@@ -269,8 +296,12 @@ impl RingSource {
 }
 
 impl SampleSource for RingSource {
-    fn drain(&mut self, sink: &mut dyn FnMut(&[f32])) -> usize {
-        let queued = self.consumer.slots();
+    fn queued(&self) -> usize {
+        self.consumer.slots()
+    }
+
+    fn drain_at_most(&mut self, max: usize, sink: &mut dyn FnMut(&[f32])) -> usize {
+        let queued = self.consumer.slots().min(max);
         if queued == 0 {
             return 0;
         }
@@ -288,3 +319,6 @@ impl SampleSource for RingSource {
         queued
     }
 }
+
+#[cfg(test)]
+mod tests;

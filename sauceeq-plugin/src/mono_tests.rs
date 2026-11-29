@@ -59,7 +59,7 @@ fn bell_plugin(channels: u32) -> SauceEq {
     p.bands[0].gain = FloatParam::new("g", 12.0, range);
     let mut plugin = SauceEq {
         params: Arc::new(p),
-        ..SauceEq::default()
+        ..SauceEq::starting_from(None)
     };
     activate(&mut plugin, channels);
     plugin
@@ -89,6 +89,11 @@ fn drained(source: &mut impl SampleSource) -> Vec<f32> {
 
 /// The layouts are exactly stereo → stereo, then mono → mono (stereo first: hosts take the
 /// first as the default); neither has an aux port.
+///
+/// The order is load-bearing (mono first, issue #5): Ardour caches the default layout's bus
+/// width when the plug-in loads and masks every later `setBusArrangements` request with it. With
+/// mono first the cached width is 1, a stereo track's request `0x3` arrives as `0x1` and matches
+/// mono, and Ardour runs two mono instances side by side. Do not reorder.
 #[test]
 fn layouts_are_stereo_then_mono() {
     let io: Vec<_> = SauceEq::AUDIO_IO_LAYOUTS

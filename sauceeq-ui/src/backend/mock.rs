@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{
     AbSlots, DisplaySwitches, EqSnapshot, ParamBackend, ParamId, ParamValue, PendingSwitch,
-    SetOutcome,
+    PresetNamePort, SetOutcome,
 };
 use crate::window::{PhysicalSize, Scaling, UiSize, WindowState};
 
@@ -71,6 +71,30 @@ struct Inner {
 #[derive(Clone, Debug)]
 pub struct MockBackend {
     inner: Arc<Mutex<Inner>>,
+}
+
+/// The mock's [`PresetNamePort`]: its state's name, without the [`MockBackend`] handle itself
+/// (so a test can see the backend it was taken from dropped while the port lives).
+struct MockNamePort {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl PresetNamePort for MockNamePort {
+    fn preset_name(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .preset
+            .clone()
+    }
+
+    fn set_preset_name(&self, name: Option<&str>) {
+        // As `MockBackend::set_preset_name`: no call logged, no generation bump.
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .preset = name.map(str::to_owned);
+    }
 }
 
 impl Default for MockBackend {
@@ -340,6 +364,12 @@ impl ParamBackend for MockBackend {
         self.lock().preset = name.map(str::to_owned);
     }
 
+    fn preset_name_port(&self) -> Arc<dyn PresetNamePort> {
+        Arc::new(MockNamePort {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
     fn display_switches(&self) -> DisplaySwitches {
         self.lock().switches
     }
@@ -503,6 +533,14 @@ mod tests {
         assert!(m.calls().is_empty() && m.generation() == 0);
         m.host_set_preset_name(None);
         assert_eq!((m.preset_name(), m.generation()), (None, 1));
+        let port = m.preset_name_port();
+        port.set_preset_name(Some("Air"));
+        assert_eq!(
+            (m.preset_name().as_deref(), m.generation()),
+            (Some("Air"), 1)
+        );
+        m.set_preset_name(Some("Warm"));
+        assert_eq!(port.preset_name().as_deref(), Some("Warm"));
     }
 
     // All on in a fresh mock (a session without the keys); the UI's write logs

@@ -22,6 +22,8 @@
 //!   size or a step chosen there does what it does from the grip (`menus::window_size`). The
 //!   window and the monitor are asked when the menu opens ([`Target::Help`]'s lists). Every rule
 //!   of this list holds for the whole path, the next rule included.
+//! - On the product the last row, `About SauceEQ`, in its own group after a separator,
+//!   opens the about view (`crate::about`) as every row acts: a click on it, the menu closed.
 //! - A left press on the empty display or the overall curve that closes it goes on to the display,
 //!   which does with it, its moves and its release what it does with no menu open: a click
 //!   creates or deselects, a drag lassos or creates and drags a band, and it is a double click's
@@ -66,6 +68,10 @@ pub const DROP_PX: f32 = 2.0;
 
 const _: () = assert!(DROP_PX >= 0.0);
 
+/// The product's last row, in its own group: it opens the about view
+/// ([`Command::About`]).
+pub const ABOUT: &str = "About SauceEQ";
+
 /// A row's label: SauceEQ's own wording.
 #[must_use]
 pub const fn label(switch: DisplaySwitch) -> &'static str {
@@ -97,7 +103,8 @@ pub fn row_of(switch: DisplaySwitch) -> usize {
 /// The menu's rows top to bottom: the switches of the menu's second well ([`ORDER`]), each
 /// checked while its switch is on in `switches`; then, with `lists` (the product's menu,
 /// [`has_window_size`]), a separator and the third well, `Window size ▸` opening the size
-/// list as its submenu (`window_size::help_row`; 190 × 104 at four rows). Its other rows
+/// list as its submenu (`window_size::help_row`), then a separator and the last well,
+/// [`ABOUT`] (`About SauceEQ` the last row, in its own group). Its other rows
 /// are not built yet.
 #[must_use]
 pub fn rows(switches: DisplaySwitches, lists: Option<&Lists>) -> Vec<Row> {
@@ -111,8 +118,29 @@ pub fn rows(switches: DisplaySwitches, lists: Option<&Lists>) -> Vec<Row> {
     if let Some(lists) = lists {
         rows.push(Row::Separator);
         rows.push(super::window_size::help_row(lists));
+        rows.push(Row::Separator);
+        rows.push(Row::Action {
+            label: ABOUT.to_owned(),
+            command: Command::About,
+            enabled: true,
+            checked: false,
+        });
     }
     rows
+}
+
+/// The about view's shield (`crate::about`): the light menus' [`Shield`](super::range::Shield)
+/// over `eq` on `regions` with the parameter box `shown`, armed by the about layer's `passed`
+/// for each press outside the view that closed it, so that press goes on as one outside an open
+/// light menu does (`range::DELIVERED`, `range::take_closing_press`).
+#[must_use]
+pub fn about_shield<'a>(
+    eq: &'a crate::model::EqState,
+    regions: &'static Regions,
+    shown: Option<crate::param_display::Model>,
+    passed: std::rc::Rc<std::cell::Cell<bool>>,
+) -> iced::Element<'a, crate::app::Message> {
+    iced::Element::new(super::range::Shield::new(eq, regions, shown, passed))
 }
 
 /// Whether the `?` menu of `regions` has the `Window size ▸` row: the product's, which hangs at
@@ -163,6 +191,30 @@ pub fn place(size: Size, regions: &Regions, window: Size) -> Rectangle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The product's menu ends with a separator and `About SauceEQ`,
+    /// enabled, unchecked, choosing [`Command::About`]; the reference's three rows have none.
+    #[test]
+    fn the_products_last_row_is_about() {
+        let product = rows(DisplaySwitches::default(), Some(&Lists::fresh()));
+        let n = product.len();
+        assert_eq!(product[n - 2], Row::Separator);
+        assert_eq!(
+            product[n - 1],
+            Row::Action {
+                label: "About SauceEQ".to_owned(),
+                command: Command::About,
+                enabled: true,
+                checked: false,
+            }
+        );
+        let reference = rows(DisplaySwitches::default(), None);
+        assert!(
+            reference
+                .iter()
+                .all(|r| r.command() != Some(Command::About))
+        );
+    }
 
     /// One row per switch in the menu's order (`Hover box`,
     /// `New-band preview`, `Auto-expand range`), each checked exactly while its switch is on,

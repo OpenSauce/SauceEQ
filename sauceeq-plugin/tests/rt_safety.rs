@@ -172,7 +172,7 @@ fn buffer_config(max_buffer_size: u32) -> BufferConfig {
 }
 
 fn activated() -> SauceEq {
-    let mut plugin = SauceEq::default();
+    let mut plugin = SauceEq::starting_from(None);
     assert!(plugin.activate(
         &stereo_layout(),
         &buffer_config(BLOCK as u32),

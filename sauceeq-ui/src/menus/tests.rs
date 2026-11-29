@@ -50,18 +50,17 @@ fn slopes(rows: &[Row]) -> Vec<Slope> {
     rows.iter().map(slope).collect()
 }
 
-// (Menu half) — measured: Bell 96, 72, 48, 36, 30, 24, 18, 12 (12 current);
-// Low Cut Brickwall, 96, 72, 48, 36, 30, 24, 18, 12, 6, 0 (12 current); High Cut identical (72
-// current, the third row).
+// Bell 96, 72, 48, 36, 30, 24, 18, 12 (12 current); Low Cut 96, 72, 48, 36, 30, 24, 18, 12, 6, 0
+// (12 current; no Brickwall row until its filter exists); High Cut identical (72 current, the
+// second row).
 #[test]
 fn slope_menu_rows_bell_and_cuts() {
     let bell = [96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0].map(DB);
-    let mut cut = vec![Slope::Brickwall];
-    cut.extend([96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(DB));
+    let cut = [96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(DB);
     let cases = [
         (Bell, DB(12.0), bell.to_vec(), 7),
-        (LowCut, DB(12.0), cut.clone(), 8),
-        (HighCut, DB(72.0), cut, 2),
+        (LowCut, DB(12.0), cut.to_vec(), 7),
+        (HighCut, DB(72.0), cut.to_vec(), 1),
     ];
     for (shape, slope, want, current) in cases {
         let rows = slope::rows(shape, slope).expect("a slope menu");
@@ -98,6 +97,71 @@ fn slope_menu_rows_of_the_other_shapes_unverified() {
     // One shown as a row's value marks that row.
     let rows = slope::rows(Bell, DB(12.04)).expect("menu");
     assert!(rows[7].current);
+}
+
+/// The one band's slope after `actions`, `None` when they set nothing.
+fn set_slope(actions: &[crate::graph::interaction::Action]) -> Option<Slope> {
+    use crate::graph::interaction::Action;
+    let mut sets = actions.iter().filter_map(|a| match a {
+        Action::SetBand(_, p) => Some(p.slope),
+        _ => None,
+    });
+    let slope = sets.next();
+    assert_eq!(sets.next(), None, "one band");
+    slope
+}
+
+// Until the brickwall cut is built no path sets Brickwall on a Low or High Cut: its slope menu
+// starts at 96 dB/oct; the typed text "brickwall", a slope row asking for Brickwall, the wheel
+// at the top of the list and a loaded preset holding Brickwall all end at 96 dB/oct; the
+// Alt+Shift step from the top wraps to 6, as on every other list.
+#[test]
+fn brickwall_reaches_no_cut_until_its_filter_exists() {
+    use crate::graph::interaction::clicks::steeper_slope;
+    use crate::param_display::edit::step_slopes;
+    use crate::widgets::entry_logic::{FieldId, FieldValue, parse_field};
+    let list = [96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(DB);
+    for cut in [LowCut, HighCut] {
+        let rows = slope::rows(cut, DB(12.0)).expect("a slope menu");
+        assert_eq!(slopes(&rows), list, "{cut:?}: the rows");
+        for from in [12.0, 96.0] {
+            let mut eq = EqState::default();
+            let params = BandParams {
+                slope: DB(from),
+                ..BandParams::default_for(cut)
+            };
+            let band = eq.create_band(params).expect("a free slot");
+            // Typed: the field's text goes to the slope row's rule (`SauceApp`'s typed slope).
+            let typed = parse_field(FieldId::Slope, "brickwall");
+            assert_eq!(typed, Some(FieldValue::Slope(Slope::Brickwall)));
+            let asked = choose(&eq, band, Item::Slope(Slope::Brickwall));
+            let want = (from != 96.0).then_some(DB(96.0));
+            assert_eq!(
+                set_slope(&asked),
+                want,
+                "{cut:?} from {from}: typed or a row"
+            );
+            // The wheel: up to 96 and no further.
+            let wheel = step_slopes(&eq, &[band], 12.0, false);
+            assert_eq!(set_slope(&wheel), want, "{cut:?} from {from}: the wheel");
+        }
+        assert_eq!(steeper_slope(cut, DB(72.0)), DB(96.0), "{cut:?}");
+        assert_eq!(steeper_slope(cut, DB(96.0)), DB(6.0), "{cut:?}: the wrap");
+        let text = format!(
+            r#"{{ "format": 1, "bands": [ {{ "band": 1, "shape": "{}", "slope": "brickwall",
+                "freq_hz": 1000, "gain_db": 0, "q": 1, "enabled": true }} ],
+                "output": {{ "gain_db": 0, "gain_scale": 1, "auto_gain": false,
+                "phase_invert": false }} }}"#,
+            if cut == LowCut { "low_cut" } else { "high_cut" }
+        );
+        let preset = crate::preset::file::read(&text).expect("reads");
+        let band = preset.bands[0].expect("band 1");
+        assert_eq!(
+            (band.shape, band.slope),
+            (cut, DB(96.0)),
+            "{cut:?}: a loaded preset"
+        );
+    }
 }
 
 // Row clicks apply the Ctrl+Alt dot click's shape rule (`AltClick::CycleShape`): the slope is

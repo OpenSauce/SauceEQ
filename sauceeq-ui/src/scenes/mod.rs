@@ -18,6 +18,8 @@ pub mod edge_dots;
 pub mod entry_states;
 pub mod knob_states;
 pub mod overlay_states;
+#[cfg(all(test, feature = "render"))]
+mod preset_tag_tests;
 #[cfg(feature = "render")]
 pub mod render;
 #[cfg(all(test, feature = "render"))]
@@ -117,11 +119,40 @@ pub enum Step {
     HelpButton,
     /// The Help menu opened and this switch's row clicked: the switch flips, the menu closes.
     HelpSwitch(crate::backend::DisplaySwitch),
+    /// The Help menu opened and its `About SauceEQ` row clicked: the about view shows, the menu
+    /// closed (`crate::about`).
+    About,
     /// A right press and release at this window point: on the display it opens the band or
     /// background menu there (`crate::menus::context`).
     RightClick(Point),
     /// A left press on the resize grip: the window size list opens.
     GripPress,
+    /// A click on the bar's `Save`: with `Flat` loaded the save field opens.
+    SaveButton,
+    /// With the save field open, this text typed over its text, then Enter (a refused name or,
+    /// without a store, a failed write: the field stays open with its failure message).
+    SaveFieldEnter(&'static str),
+    /// The open preset list's row naming listing entry `n` (1-based: `Command::Preset(n)`)
+    /// chosen: without a store its file is gone, so the load fails (P-17).
+    ChoosePreset(usize),
+    /// The loaded preset's name dimmed: the state no longer the preset's file (an edit made
+    /// after the load, as far as the name's tone goes).
+    NameDimmed,
+    /// A left press on the preset name with these files listed, each by name and whether it
+    /// reads (no store: the listing is given, `SauceApp::open_presets_on`): the preset list opens.
+    PresetList(&'static [(&'static str, bool)]),
+    /// [`Step::PresetList`] with this many readable presets `Preset 001`, `Preset 002`, ….
+    PresetListOf(usize),
+    /// The preset `loaded` loaded (the state is its preset: the name at the normal tone), then
+    /// [`Step::PresetList`] on `files` with the marker naming `default`.
+    PresetListLoaded {
+        /// The listed files, by name and whether each reads.
+        files: &'static [(&'static str, bool)],
+        /// The loaded preset's name.
+        loaded: &'static str,
+        /// The preset the marker names, if any (`preset::Store::default_name`).
+        default: Option<&'static str>,
+    },
 }
 
 /// Moves a [`Step::HeldDrag`] makes: `scripts/pointer.sh moverel` over 600 ms at 8 ms per step
@@ -336,7 +367,10 @@ impl Scene {
         if let Some(window) = self.state.window {
             backend.set_window_state(window);
         }
-        let mut app = SauceApp::with_regions(Arc::new(backend.clone()), self.regions);
+        // No scene opens the about view's link; were one to, it would open nothing (the mock
+        // backend starts no browser).
+        let mut app = SauceApp::with_regions(Arc::new(backend.clone()), self.regions)
+            .with_opener(Arc::new(crate::about::NoOpener));
         // The window the scene renders at, as the editor tells a new app (its meter and analyzer
         // bottom follow the window's height).
         app.update(crate::app::Message::Resized(self.size));
@@ -490,11 +524,78 @@ impl Scene {
                     app.update(Message::OpenWindowSize(grip));
                     continue;
                 }
+                Step::SaveButton => {
+                    app.update(Message::SavePreset);
+                    app.settle_saves();
+                    continue;
+                }
+                Step::SaveFieldEnter(text) => {
+                    use crate::entry::save::{Event, SaveField};
+                    use crate::widgets::entry_logic::EntryEvent;
+                    app.update(Message::SaveField(Event::Input(text.to_owned())));
+                    let enter = EntryEvent::Commit(SaveField, text.to_owned());
+                    app.update(Message::SaveField(Event::Field(enter)));
+                    // The write runs off the UI thread; the scene shows its result.
+                    app.settle_saves();
+                    continue;
+                }
+                Step::ChoosePreset(n) => {
+                    use crate::menus::context::{Command, Event};
+                    if let Some(open) = app.context_menu().current() {
+                        let choose = Event::Choose(open.serial, Command::Preset(n));
+                        app.update(Message::ContextMenu(choose));
+                    }
+                    continue;
+                }
+                Step::NameDimmed => {
+                    app.state_mut().undo.mark_preset(false);
+                    continue;
+                }
+                Step::PresetList(files) => {
+                    let entry = |&(name, reads): &(&str, bool)| crate::preset::store::Entry {
+                        name: name.to_owned(),
+                        unreadable: (!reads).then_some(crate::preset::PresetError::Format(2)),
+                    };
+                    app.open_presets_on(files.iter().map(entry).collect(), None);
+                    continue;
+                }
+                Step::PresetListLoaded {
+                    files,
+                    loaded,
+                    default,
+                } => {
+                    let entry = |&(name, reads): &(&str, bool)| crate::preset::store::Entry {
+                        name: name.to_owned(),
+                        unreadable: (!reads).then_some(crate::preset::PresetError::Format(2)),
+                    };
+                    let state = crate::preset::Preset::of(&app.state().snapshot);
+                    app.load_preset_as(loaded, &state);
+                    let default = default.map(str::to_owned);
+                    app.open_presets_on(files.iter().map(entry).collect(), default);
+                    continue;
+                }
+                Step::PresetListOf(n) => {
+                    let entry = |i: usize| crate::preset::store::Entry {
+                        name: format!("Preset {i:03}"),
+                        unreadable: None,
+                    };
+                    app.open_presets_on((1..=n).map(entry).collect(), None);
+                    continue;
+                }
                 Step::HelpSwitch(switch) => {
                     use crate::menus::context::{Command, Event};
                     app.update(Message::OpenHelp);
                     if let Some(open) = app.context_menu().current() {
                         let choose = Event::Choose(open.serial, Command::Switch(switch));
+                        app.update(Message::ContextMenu(choose));
+                    }
+                    continue;
+                }
+                Step::About => {
+                    use crate::menus::context::{Command, Event};
+                    app.update(Message::OpenHelp);
+                    if let Some(open) = app.context_menu().current() {
+                        let choose = Event::Choose(open.serial, Command::About);
                         app.update(Message::ContextMenu(choose));
                     }
                     continue;
@@ -1212,9 +1313,9 @@ pub fn menu_scenes() -> [Scene; 3] {
     ]
 }
 
-/// The pointer on the "12 dB/oct" row of the 1 kHz Low Cut's slope menu `scene` has open (row 8
-/// of 11; rows 382 + 21(k − 1)), in the column of the driver's slope-text clicks:
-/// 45 columns into the menu's outline and 9 rows into the row's interior, from the menu's
+/// The pointer on the "12 dB/oct" row of the 1 kHz Low Cut's slope menu `scene` has open (the
+/// menu's row of 12 dB/oct, two rows above its last), in the column of the driver's slope-text
+/// clicks: 45 columns into the menu's outline and 9 rows into the row's interior, from the menu's
 /// own place on the scene's layout (today's (487, 560): the outline
 /// from x 442, the row's interior from y 551 at P 444, top border row 555).
 #[must_use]
@@ -1222,7 +1323,12 @@ pub fn slope_row_12_at(scene: &Scene) -> Point {
     let app = scene.app();
     let m = crate::menus::Model::of(app.state(), scene.regions, app.menus()).expect("menu open");
     let place = m.place(scene.size).expect("the panel fits");
-    let (x, y) = (place.frame.outline.0 + 45.0, place.frame.row(8).dy.0 + 9.0);
+    let twelve = crate::menus::Item::Slope(Slope::DbPerOct(12.0));
+    let row = (m.rows.iter().position(|r| r.item == twelve)).expect("a 12 dB/oct row");
+    let (x, y) = (
+        place.frame.outline.0 + 45.0,
+        place.frame.row(row).dy.0 + 9.0,
+    );
     place.origin + iced::Vector::new(x, y)
 }
 
@@ -1698,6 +1804,42 @@ pub fn range_12db_smallest() -> Scene {
     }
 }
 
+/// `about-view`: SET5 (range 12 dB, nothing selected), the Help menu's `About SauceEQ` chosen,
+/// mouse outside: the about view centred over the plot (x 513 … 799, y 293 … 399),
+/// band 3's dot under it.
+#[must_use]
+pub fn about_view() -> Scene {
+    let state = SceneState {
+        snapshot: set5_snapshot(DisplayRange::Db12),
+        steps: vec![Step::About],
+        ..SceneState::default()
+    };
+    Scene {
+        id: "about-view",
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state,
+        demo: None,
+        regions: &Regions::PRODUCT,
+    }
+}
+
+/// `about-view-small`: `about-view` at the smallest window (920 × 384) with band 3 selected: the
+/// view (x 317 … 603, y 151 … 257) over its band controls' top rows.
+#[must_use]
+pub fn about_view_small() -> Scene {
+    let base = about_view();
+    Scene {
+        id: "about-view-small",
+        size: SMALLEST_SIZE,
+        state: SceneState {
+            selection: vec![band_id(2)],
+            ..base.state
+        },
+        ..base
+    }
+}
+
 /// `default-empty-150`: the fresh instance at 1312 × 668 rasterised at
 /// 150 %, mouse outside.
 #[must_use]
@@ -1786,7 +1928,246 @@ pub fn all() -> Vec<Scene> {
         ld_button_pressed(),
         bar_states::ld_button_pointed_at(),
         box_states::box_states(),
+        preset_save_field_open(),
+        preset_list_open(),
+        preset_list_open_none_saved(),
+        preset_list_columns(),
+        preset_list_default_tag(),
+        preset_list_flat_default(),
+        preset_list_tag_cut(),
+        preset_save_refused(),
+        preset_save_failed(),
+        preset_load_failed(),
+        preset_list_greyed_reason(),
+        about_view(),
+        about_view_small(),
     ]
+}
+
+/// The files `preset-list-open` lists: three that read, one long name cut in its row (P-4), and
+/// one of a newer format, greyed in its place (P-8).
+pub const PRESET_LIST_FILES: [(&str, bool); 5] = [
+    ("Bright vocal", true),
+    ("Drum bus", true),
+    ("Mastering chain for the long evening session", true),
+    ("Newer format", false),
+    ("Warm bass", true),
+];
+
+/// A scene of the preset list opened on `steps`' listing, the mouse outside.
+fn preset_list_scene(id: &'static str, step: Step) -> Scene {
+    let state = SceneState {
+        steps: vec![step],
+        ..SceneState::default()
+    };
+    Scene {
+        id,
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state,
+        demo: None,
+        regions: &Regions::PRODUCT,
+    }
+}
+
+/// Scene `preset-list-open`: a fresh instance (`Flat` loaded and checked), the preset list opened
+/// on [`PRESET_LIST_FILES`]: three wells, the long name cut, `Newer format` greyed, `Save`,
+/// `Save as` and `Set as default`; `Flat` tagged `Default` (no marker); the name drawn open.
+/// No failure message is drawn (PR-7).
+#[must_use]
+pub fn preset_list_open() -> Scene {
+    preset_list_scene("preset-list-open", Step::PresetList(&PRESET_LIST_FILES))
+}
+
+/// Scene `preset-list-open-none-saved`: the list with no saved preset: `Flat` (tagged) and the
+/// three actions, two wells (180 × 104 at 488, 23 in the product window 1312 × 668).
+#[must_use]
+pub fn preset_list_open_none_saved() -> Scene {
+    preset_list_scene("preset-list-open-none-saved", Step::PresetList(&[]))
+}
+
+/// Scene `preset-list-columns`: 61 saved presets in the product window 1312 × 668: 25 in the first
+/// column with the actions, 29 in a further column right of it (x 670), the last seven in a third
+/// (x 852) (P-5).
+#[must_use]
+pub fn preset_list_columns() -> Scene {
+    preset_list_scene("preset-list-columns", Step::PresetListOf(61))
+}
+
+/// The files the `Default` tag's scenes list: eight presets,
+/// `Mastering 2027` greyed in its place.
+pub const PRESET_TAG_FILES: [(&str, bool); 8] = [
+    ("Acoustic guitar", true),
+    ("Bass DI tighten", true),
+    ("Drum bus", true),
+    ("Kick low end", true),
+    ("Lead vocal air", true),
+    ("Mastering 2027", false),
+    ("Mix bus gentle", true),
+    ("Snare crack", true),
+];
+
+/// The files `preset-list-tag-cut` lists (board `g2-tag-cut`): two long names, one of them the
+/// default.
+pub const PRESET_TAG_CUT_FILES: [(&str, bool); 4] = [
+    ("Acoustic guitar", true),
+    ("Lead vocal air and breath", true),
+    ("Mix bus gentle", true),
+    ("Room mics wide and dark", true),
+];
+
+/// The centre of row `row` of the preset list's first column over `files` in the product window
+/// (`menus::presets::anchor`, the product's list form): where a scene points at that row.
+fn preset_row_centre(files: &[(&str, bool)], row: usize) -> Point {
+    use crate::menus::context::Row;
+    use crate::widgets::menu::{MenuActionId, MenuItem, item_rects_on};
+    let regions = &Regions::PRODUCT;
+    let (at, width) = crate::menus::presets::anchor(regions, PRODUCT_SIZE).expect("the name");
+    let entries: Vec<_> = (files.iter())
+        .map(|&(name, reads)| crate::preset::store::Entry {
+            name: name.to_owned(),
+            unreadable: (!reads).then_some(crate::preset::PresetError::Format(2)),
+        })
+        .collect();
+    let rows = crate::menus::presets::rows(&entries, "", false);
+    let items: Vec<MenuItem> = (rows.iter())
+        .map(|r| match r {
+            Row::Separator => MenuItem::Separator,
+            _ => MenuItem::action("", MenuActionId(0)),
+        })
+        .collect();
+    let form = regions.lists.form();
+    let outer = iced::Rectangle::new(at, Size::new(width, PRODUCT_SIZE.height));
+    let rect = item_rects_on(form, outer, &items)
+        .nth(row)
+        .expect("the row");
+    rect.center()
+}
+
+/// Scene `preset-list-default-tag` (board `g2-default-tag`, L-10): `Drum bus` loaded (checked),
+/// the marker naming `Lead vocal air`, whose row carries the `Default` tag; `Mastering 2027`
+/// greyed. The mouse outside.
+#[must_use]
+pub fn preset_list_default_tag() -> Scene {
+    let step = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: Some("Lead vocal air"),
+    };
+    preset_list_scene("preset-list-default-tag", step)
+}
+
+/// Scene `preset-list-flat-default` (board `g2-flat-default`, L-10, P-37): `Drum bus` loaded,
+/// no marker, so `Flat` carries the `Default` tag; the pointer on the loaded preset's row.
+#[must_use]
+pub fn preset_list_flat_default() -> Scene {
+    let step = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: None,
+    };
+    let mut scene = preset_list_scene("preset-list-flat-default", step);
+    // `Drum bus`: the third saved preset, row 2 + 2.
+    scene.state.cursor = Some(preset_row_centre(&PRESET_TAG_FILES, 4));
+    scene
+}
+
+/// Scene `preset-list-tag-cut` (board `g2-tag-cut`, L-10): `Mix bus gentle` loaded, the marker
+/// naming `Lead vocal air and breath`: its tagged row cut at w − 89 (91 at 180), the untagged
+/// `Room mics wide and dark` at w − 46 (134). The mouse outside.
+#[must_use]
+pub fn preset_list_tag_cut() -> Scene {
+    let step = Step::PresetListLoaded {
+        files: &PRESET_TAG_CUT_FILES,
+        loaded: "Mix bus gentle",
+        default: Some("Lead vocal air and breath"),
+    };
+    preset_list_scene("preset-list-tag-cut", step)
+}
+
+/// Scene `preset-save-field-open`: `Flat` loaded, a click on the bar's `Save`, so the save field
+/// is open over the preset name, empty, the caret at its start, `Preset name` after it (L-11),
+/// and `Save` drawn open. The mouse outside.
+#[must_use]
+pub fn preset_save_field_open() -> Scene {
+    let state = SceneState {
+        steps: vec![Step::SaveButton],
+        ..SceneState::default()
+    };
+    Scene {
+        id: "preset-save-field-open",
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state,
+        demo: None,
+        regions: &Regions::PRODUCT,
+    }
+}
+
+/// A scene of the product window at 100 % replaying `steps`, the mouse outside.
+fn preset_scene(id: &'static str, steps: Vec<Step>) -> Scene {
+    let state = SceneState {
+        steps,
+        ..SceneState::default()
+    };
+    Scene {
+        id,
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state,
+        demo: None,
+        regions: &Regions::PRODUCT,
+    }
+}
+
+/// Scene `preset-save-refused` (a refused name): `Flat`
+/// loaded, the save field opened by the bar's `Save`, `Drums / room` typed and Enter refused: the
+/// field open with its text wholly selected (P-25) and the failure message's text 4 under it at
+/// (488, 26).
+#[must_use]
+pub fn preset_save_refused() -> Scene {
+    let steps = vec![Step::SaveButton, Step::SaveFieldEnter("Drums / room")];
+    preset_scene("preset-save-refused", steps)
+}
+
+/// Scene `preset-save-failed` (board `g1-save-failed`, L-5): the save field on `Vocal bus`,
+/// Enter, and the write failing (no preset folder): the field open, its text selected (P-30),
+/// text 10 under it.
+#[must_use]
+pub fn preset_save_failed() -> Scene {
+    let steps = vec![Step::SaveButton, Step::SaveFieldEnter("Vocal bus")];
+    preset_scene("preset-save-failed", steps)
+}
+
+/// Scene `preset-load-failed` (board `g1-load-failed`, L-6): `Drum bus` loaded and its name
+/// dimmed, the preset list opened and `Kick low end` picked, whose file is gone: the list closed,
+/// nothing changed (P-17), text 11 under the name.
+#[must_use]
+pub fn preset_load_failed() -> Scene {
+    let list = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: Some("Lead vocal air"),
+    };
+    // `Kick low end`: the fourth listed preset.
+    let steps = vec![list, Step::NameDimmed, Step::ChoosePreset(4)];
+    preset_scene("preset-load-failed", steps)
+}
+
+/// Scene `preset-list-greyed-reason` (board `g1-greyed-reason`, L-3, L-7): `Drum bus` loaded,
+/// the marker naming `Lead vocal air`, the pointer on the greyed `Mastering 2027`: text 12 beside
+/// the list at (672, 161).
+#[must_use]
+pub fn preset_list_greyed_reason() -> Scene {
+    let step = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: Some("Lead vocal air"),
+    };
+    let mut scene = preset_scene("preset-list-greyed-reason", vec![step]);
+    // `Mastering 2027`: the sixth saved preset, row 5 + 2.
+    scene.state.cursor = Some(preset_row_centre(&PRESET_TAG_FILES, 7));
+    scene
 }
 
 /// Where `ld-button-pressed` holds its press: the light / dark button's centre column, row 12
@@ -2081,8 +2462,8 @@ mod tests {
     }
 
     /// `slope-menu-hover-12` opens a Low Cut's slope menu at
-    /// 18 dB/oct (row 7 of 11 current) and the menu's row rects put its pointer
-    /// ([`slope_row_12_at`]) on the "12 dB/oct" row (row 8, 382 + 21 · 8; on the
+    /// 18 dB/oct (row 6 of 10 current) and the menu's row rects put its pointer
+    /// ([`slope_row_12_at`]) on the "12 dB/oct" row (row 7, two rows above the last; on the
     /// product's slope menu since the list form); the display beneath gets no hover there
     /// (the layer takes the pointer), with no undo state.
     #[test]
@@ -2094,10 +2475,10 @@ mod tests {
         let m = Model::of(app.state(), &Regions::PRODUCT, app.menus()).expect("menu open");
         let place = m.place(s.size).expect("the panel fits");
         let at = s.state.cursor.expect("a pointer");
-        assert_eq!(place.spot(at), Spot::Row(8));
-        let interior = place.frame.row(8).dy;
+        assert_eq!(place.spot(at), Spot::Row(7));
+        let interior = place.frame.row(7).dy;
         let ys = (place.origin.y + interior.0, place.origin.y + interior.1);
-        // Row 8 of 11 lies two 21 px rows and the 6 px pad (block 4 + well 2) above the menu
+        // Row 7 of 10 lies two 21 px rows and the 6 px pad (block 4 + well 2) above the menu
         // block's last row (68 … 48 rows above it: rows from block y 6, no
         // line between them), which stands on the slope menu anchor's bottom row below the
         // band controls' top; their top is H − 157 and the anchor's bottom
@@ -2105,7 +2486,7 @@ mod tests {
         let top = crate::panel::buttons::top_row_on(s.size.height, &Regions::PRODUCT);
         let bottom = top + Regions::PRODUCT.panel_slope_menu.bottom;
         assert_eq!(ys, (bottom - 68.0, bottom - 48.0));
-        assert_eq!(m.rows[8].item, Item::Slope(Slope::DbPerOct(12.0)));
+        assert_eq!(m.rows[7].item, Item::Slope(Slope::DbPerOct(12.0)));
         let current: Vec<Item> = m
             .rows
             .iter()
@@ -2113,7 +2494,7 @@ mod tests {
             .map(|r| r.item)
             .collect();
         assert_eq!(current, [Item::Slope(Slope::DbPerOct(18.0))]);
-        assert!(m.rows[7].current);
+        assert!(m.rows[6].current);
         assert_eq!(app.state().hover, None, "the menu takes the pointer");
         assert!(!app.state().undo.can_undo());
         assert_eq!(by_id(s.id).as_ref(), Some(&s));

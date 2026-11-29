@@ -78,6 +78,12 @@
 //! ▸` row as its submenu and the submenu's: there they are part of
 //! the Help target, so the Help menu's rules hold for the whole path. Rule 5's delivered press is
 //! the same from either opener (traced).
+//!
+//! The preset list (`crate::menus::presets`) is its fifth, [`Target::Presets`]: opened by a left
+//! press on the bar's preset name instead of rule 1's openers (a left press that went past the
+//! layer, as `?`'s), hung under the name, laid out with the window ([`Laid::presets`]: presets
+//! past the first column in further columns, each a box of its own whose rows are the menu's
+//! rows), and otherwise under rules 2 and 4 – 8 as they stand.
 // INFERRED: press vs release, the opening release choosing, and every way of closing
 // other than a choice are not captured for the band menu; the range drop-down's measured rules
 // are taken (an open check). Also INFERRED
@@ -154,6 +160,9 @@ pub enum Target {
     /// The window size list and its scaling list (`crate::menus::window_size`),
     /// with what they show, asked at the opening.
     WindowSize(super::window_size::Lists),
+    /// The preset list (`crate::menus::presets`): its rows read the listing the app read from
+    /// disk at the opening.
+    Presets,
 }
 
 /// The open menu.
@@ -295,6 +304,58 @@ pub struct Laid {
     /// Which list the rows are ([`kind_of`]): the band menu's place reads its box, the others'
     /// do not.
     kind: ListKind,
+    /// The preset list's columns ([`Laid::presets`]); `None` for every other list.
+    columns: Option<Columns>,
+}
+
+/// The preset list's columns as [`Laid::presets`] lays them out: the window they were laid out
+/// for, each first-column item's row (the menu's `items` are the first column's), each
+/// further column's box, items and first row, in the order they fill
+/// (`menus::presets::column_xs`), and the row carrying the `Default` tag
+/// (`menus::presets::tagged_row`). A row of a further column is the menu's row
+/// `first row + its place in the column`, so routing and choosing read the menu's rows as for
+/// every other list.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Columns {
+    window: Size,
+    first: Vec<usize>,
+    further: Vec<(Rectangle, Vec<MenuItem>, usize)>,
+    tagged: Option<usize>,
+}
+
+impl Columns {
+    /// The first column's item showing row `row`.
+    fn first_item(&self, row: usize) -> Option<usize> {
+        self.first.iter().position(|&r| r == row)
+    }
+
+    /// The item carrying the tag in the box whose items start at row `start` (`None`: the first
+    /// column) and number `len`, if that box shows the tagged row.
+    fn tagged_item(&self, start: Option<usize>, len: usize) -> Option<usize> {
+        let row = self.tagged?;
+        match start {
+            None => self.first_item(row),
+            Some(start) => row.checked_sub(start).filter(|&j| j < len),
+        }
+    }
+
+    /// What window point `p` is on, the first column's box `outer` holding `items` in `form`: a
+    /// further column first, then the first column; a row as the menu's row.
+    fn hit(&self, form: ListForm, outer: Rectangle, items: &[MenuItem], p: Point) -> Hit {
+        let row = |outer: Rectangle, items: &[MenuItem]| {
+            light::item_rects_on(form, outer, items).position(|r| covers(r, p))
+        };
+        for (rect, items, start) in &self.further {
+            if covers(*rect, p) {
+                return row(*rect, items).map_or(Hit::Frame, |j| Hit::Main(start + j));
+            }
+        }
+        if covers(outer, p) {
+            let at = row(outer, items).and_then(|q| self.first.get(q));
+            return at.map_or(Hit::Frame, |&r| Hit::Main(r));
+        }
+        Hit::Outside
+    }
 }
 
 /// A submenu's box as [`Laid`] lays it out: its items and size.
@@ -347,7 +408,75 @@ impl Laid {
             offset,
             place,
             kind: kind_of(rows),
+            columns: None,
         }
+    }
+
+    /// The preset list's `rows` (`menus::presets::rows`) laid out over `regions` in a `window`
+    /// window: the first column at `menus::presets::anchor`, its items the rows of
+    /// `menus::presets::split`'s first column, the further columns beside it where
+    /// `menus::presets::column_xs` finds room, every label cut to its row's text room in the
+    /// layout's menu type (P-4), the room of row `tagged` (the `Default` tag's, L-10) less the
+    /// tag's. [`Laid::on`] on a layout without the preset name.
+    #[must_use]
+    pub fn presets(rows: &[Row], regions: &Regions, window: Size, tagged: Option<usize>) -> Self {
+        use super::presets;
+        let Some((at, width)) = presets::anchor(regions, window) else {
+            return Self::on(rows, regions);
+        };
+        let (text, lists) = (regions.text, regions.lists);
+        let form = lists.form();
+        let measure = |s: &str| light::label_width_in(s, text.menu_face, text.menu_px);
+        let room = |i| presets::row_room(form, width, i, tagged);
+        let all: Vec<MenuItem> = (items::menu_items(rows).iter().enumerate())
+            .map(|(i, item)| presets::cut(item, room(i), measure))
+            .collect();
+        let xs = presets::column_xs(at.x, width, window);
+        let split = presets::split(rows, form, at.y, window, xs.len());
+        let items: Vec<MenuItem> = split.first.iter().map(|&i| all[i].clone()).collect();
+        let size = Size::new(width, light::menu_height_on(form, &items));
+        let column = |(run, &x): (&std::ops::Range<usize>, &f32)| {
+            let items = all[run.clone()].to_vec();
+            let height = light::menu_height_on(form, &items);
+            let outer = Rectangle::new(Point::new(x, at.y), Size::new(width, height));
+            (outer, items, run.start)
+        };
+        let further = split.further.iter().zip(&xs).map(column).collect();
+        Self {
+            items,
+            size,
+            subs: Vec::new(),
+            deep: Vec::new(),
+            form,
+            offset: lists.context_offset,
+            place: lists.band_menu_place,
+            kind: kind_of(rows),
+            columns: Some(Columns {
+                window,
+                first: split.first,
+                further,
+                tagged,
+            }),
+        }
+    }
+
+    /// The row carrying the preset list's `Default` tag; none for every other list.
+    fn tagged(&self) -> Option<usize> {
+        self.columns.as_ref().and_then(|c| c.tagged)
+    }
+
+    /// Whether these rows were laid out for `window`: always, but for the preset list
+    /// ([`Laid::presets`]), laid out again for a new window.
+    fn is_for(&self, window: Size) -> bool {
+        self.columns.as_ref().is_none_or(|c| c.window == window)
+    }
+
+    /// The preset list's further columns' boxes, in the order they fill; none for every other
+    /// list.
+    #[must_use]
+    pub fn further_columns(&self) -> Vec<Rectangle> {
+        let further = self.columns.as_ref().map_or(&[][..], |c| &c.further);
+        further.iter().map(|(r, _, _)| *r).collect()
     }
 
     /// The main box's size.
@@ -411,9 +540,14 @@ fn told_by_commands(rows: &[Row]) -> Option<ListKind> {
             | Command::DeleteAll => ListKind::Background,
             Command::Shape(_) => ListKind::ShapeSub,
             Command::Slope(_) => ListKind::SlopeSub,
-            Command::Switch(_) => ListKind::Help,
+            Command::Switch(_) | Command::About => ListKind::Help,
             Command::WindowSize(_) => ListKind::Size,
             Command::Scaling(_) => ListKind::Scaling,
+            // The preset list hangs from the bar as `?`'s menu does; its width is its own
+            // (`menus::presets::anchor`, [`Laid::presets`]), never a token's.
+            Command::Preset(_) | Command::SavePreset | Command::SaveAs | Command::SetDefault => {
+                ListKind::Help
+            }
         });
     }
     None
@@ -543,6 +677,9 @@ impl Place {
     /// What window point `p` is on: the submenu first (it is drawn over the menu), then the menu.
     #[must_use]
     pub(crate) fn hit(&self, laid: &Laid, p: Point) -> Hit {
+        if let Some(columns) = &laid.columns {
+            return columns.hit(laid.form, self.outer, &laid.items, p);
+        }
         let row = |outer: Rectangle, items: &[MenuItem]| {
             light::item_rects_on(laid.form, outer, items).position(|r| covers(r, p))
         };
@@ -562,6 +699,21 @@ impl Place {
     #[must_use]
     pub fn rows(&self, laid: &Laid) -> Vec<Rectangle> {
         light::item_rects_on(laid.form, self.outer, &laid.items).collect()
+    }
+
+    /// The rect of the menu's row `row` (separators counted), in whichever column of the preset
+    /// list it lies; `None` for a row in no box.
+    #[must_use]
+    pub fn row_rect(&self, laid: &Laid, row: usize) -> Option<Rectangle> {
+        let Some(columns) = &laid.columns else {
+            return self.rows(laid).get(row).copied();
+        };
+        if let Some(q) = columns.first_item(row) {
+            return light::item_rects_on(laid.form, self.outer, &laid.items).nth(q);
+        }
+        let (outer, items, start) = (columns.further.iter())
+            .find(|(_, items, start)| (*start..start + items.len()).contains(&row))?;
+        light::item_rects_on(laid.form, *outer, items).nth(row - start)
     }
 
     /// The open submenu's item rects, top to bottom; none with no submenu open.
@@ -827,6 +979,14 @@ pub fn place_of(
             let outer = super::window_size::place(laid.size, regions, window);
             upward(Place::around(outer, laid, sub, window), laid)
         }
+        // Under the preset name (`menus::presets::anchor`), never a submenu.
+        Target::Presets => {
+            let at = super::presets::anchor(regions, window).map_or(Point::ORIGIN, |(at, _)| at);
+            Place {
+                outer: Rectangle::new(at, laid.size),
+                sub: None,
+            }
+        }
         Target::Band(_) | Target::Background => Place::opened(open.at, laid, sub, window, shown),
     }
 }
@@ -883,8 +1043,16 @@ pub fn third_rows(place: Place, laid: &Laid, row: usize, window: Size) -> Vec<Re
     light::item_rects_on(laid.form, outer, items).collect()
 }
 
-/// Rows per box in [`Routing`]'s row numbers ([`routing_row`]).
-const SUB_ROWS: usize = 1 << 8;
+/// Rows per box in [`Routing`]'s row numbers ([`routing_row`]): wide enough that only the
+/// window's room limits how many presets the list shows (P-5; at 1968 × 1002 well past 256).
+const SUB_ROWS: usize = 1 << 16;
+
+/// How many rows of a menu [`Routing`] can number: rows `0 .. MENU_ROWS` (every row below
+/// `SUB_ROWS − 1`, [`routing_row`]). `menus::presets::split` places no row past it.
+pub(crate) const MENU_ROWS: usize = SUB_ROWS - 1;
+
+// The deepest row number (`routing_row` of a third-box row, < SUB_ROWS³) fits a `usize`.
+const _: () = assert!(SUB_ROWS.checked_pow(3).is_some());
 
 /// A row of the open path: row `i` of the menu, row `j` of row `i`'s submenu, row `k` of row
 /// `j`'s submenu in it (the third box).
@@ -1033,6 +1201,8 @@ pub(crate) struct Core {
     pointer: Option<(u64, Hit)>,
     left: bool,
     last: Option<Placed>,
+    /// The preset list's further columns where the menu last was (rule 7, beside `last`).
+    last_columns: Vec<Rectangle>,
     right: Option<RightPress>,
 }
 
@@ -1058,6 +1228,7 @@ impl Default for Core {
             pointer: None,
             left: false,
             last: None,
+            last_columns: Vec::new(),
             right: None,
         }
     }
@@ -1161,10 +1332,22 @@ impl Core {
         if place.is_some() {
             self.last = place;
         }
+        if let Some(m) = menu {
+            let further = m.laid.columns.as_ref().map_or(&[][..], |c| &c.further);
+            let rects = further.iter().map(|(r, _, _)| r);
+            // Copied only when they changed: no allocation per event.
+            if !self.last_columns.iter().eq(rects.clone()) {
+                self.last_columns = rects.copied().collect();
+            }
+        }
+        let last_covers = |p: Point| {
+            self.last.is_some_and(|pl| pl.covers(p))
+                || self.last_columns.iter().any(|&r| covers(r, p))
+        };
         let hit = match (menu, place, at) {
             (Some(m), Some(pl), Some(p)) => pl.hit(m.laid, p),
             // Closed: only whether the menu last open is there (rule 7).
-            (None, _, Some(p)) if self.last.is_some_and(|pl| pl.covers(p)) => Hit::Frame,
+            (None, _, Some(p)) if last_covers(p) => Hit::Frame,
             _ => Hit::Outside,
         };
         let spot = match (menu, open) {
@@ -1361,11 +1544,13 @@ impl Core {
     }
 }
 
-/// What the layer shows: the open menu and its rows.
+/// What the layer shows: the open menu, its rows and the row carrying the preset list's
+/// `Default` tag (none for every other menu).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Model {
     pub(crate) open: Open,
     pub(crate) rows: Vec<Row>,
+    pub(crate) tagged: Option<usize>,
 }
 
 /// The menu layer: always in the tree; closed, it draws nothing and takes only the presses of
@@ -1391,7 +1576,9 @@ pub struct ContextLayer {
 /// (every press the layer sees writes it: rule 8's swallowed right press, or `Core::mouse`'s press
 /// arm), for a box between them; `clipboard`: read while a menu is open, for "Paste";
 /// `display_held`: whether the display's machine holds a left press (rule 8); `regions`: the
-/// app's layout, which the shield's hit test and the menus' measure read.
+/// app's layout, which the shield's hit test and the menus' measure read; `presets`: what the
+/// preset list shows (the listing and default the app read when it opened, the loaded preset's
+/// name and whether it is dimmed), which that list's rows and tag read (`menus::presets::Listed`).
 #[must_use]
 pub fn view<'a>(
     menu: ContextMenu,
@@ -1399,13 +1586,22 @@ pub fn view<'a>(
     regions: &'static Regions,
     clipboard: &BandClipboard,
     display_held: bool,
+    presets: super::presets::Listed<'_>,
     shown: Option<crate::param_display::Model>,
 ) -> (Element<'static, Message>, Element<'a, Message>, Passed) {
     let passed = Rc::new(Cell::new(false));
     let look = Passed::new(&passed);
-    let model = menu.current().map(|open| Model {
-        open,
-        rows: items::rows_for(eq, open.target, &clipboard.bands()),
+    let model = menu.current().map(|open| match open.target {
+        Target::Presets => Model {
+            open,
+            rows: presets.rows(),
+            tagged: Some(presets.tagged_row()),
+        },
+        target => Model {
+            open,
+            rows: items::rows_for(eq, target, &clipboard.bands()),
+            tagged: None,
+        },
     });
     let layer = ContextLayer {
         model,
@@ -1490,19 +1686,27 @@ impl Widget<Message, Theme, Renderer> for ContextLayer {
         // Keyed on the rows, the type they are measured in and the lists they are laid out in
         // (`Regions::text`, `Regions::lists`): the same rows under a layer on other regions
         // (another app on the same widget tree) measure again.
+        // The preset list is laid out with the window too ([`Laid::presets`]).
         let (text, lists) = (self.regions.text, &self.regions.lists);
+        let window = limits.max();
         if let Some(m) = &self.model
             && state.laid.as_ref().is_none_or(|(rows, measure, laid)| {
-                *rows != m.rows || *measure != text || !laid.is_in(lists)
+                *rows != m.rows
+                    || *measure != text
+                    || !laid.is_in(lists)
+                    || !laid.is_for(window)
+                    || laid.tagged() != m.tagged
             })
         {
-            let laid = Laid::on(&m.rows, self.regions);
+            let laid = match m.open.target {
+                Target::Presets => Laid::presets(&m.rows, self.regions, window, m.tagged),
+                _ => Laid::on(&m.rows, self.regions),
+            };
             state.laid = Some((m.rows.clone(), text, laid));
             state.measured += 1;
         }
         // A band menu's box, placed in the window the layer fills: fixed for the
         // opening ([`BoxKey`]).
-        let window = limits.max();
         if let Some(m) = &self.model {
             let key = (m.open.serial, window);
             if state.boxed.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -1613,9 +1817,21 @@ impl Widget<Message, Theme, Renderer> for ContextLayer {
         let in_form = matches!(form.pad, ListPad::Wells { .. });
         let open = placed.open_rows();
         type Marks<'m> = &'m [(usize, &'static crate::glyphs::Glyph)];
-        let draw = |f: &mut canvas::Frame, outer, items: &[MenuItem], lit, open, marks: Marks| {
+        // The preset list's `Default` tag (L-10): the tagged item of the box whose items start
+        // at row `start` (`None`: the first column).
+        let columns = menu.laid.columns.as_ref();
+        let tag_in =
+            |start: Option<usize>, len: usize| columns.and_then(|c| c.tagged_item(start, len));
+        // Each box's lit row, open row and tagged row.
+        type Shown = (Option<usize>, Option<usize>, Option<usize>);
+        let draw = |f: &mut canvas::Frame,
+                    outer,
+                    items: &[MenuItem],
+                    (lit, open, tag): Shown,
+                    marks: Marks| {
             if in_form {
-                let (items, tags) = tagged(items);
+                let (items, mut tags) = tagged(items);
+                tags.extend(tag.map(|t| (t, super::presets::DEFAULT_TAG)));
                 let shown = ListState {
                     lit,
                     open,
@@ -1628,18 +1844,33 @@ impl Widget<Message, Theme, Renderer> for ContextLayer {
                 light::draw_box_on(f, form, outer, items, lit.or(open));
             }
         };
+        // The preset list: its first column's lit item, and its further columns, each lit at
+        // the pointed row's place in it.
+        let first_lit = match columns {
+            Some(c) => lit.0.and_then(|row| c.first_item(row)),
+            None => lit.0,
+        };
         let geometry = state.cache.draw(renderer, bounds.size(), |f| {
-            draw(f, place.outer, &menu.laid.items, lit.0, open.0, &[]);
+            let items = &menu.laid.items;
+            let first_tag = tag_in(None, items.len());
+            draw(f, place.outer, items, (first_lit, open.0, first_tag), &[]);
+            let further = columns.map_or(&[][..], |c| &c.further);
+            for (outer, items, start) in further {
+                let lit = lit.0.and_then(|row| row.checked_sub(*start));
+                let lit = lit.filter(|&j| j < items.len());
+                let tag = tag_in(Some(*start), items.len());
+                draw(f, *outer, items, (lit, None, tag), &[]);
+            }
             if let Some((parent, outer)) = place.sub
                 && let Some((items, _)) = menu.laid.sub(parent)
             {
                 let sub = menu.rows.get(parent).and_then(Row::submenu);
-                draw(f, outer, items, lit.1, open.1, &shape_marks(sub));
+                draw(f, outer, items, (lit.1, open.1, None), &shape_marks(sub));
                 if let Some((row, outer)) = placed.third
                     && let Some((items, _)) = menu.laid.deep(parent, row)
                 {
                     let deeper = sub.and_then(|s| s.get(row)).and_then(Row::submenu);
-                    draw(f, outer, items, lit.2, None, &shape_marks(deeper));
+                    draw(f, outer, items, (lit.2, None, None), &shape_marks(deeper));
                 }
             }
         });

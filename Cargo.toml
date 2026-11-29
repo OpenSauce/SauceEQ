@@ -1,28 +1,37 @@
 [workspace]
 members = ["sauceeq-dsp", "sauceeq-ui", "sauceeq-plugin", "xtask"]
-# Vendored third-party crates are path dependencies via [patch.crates-io] below, not
-# members: the fmt/clippy/test gates stay on SauceEQ code.
-exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
 # Framework dependencies are pinned once here so every crate (and xtask) resolves the same
-# versions (nice-plug + nice-plug-iced from crates.io; no git dependencies). Bump them here
-# only.
+# versions (nice-plug + nice-plug-iced from crates.io). Bump them here only.
 [workspace.dependencies]
 nice-plug = "0.4.2"
 nice-plug-iced = { version = "0.5.0", default-features = false }
 nice-plug-xtask = "0.1.1"
 
-# iced_baseview 0.6.0, vendored with a local patch: it repaints on
-# baseview platform damage (first map, show, resize, expose). Every change against the published
-# crate is listed in `vendor/iced_baseview/PATCHES.md`. Drop this once upstream ships the fix.
+# iced_baseview 0.6.0 with two fixes, from the `sauceeq/0.6.0` branch of the OpenSauce fork, pinned
+# to a commit: it repaints on baseview platform damage (first map, show, resize, expose)
+# and draws a new zoom at once. Every change against the published crate is listed in that
+# branch's `PATCHES.md`. To change it: commit on the branch, push, move `rev` here. Drop this
+# once upstream ships both fixes.
 [patch.crates-io]
-iced_baseview = { path = "vendor/iced_baseview" }
+iced_baseview = { git = "https://github.com/OpenSauce/iced_baseview", rev = "5ee98db7c61ac8652eb82666d57dab504ea51531" }
+# nice-plug 0.4.2 with one fix, from the `sauceeq/0.4.2-mono` branch of the OpenSauce fork, pinned
+# to a commit (issue #5): VST3 `setBusArrangements` adapts empty main arrangements to
+# the mono layout, so Ardour 9.10 (which masks its `kMono` request to 0) gets one channel on a
+# mono track. Every change against the published crate is listed in that branch's `PATCHES.md`.
+# All three crates come from the same commit so `Cargo.lock` holds one copy of each (nice-log, a
+# path dependency of nice-plug, follows; nice-plug-iced depends on nice-plug-core directly).
+# To change it: commit on the branch, push, move `rev` here.
+# Drop this once Ardour applies its mono case after the mask, or upstream takes the fallback.
+nice-plug = { git = "https://github.com/OpenSauce/nice-plug", rev = "b3e21fbba1da9649cfbb9b4e07c5da45c53def11" }
+nice-plug-core = { git = "https://github.com/OpenSauce/nice-plug", rev = "b3e21fbba1da9649cfbb9b4e07c5da45c53def11" }
+nice-plug-derive = { git = "https://github.com/OpenSauce/nice-plug", rev = "b3e21fbba1da9649cfbb9b4e07c5da45c53def11" }
 
 # Audio DSP and canvas rendering are unusable at opt-level 0 (same lesson as rustortion).
 # Any performance claim must still come from --release.

@@ -8,11 +8,13 @@
 //! held by the app; [`open`] opens it, [`handle`] / [`away`] turn the field's events into the
 //! value to apply and what follows, [`tab`] opens the next field from the band's values after
 //! that apply, [`stale`] says when it must close untouched. [`layer`] is the widget layer on top
-//! of the app's stack; [`constants`] its size and place. The parameter box and the
+//! of the app's stack; [`constants`] its size and place. [`save`] is the preset save field's
+//! owner, hosted by the same layer. The parameter box and the
 //! dot are further [`Place`]s through the app's one opener.
 
 pub mod constants;
 pub mod layer;
+pub mod save;
 
 #[cfg(test)]
 pub(crate) mod tests;

@@ -97,14 +97,16 @@ use std::time::{Duration, Instant};
 
 use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::dpi::LogicalSize;
+use nice_plug::params::InternalParamMut;
 use nice_plug::prelude::{BoolParam, FloatParam, IntParam, Param};
 use nice_plug_iced::IcedNiceContext;
 use sauceeq_dsp::band::{BandParams, MAX_BANDS, Shape, Slope};
 use sauceeq_dsp::units::q;
 use sauceeq_ui::backend::{
     AbSlots, AnalyzerParam, BandParam, DisplaySwitch, DisplaySwitches, EqSnapshot, OutputParam,
-    ParamBackend, ParamId, ParamValue, PendingSwitch, SetOutcome,
+    ParamBackend, ParamId, ParamValue, PendingSwitch, PresetNamePort, SetOutcome,
 };
+use sauceeq_ui::preset::Preset;
 use sauceeq_ui::settings::SettingsFile;
 use sauceeq_ui::window::{DEFAULT_UI_SIZE, PhysicalSize, Scaling, UiSize, WindowState};
 
@@ -617,6 +619,44 @@ fn canonical<P: Param>(param: &P, plain: P::Plain) -> f32 {
     param.preview_normalized(param.preview_plain(param.preview_normalized(plain)))
 }
 
+/// Sets `params`' sound parameters to `preset`, for a new instance starting from the default
+/// preset: every band slot and the output's gain, Depth, Phase Invert and Auto Gain take the
+/// value a load from the editor would leave in the host ([`canonical`]: clamped to the range,
+/// snapped to the step). Bypass and the UI-only state are not a preset's and stay. Only the
+/// current values change: each parameter's default — what the host is told the default is —
+/// stays the parameter's own, and no parameter has a change callback to fire. Runs at
+/// construction, on the thread that builds the instance (the host's main thread), before the
+/// wrapper exists; never on the audio thread.
+pub(crate) fn start_from(params: &SauceEqParams, preset: &Preset) {
+    let mut snapshot = EqSnapshot::default();
+    preset.apply(&mut snapshot);
+    for p in ParamId::all() {
+        if p == ParamId::Output(OutputParam::Bypass) {
+            continue;
+        }
+        let Some(param) = host_slot(p).and_then(|slot| host_param(params, slot)) else {
+            continue;
+        };
+        match (param, host_plain(p, snapshot.get(p))) {
+            (HostParam::Float(param), Some(Plain::Float(x))) => set_at_start(param, x),
+            (HostParam::Int(param), Some(Plain::Int(i))) => set_at_start(param, i),
+            (HostParam::Bool(param), Some(Plain::Bool(b))) => set_at_start(param, b),
+            _ => {}
+        }
+    }
+}
+
+/// `param`'s current value set to `plain` as the host would store it ([`start_from`]).
+fn set_at_start<P: InternalParamMut>(param: &P, plain: P::Plain) {
+    let plain = param.preview_plain(param.preview_normalized(plain));
+    // SAFETY: nice-plug reserves its setters for the wrapper because a value set behind the
+    // host's back leaves the host out of step. Here no wrapper and no host exists yet: the
+    // parameters are being built for an instance the host has not read a value from. The setter
+    // stores atomics only; there is no smoother to keep in step (`initialize` / `reset` settle
+    // everything derived from the values).
+    let _changed = unsafe { param._internal_set_plain_value(plain) };
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // The guarded data are plain values, consistent after any panic.
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -651,6 +691,26 @@ pub struct PluginBackend {
     solo_written: AtomicU8,
     /// The output meter's peak slots; `None` in tests: no audio, zeros.
     meter: Option<Arc<MeterPeaks>>,
+}
+
+/// The instance's [`PresetNamePort`]: `params.preset_name` alone, never the window's backend, so
+/// a preset save returning after the editor closed sets the session's name from the save
+/// worker's thread while the backend's close-time work (`Drop for PluginBackend`) has already
+/// run on the UI thread. The audio thread never takes `preset_name`. An editor open meanwhile
+/// sees the write as a name changed behind it ([`PluginBackend::poll_host`]; its `preset_seen`
+/// is not touched).
+struct NamePort {
+    params: Arc<SauceEqParams>,
+}
+
+impl PresetNamePort for NamePort {
+    fn preset_name(&self) -> Option<String> {
+        lock(&self.params.preset_name).clone()
+    }
+
+    fn set_preset_name(&self, name: Option<&str>) {
+        *lock(&self.params.preset_name) = name.map(str::to_owned);
+    }
 }
 
 impl PluginBackend {
@@ -1084,6 +1144,12 @@ impl ParamBackend for PluginBackend {
         let name = name.map(str::to_owned);
         lock(&self.preset_seen).clone_from(&name);
         *lock(&self.params.preset_name) = name;
+    }
+
+    fn preset_name_port(&self) -> Arc<dyn PresetNamePort> {
+        Arc::new(NamePort {
+            params: Arc::clone(&self.params),
+        })
     }
 
     fn display_switches(&self) -> DisplaySwitches {
@@ -1919,6 +1985,42 @@ mod tests {
         );
         drop(third);
         assert_eq!(params.solo.load(Ordering::Relaxed), 0);
+    }
+
+    // The preset save worker's name handle (the save off the UI thread) keeps only the instance's params:
+    // the window's backend, dropped while a save is in flight, does its close-time work at once
+    // (its held solo released); the port then sets the session's name, which the next editor's
+    // backend starts from, and an editor open meanwhile sees as a name changed behind it.
+    #[test]
+    fn the_preset_name_port_outlives_the_window_backend() {
+        let params = Arc::new(SauceEqParams::default());
+        let open = |params: &Arc<SauceEqParams>| {
+            PluginBackend::new(
+                params.clone(),
+                GuiContext::new(Arc::new(Recorder::default())),
+            )
+        };
+        let window = open(&params);
+        window.set_preset_name(Some("Low"));
+        solo(&window, 4, true);
+        let port = window.preset_name_port();
+        let other = open(&params);
+        drop(window);
+        assert_eq!(
+            params.solo.load(Ordering::Relaxed),
+            0,
+            "solo released at the close"
+        );
+        assert_eq!(port.preset_name().as_deref(), Some("Low"));
+        port.set_preset_name(Some("Low 2"));
+        assert_eq!(lock(&params.preset_name).as_deref(), Some("Low 2"));
+        assert!(other.poll_host(), "an open editor sees the name change");
+        assert_eq!(other.preset_name().as_deref(), Some("Low 2"));
+        assert_eq!(
+            open(&params).preset_name().as_deref(),
+            Some("Low 2"),
+            "the next editor"
+        );
     }
 
     // A project saved before Solo left the UI map holds `band_solo_<n>`

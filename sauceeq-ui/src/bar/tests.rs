@@ -235,12 +235,13 @@ pub(crate) mod fix_bar_press {
     /// Inclusive first and last column.
     type Cols = (f32, f32);
     #[rustfmt::skip] // One row per item, like table B1; rustfmt would split each row.
-    const BLOCKS: [(Content, Cols, Cols); 12] = [
+    const BLOCKS: [(Content, Cols, Cols); 13] = [
         (Content::Icon(Icon::Undo), (128.0, 151.0), (128.0, 151.0)),
         (Content::Icon(Icon::Redo), (156.0, 179.0), (156.0, 179.0)),
         (Content::Icon(Icon::Previous), (372.0, 393.0), (200.0, 221.0)),
         (Content::PresetName, (394.0, 573.0), (222.0, 306.0)),
         (Content::Icon(Icon::Next), (574.0, 595.0), (307.0, 328.0)),
+        (Content::Text("Save"), (602.0, 643.0), (335.0, 376.0)),
         (Content::AB, (658.0, 703.0), (391.0, 436.0)),
         (Content::Text("Copy"), (708.0, 749.0), (441.0, 482.0)),
         (Content::Text("Pre+Post"), (860.0, 947.0), (593.0, 680.0)),
@@ -277,6 +278,7 @@ pub(crate) mod fix_bar_press {
             Content::Text("Copy") => Some(BarButton::Copy),
             Content::Text("Pre+Post") => Some(BarButton::Analyzer),
             Content::Icon(Icon::Bypass) => Some(BarButton::Bypass),
+            Content::Text("Save") => Some(BarButton::Save),
             _ => None,
         }
     }
@@ -400,5 +402,64 @@ pub(crate) mod fix_bar_press {
             grip.hit_rect(WINDOWS[0]),
             cols_rows((1167.0, 1183.0), (692.0, 708.0))
         );
+    }
+}
+
+use super::{BarLook, Sources};
+use crate::backend::{AnalyzerParam, ParamId, ParamValue};
+
+/// The analyzer value's text for each state of the two sources: the sources on joined by `+`,
+/// "Off" with none; the bars start at Pre+Post (both on, the analyzer's default).
+#[test]
+fn the_analyzer_text_names_the_sources_on() {
+    let cases = [
+        (true, true, "Pre+Post"),
+        (true, false, "Pre"),
+        (false, true, "Post"),
+        (false, false, "Off"),
+    ];
+    for (pre, post, want) in cases {
+        assert_eq!(Sources { pre, post }.text(), want, "pre {pre} post {post}");
+    }
+    assert_eq!(BarLook::default().sources.text(), "Pre+Post");
+}
+
+/// The bar's analyzer text follows the pre / post switches the spectrum drawing reads, also when
+/// the host changes them: the drawn bar shows that state's text and none of the other three.
+#[test]
+fn the_drawn_analyzer_text_follows_the_host_switches() {
+    let size = Size::new(1187.0, 712.0);
+    let mock = Arc::new(MockBackend::default());
+    let mut app = SauceApp::new(mock.clone());
+    app.update(crate::app::Message::Resized(size));
+    let all = ["Pre+Post", "Pre", "Post", "Off"];
+    let cases = [
+        (false, true, "Post"),
+        (false, false, "Off"),
+        (true, false, "Pre"),
+        (true, true, "Pre+Post"),
+    ];
+    for (pre, post, want) in cases {
+        mock.host_set(ParamId::Analyzer(AnalyzerParam::Pre), ParamValue::Bool(pre));
+        mock.host_set(
+            ParamId::Analyzer(AnalyzerParam::Post),
+            ParamValue::Bool(post),
+        );
+        app.update(crate::app::Message::HostChanged);
+        let settings = &app.state().snapshot.analyzer;
+        assert_eq!(
+            (settings.pre, settings.post),
+            (pre, post),
+            "the spectrum's switches"
+        );
+        assert_eq!(app.bar_look().sources.text(), want);
+        let drawn = super::draw::drawn_texts::capture(|| {
+            let _ = render_app(&app, size);
+        });
+        let shown: Vec<&str> = (drawn.iter())
+            .map(|d| d.content.as_str())
+            .filter(|t| all.contains(t))
+            .collect();
+        assert_eq!(shown, [want], "pre {pre} post {post}");
     }
 }

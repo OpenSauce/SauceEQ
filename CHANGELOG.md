@@ -6,6 +6,37 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+No dead ends: every control that shows does something.
+
+### Added
+
+- **Presets:** a list on the preset name with the built-in Flat and your saved presets; Save,
+  Save as and Set as default. A new instance starts from your default preset, tagged Default in
+  the list. A name that cannot be used, or a file that will not save or load, is explained in a
+  short message.
+- **About:** the `?` menu's About SauceEQ shows the version, the licence and a link to the
+  project.
+
+### Changed
+
+- Brickwall is no longer offered until its own filter is built. A low or high cut that a 0.1.0
+  session saved at Brickwall reloads as a 96 dB/oct cut and reads 96 dB/oct.
+
+### Fixed
+
+- The bar's analyzer label names what the analyzer shows; it always read Pre+Post.
+- With a flat EQ the analyzer no longer shows a false fill at the low end.
+- On a mono track in Ardour the VST3 runs as mono: one channel in, one out, one meter track.
+- Saving a preset no longer makes the display stutter.
+
+### Known gaps
+
+- No help hints on the controls yet.
+- The analyzer runs at its default speed, resolution, tilt and range; these can't be changed yet.
+- Not all of the output panel's controls work yet.
+
 ## [0.1.0] - 2026-11-29
 
 The first public build.

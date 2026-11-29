@@ -70,8 +70,7 @@ pub fn next_shape(shape: Shape) -> Shape {
 
 /// One fixed slope steeper ([`Slope::next_fixed`]); from the steepest entry (the step leaves
 /// the shown slope as it is), the shallowest entry of `shape.fixed_slopes()` above 0 dB/oct.
-// The cut wrap Brickwall → 6 VERIFIED; other shapes' lists
-// INFERRED.
+// The cut wrap from the list's top to 6 (96 → 6 until the cuts' Brickwall row returns).
 #[must_use]
 pub fn steeper_slope(shape: Shape, slope: Slope) -> Slope {
     let next = slope.next_fixed(shape, SlopeStep::Steeper);
@@ -118,9 +117,9 @@ pub(crate) mod tests {
     use super::*;
     pub(crate) const DB: fn(f32) -> Slope = Slope::DbPerOct;
 
-    /// Rule 3 ends per shape (the cut list VERIFIED, the others INFERRED): from the
-    /// steepest entry to the shallowest above 0 dB/oct; 0 dB/oct steps to 6; a fractional slope
-    /// shown "96" steps on.
+    /// Rule 3 ends per shape: from the steepest entry (96 dB/oct on every list until the cuts'
+    /// Brickwall exists) to the shallowest above 0 dB/oct; 0 dB/oct steps to 6; a fractional
+    /// slope shown "96" wraps as 96 does.
     #[test]
     fn steeper_slope_wraps_at_each_shapes_end() {
         let cases = [
@@ -130,9 +129,9 @@ pub(crate) mod tests {
             (AllPass, DB(96.0), DB(6.0)),
             (BandPass, DB(96.0), DB(6.0)),
             (BandPass, DB(0.0), DB(6.0)),
-            (LowCut, Slope::Brickwall, DB(6.0)),
+            (LowCut, DB(96.0), DB(6.0)),
             (HighCut, DB(0.0), DB(6.0)),
-            (HighCut, DB(95.96), Slope::Brickwall),
+            (HighCut, DB(95.96), DB(6.0)),
             (Bell, DB(14.3), DB(18.0)),
         ];
         for (shape, from, want) in cases {

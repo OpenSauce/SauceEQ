@@ -34,7 +34,8 @@ pub fn of(eq: &EqState, target: Target, command: Command, clipboard: &[BandParam
         Target::Band(band) if !eq.is_used(band) => Vec::new(),
         // The Help menu's switches and the window size lists' choices are the app's (`SauceApp`):
         // no parameter, no undo state.
-        Target::Help(_) | Target::WindowSize(_) => Vec::new(),
+        // The preset list's rows load or save through the app's paths (`SauceApp`).
+        Target::Help(_) | Target::WindowSize(_) | Target::Presets => Vec::new(),
         // INFERRED (the band-menu Paste is unmeasured): the
         // band menu's Paste is the background menu's (it neither replaces nor moves the band).
         _ if command == Command::Paste => paste(eq, clipboard),

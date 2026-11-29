@@ -212,6 +212,40 @@ fn words_help_menu_texts() {
     }
 }
 
+// The about view's texts (the version, licence, fonts and link rows) and the Help menu's row,
+// letter for letter; each line in the face and size it is drawn in (`--fs-bar` / `--fw-bar`): the fonts line
+// 263.63 and `MIT License` 66.44 (by advance sums), the link within the 270 column (about
+// 190).
+#[test]
+fn words_about_texts() {
+    use crate::about;
+    use crate::bar::draw::{TEXT_FACE, TEXT_PX};
+    assert_eq!(help::ABOUT, "About SauceEQ", "the Help menu's about row");
+    assert_eq!(
+        about::VERSION,
+        env!("CARGO_PKG_VERSION"),
+        "the version: the workspace's"
+    );
+    assert_eq!(about::LICENCE, "MIT License", "the licence row");
+    assert_eq!(
+        about::FONTS,
+        "Nunito and Fredoka: SIL Open Font License 1.1",
+        "the fonts row"
+    );
+    assert_eq!(about::LINK, "github.com/OpenSauce/SauceEQ", "the link row");
+    theme::load_fonts();
+    let line = |text| advance(text, TEXT_FACE, TEXT_PX);
+    let (fonts, licence, link) = (line(about::FONTS), line(about::LICENCE), line(about::LINK));
+    println!("about: fonts {fonts:.3}, licence {licence:.3}, link {link:.3}");
+    assert!((fonts - 263.63).abs() <= 0.05, "fonts line {fonts}");
+    assert!((licence - 66.44).abs() <= 0.05, "licence line {licence}");
+    assert!(link + 6.0 <= 270.0, "the link in the column: {link}");
+    let rows = help::rows(DisplaySwitches::default(), Some(&Lists::fresh()));
+    let last = rows.last().expect("rows");
+    assert_eq!(last.label(), Some("About SauceEQ"));
+    assert_eq!(command_of(last), Some(Command::About));
+}
+
 // Every new text fits its place's room whole. The test pins the inequalities and the
 // menus' rooms on the product (re-stated by the list form); the measured values are printed.
 #[test]
@@ -376,6 +410,131 @@ fn words_new_texts_follow_the_voice() {
                 .any(|w| w[0].is_uppercase() && w[1].is_uppercase());
             assert!(!capitals, "{kind} {text:?}: two capitals in a row");
             assert!(chars.len() <= most, "{kind} {text:?}: over {most}");
+        }
+    }
+}
+
+/// L-8 (the failure message's texts 1 … 15 and the fallback): each case maps to its text letter for letter;
+/// every text is ≤ 68 characters, ends with one full stop, holds no "!", "…", "you" or "please";
+/// every block (the text's width + 41, `bar::message::size_of`) fits L-2's place at 920 × 384,
+/// with and without the analyzer drawer: inside the window, under the name, clear of the drawer.
+#[test]
+fn ds_v02_l8_words() {
+    use crate::bar::message::{Failure, Greyed, size_of, under_name};
+    use crate::hoverpanel::Which;
+    use crate::preset::PresetError as E;
+    use crate::preset::store::NameRule as R;
+    theme::load_fonts();
+    let table: [(Failure, &str); 16] = [
+        (
+            Failure::Refused(Some(R::Empty)),
+            "Not saved. The name is empty.",
+        ),
+        (
+            Failure::Refused(Some(R::TooManyChars)),
+            "Not saved. A name has 64 characters at most.",
+        ),
+        (
+            Failure::Refused(Some(R::TooManyBytes)),
+            "Not saved. The name is too long for a file.",
+        ),
+        (
+            Failure::Refused(Some(R::ReservedChar)),
+            "Not saved. No / \\ : * ? \" < > | in a name.",
+        ),
+        (
+            Failure::Refused(Some(R::ControlChar)),
+            "Not saved. No control characters in a name.",
+        ),
+        (
+            Failure::Refused(Some(R::LeadingDot)),
+            "Not saved. A name cannot start with a full stop.",
+        ),
+        (
+            Failure::Refused(Some(R::TrailingDot)),
+            "Not saved. A name cannot end with a full stop.",
+        ),
+        (
+            Failure::Refused(Some(R::Flat)),
+            "Not saved. Flat is the built-in preset\u{2019}s name.",
+        ),
+        (
+            Failure::Refused(Some(R::DeviceName)),
+            "Not saved. Windows keeps this name for itself.",
+        ),
+        (
+            Failure::SaveFailed,
+            "Not saved. The preset folder cannot be written to.",
+        ),
+        (
+            Failure::LoadFailed,
+            "Not loaded. The preset\u{2019}s file is gone or unreadable.",
+        ),
+        (
+            Failure::Greyed(Greyed::Format),
+            "Cannot load. A format this version does not read.",
+        ),
+        (
+            Failure::Greyed(Greyed::NotPreset),
+            "Cannot load. The file is not a readable preset.",
+        ),
+        (
+            Failure::Greyed(Greyed::TooLarge),
+            "Cannot load. The file is too large for a preset.",
+        ),
+        (
+            Failure::DefaultFailed,
+            "Not set as default. The preset folder cannot be written to.",
+        ),
+        (
+            Failure::Refused(None),
+            "Not saved. The name is not allowed.",
+        ),
+    ];
+    // What the store reports maps to its case: the P-31 rule a name broke, a greyed file's error.
+    assert_eq!(Failure::refused("Drums / room"), table[3].0);
+    assert_eq!(Failure::refused(".x"), table[5].0);
+    assert_eq!(Failure::refused("flat"), table[7].0);
+    assert_eq!(Failure::refused("CON"), table[8].0);
+    assert_eq!(Failure::refused("  "), table[0].0);
+    assert_eq!(Failure::greyed(&E::Format(0)), table[11].0);
+    assert_eq!(Failure::greyed(&E::Format(2)), table[11].0);
+    assert_eq!(Failure::greyed(&E::Parse("x".to_owned())), table[12].0);
+    assert_eq!(Failure::greyed(&E::TooLarge), table[13].0);
+
+    let small = Size::new(920.0, 384.0);
+    let regions = &Regions::PRODUCT;
+    let drawer = crate::hoverpanel::layer::panel_rect(Which::Analyzer, regions, small);
+    for (failure, want) in table {
+        let text = failure.text();
+        assert_eq!(text, want, "{failure:?}");
+        let chars = text.chars().count();
+        assert!(chars <= 68, "{text:?}: {chars} characters");
+        assert!(
+            text.ends_with('.') && !text.ends_with(".."),
+            "{text:?}: one full stop"
+        );
+        let lower = text.to_lowercase();
+        for banned in ["!", "\u{2026}", "please"] {
+            assert!(!lower.contains(banned), "{text:?}: {banned:?}");
+        }
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric() && c != '\u{2019}')
+            .collect();
+        assert!(!words.contains(&"you"), "{text:?}: \"you\"");
+        let size = size_of(text);
+        assert!(size.width <= 371.0, "{text:?}: block {}", size.width);
+        for drawers in [&[][..], &[drawer][..]] {
+            let b = under_name(regions, small, size, drawers).expect("the name");
+            assert!(
+                b.x >= 4.0 && b.x + b.width <= small.width - 4.0,
+                "{text:?}: {b:?}"
+            );
+            assert!(b.y > 22.0, "{text:?}");
+            assert!(
+                drawers.iter().all(|d| b.x + b.width <= d.x - 4.0),
+                "{text:?}"
+            );
         }
     }
 }

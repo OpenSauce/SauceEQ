@@ -42,6 +42,7 @@
 
 pub mod context;
 pub mod help;
+pub mod presets;
 pub mod range;
 pub mod shape;
 pub mod slope;

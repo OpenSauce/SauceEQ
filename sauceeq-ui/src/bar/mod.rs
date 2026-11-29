@@ -7,7 +7,8 @@
 //!
 //! Live controls: a left press and release on the
 //! same lit arrow publishes `Message::Undo` / `Message::Redo`, on "‹" / "›" `Message::PreviousPreset` /
-//! `Message::NextPreset`, on "A/B" `Message::SwitchSlot`, on a lit "Copy" `Message::CopySlot`, on
+//! `Message::NextPreset`, on `Save` `Message::SavePreset`, on "A/B" `Message::SwitchSlot`, on a lit
+//! "Copy" `Message::CopySlot`, on
 //! the Bypass icon `Message::Output` with
 //! [`OutputEvent::ToggleBypass`] ([`on_mouse`]); a left press with Ctrl held on the output-gain
 //! text is [`OutputEvent::Reset`]; a vertical drag on that text is the
@@ -16,10 +17,11 @@
 //! wherever that lands (or on a new left press, its release lost). A left press on "Help" opens
 //! the Help menu on the press (`Message::OpenHelp`); a left press on the resize
 //! grip opens the window size list on the press (`Message::OpenWindowSize`;
-//! `crate::menus::window_size`). A click on the analyzer
+//! `crate::menus::window_size`); a left press on the preset name opens the preset list on the
+//! press (`Message::OpenPresets`; `crate::menus::presets`), a right press there does nothing. A click on the analyzer
 //! value ([`BarButton::Analyzer`]) or on the output value (see [`on_mouse`]) opens or closes its
 //! panel (`Message::HoverPanel`). Every other item stays inert
-//! until it is built (menus; the preset name's menu). A left or right
+//! until it is built. A left or right
 //! press on an item (or anywhere in the bottom strip band) is captured so it never reaches the
 //! display: it never creates a band and never grabs a node drawn under the bar. The release of a
 //! captured press is captured too, so the display's button count stays balanced (a left drag on
@@ -58,6 +60,9 @@ pub mod draw;
 pub mod highlight;
 pub mod hint;
 pub mod layout;
+pub mod message;
+#[cfg(test)]
+mod message_product_tests;
 pub mod output;
 
 #[cfg(test)]
@@ -73,6 +78,7 @@ use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme, keyboard, m
 use crate::app::Message;
 use crate::backend::SlotLetter;
 use crate::hoverpanel::{self, Which};
+use crate::menus::presets::has_list;
 use crate::menus::window_size::{self, Opener};
 use crate::regions::Regions;
 use crate::theme::Mode;
@@ -132,6 +138,9 @@ pub struct Routed {
     pub help: bool,
     /// The event is a captured left press on the resize grip: the window size list opens.
     pub grip: bool,
+    /// The event is a captured left press on the preset name, on a layout with the preset list
+    /// (`menus::presets::has_list`): the list opens.
+    pub presets: bool,
     /// The event completes a click on the output value: the output panel's toggle.
     pub output_click: bool,
 }
@@ -174,12 +183,16 @@ pub fn route(
 /// release.
 ///
 /// **Click:** a captured left press on the light / dark button ([`BarButton::LightDark`]), Undo,
-/// Redo, "A/B", "Copy", Bypass, "‹", "›" or the analyzer value ([`BarButton::Analyzer`];
+/// Redo, "A/B", "Copy", Bypass, "‹", "›", `Save` or the analyzer value ([`BarButton::Analyzer`];
 /// [`layout::button_at`]) whose release lands on the same item. A release elsewhere, or a press that began elsewhere, clicks nothing. Whether the
 /// item is lit is the caller's check. The output value's click is its own (below).
 ///
 /// **Help:** a captured left press on "Help" ([`layout::on_help`]) opens the Help menu, on the
 /// press; its release clicks nothing.
+///
+/// **Preset name** (P-1): a captured left press on the preset name ([`layout::on_preset_name`])
+/// on a layout with the preset list (`menus::presets::has_list`) opens that list, on the press;
+/// its release clicks nothing. A right press there is captured and does nothing.
 ///
 /// **Grip** (trace T9): a left press on the resize grip
 /// ([`window_size::on_grip`]: the product's 21 × 22 corner zone, the reference's resize icon) is
@@ -251,6 +264,7 @@ pub fn on_mouse(
     };
     let mut help = false;
     let mut grip = false;
+    let mut presets = false;
     let mut output_click = false;
     let click = match *event {
         ButtonPressed(button) if left(button) => {
@@ -263,6 +277,9 @@ pub fn on_mouse(
             // Pointer traces: the size list is open during
             // the hold on the grip, before any release.
             grip = capture && inside.is_some_and(|p| window_size::on_grip(regions, window, p));
+            // P-1: the preset list opens on the press, as `?`'s menu does.
+            let name = |p| layout::on_preset_name(regions, window, p, held.name_width);
+            presets = capture && has_list(regions) && inside.is_some_and(name);
             let on_gain = inside.filter(|&p| capture && layout::on_output_gain(regions, window, p));
             // Ctrl+click resets the output gain (user hands-on 2026-11-13). The
             // Depth text ("100%") takes no input yet: its reset is the output panel task's.
@@ -294,6 +311,7 @@ pub fn on_mouse(
         output,
         help,
         grip,
+        presets,
         output_click,
     }
 }
@@ -310,6 +328,7 @@ pub(crate) fn message(button: BarButton) -> Message {
         BarButton::Next => Message::NextPreset,
         BarButton::Analyzer => panel_click(Which::Analyzer),
         BarButton::LightDark => Message::FlipMode,
+        BarButton::Save => Message::SavePreset,
     }
 }
 
@@ -317,6 +336,49 @@ pub(crate) fn message(button: BarButton) -> Message {
 fn panel_click(which: Which) -> Message {
     let at = Instant::now();
     Message::HoverPanel(hoverpanel::Event::Click { which, at })
+}
+
+/// The analyzer's two sources, as the spectrum drawing reads them (the snapshot's Pre / Post
+/// switches): the analyzer value names the ones on. The default is both on, the analyzer's own
+/// default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sources {
+    /// The pre-EQ spectrum is on.
+    pub pre: bool,
+    /// The post-EQ spectrum is on.
+    pub post: bool,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Sources {
+            pre: true,
+            post: true,
+        }
+    }
+}
+
+impl Sources {
+    /// The sources `settings` has on.
+    #[must_use]
+    pub fn of(settings: &crate::backend::AnalyzerSettings) -> Self {
+        Sources {
+            pre: settings.pre,
+            post: settings.post,
+        }
+    }
+
+    /// The analyzer value's text: the sources on joined by `+` ([`layout::ANALYZER_PRE_POST`],
+    /// [`layout::ANALYZER_PRE`], [`layout::ANALYZER_POST`]), [`layout::ANALYZER_OFF`] with none.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match (self.pre, self.post) {
+            (true, true) => layout::ANALYZER_PRE_POST,
+            (true, false) => layout::ANALYZER_PRE,
+            (false, true) => layout::ANALYZER_POST,
+            (false, false) => layout::ANALYZER_OFF,
+        }
+    }
 }
 
 /// What the bars show open and on besides [`BarState`], read by the
@@ -330,6 +392,8 @@ pub struct BarLook {
     pub panel: Option<Which>,
     /// The analyzer's freeze is on.
     pub freeze: bool,
+    /// The analyzer's sources on: the analyzer value's text ([`Sources::text`]).
+    pub sources: Sources,
     /// A layer is open that consumes a press outside it — a band panel's shape or slope menu
     /// (`menus::view`, its dark routing) or the typed-entry field: no item lights under it
     /// ([`highlight::LIGHT_UNDER_COVER`]). The layers whose outside press goes on (the hover
@@ -338,6 +402,10 @@ pub struct BarLook {
     /// The grip's own size list is open (`Target::WindowSize`, never the `?` path's size list,
     /// ): the grip drawn open.
     pub grip_open: bool,
+    /// The preset save field is open: `Save` drawn open, whichever action opened it.
+    pub save_open: bool,
+    /// The preset list is open: the preset name drawn open (P-11).
+    pub presets_open: bool,
     /// The hover readout's plate (canvas px) while it reaches the grip's rectangle: the grip
     /// leaves it out, so the plate lies over the grip.
     pub plate: Option<Rectangle>,
@@ -426,8 +494,10 @@ pub struct BarsState {
     /// (`Surface::mode` is the app's mode, the palette the one the draw reads).
     drawn: RefCell<Option<Drawn>>,
     held: Held,
-    /// The preset name last measured and its drawn width ([`draw::preset_name_width`]).
-    name_width: Option<(Arc<str>, f32)>,
+    /// The preset name last measured, the room n it was cut to then
+    /// ([`layout::preset_name_room`]) and its drawn width ([`draw::preset_name_width`]): measured
+    /// again for another name or another n (n follows W between 920 and 1014).
+    name_width: Option<(Arc<str>, f32, f32)>,
     /// The item a captured left press began on ([`press_at`]), until its release; through a
     /// leave only while the output drag is held.
     press: Option<Content>,
@@ -549,15 +619,15 @@ impl Bars {
     /// The press `state` shows: its press while the pointer lies in that item's press
     /// area ([`press_at`]; the output button also while its drag is held, wherever the pointer
     /// goes) and the item is lit (a dim item is drawn dim); the grip ([`GRIP`]) while
-    /// its press is held and the pointer lies in its corner zone. The preset name
-    /// takes a press but is never shown pressed here (its look is the preset list's task).
+    /// its press is held and the pointer lies in its corner zone. The preset name takes b2's rule
+    /// as every item; its list's open shade is [`BarLook::presets_open`].
     fn shown(&self, state: &BarsState, window: Size) -> Option<Content> {
         if state.grip_down {
             let on = |p| window_size::on_grip(self.3, window, p);
             return state.cursor.is_some_and(on).then_some(GRIP);
         }
         let press = state.press?;
-        let never = matches!(press, Content::PresetName | Content::Icon(Icon::Resize));
+        let never = matches!(press, Content::Icon(Icon::Resize));
         let item = self
             .3
             .bar
@@ -635,7 +705,7 @@ impl Bars {
         if window_size::on_grip(self.3, window, p) {
             return Some(GRIP);
         }
-        let width = state.name_width.as_ref().map_or(0.0, |(_, w)| *w);
+        let width = state.name_width.as_ref().map_or(0.0, |(_, _, w)| *w);
         match press_at(self.3, window, p, width)? {
             Content::Logo | Content::Icon(Icon::Resize) => None,
             Content::Readout(_) => Some(OUTPUT_BUTTON),
@@ -732,16 +802,22 @@ impl canvas::Program<Message> for Bars {
         };
         let at = cursor.position_from(bounds.position());
         let size = bounds.size();
-        // Measured once per name, on the first mouse event after a change (the
+        // Measured once per name and room n, on the first mouse event after a change (the
         // pointer's item needs it); a press takes the width as before.
         let name = &self.2;
-        let kept = |m: &Arc<str>| Arc::ptr_eq(m, name);
+        let (left, right) = layout::preset_name_room(self.3, size);
+        let room = right - left;
+        let kept = |m: &Arc<str>, n: f32| Arc::ptr_eq(m, name) && n == room;
         let width = match &state.name_width {
-            Some((measured, w)) if kept(measured) || measured == name => *w,
+            Some((measured, n, w)) if *n == room && (kept(measured, *n) || measured == name) => *w,
             _ => draw::preset_name_width(name, self.3, size),
         };
-        if !state.name_width.as_ref().is_some_and(|(m, _)| kept(m)) {
-            state.name_width = Some((Arc::clone(name), width));
+        if !state
+            .name_width
+            .as_ref()
+            .is_some_and(|(m, n, _)| kept(m, *n))
+        {
+            state.name_width = Some((Arc::clone(name), room, width));
         }
         if matches!(event, mouse::Event::ButtonPressed(_)) {
             state.held.name_width = width;
@@ -770,12 +846,13 @@ impl canvas::Program<Message> for Bars {
         // the Help menu (that press opens nothing), so no host gesture is left open.
         let help = routed.help.then_some(Message::OpenHelp);
         let grip = routed.grip.then_some(Message::OpenWindowSize(Opener::Grip));
+        let presets = routed.presets.then_some(Message::OpenPresets);
         let output = routed.output.map(Message::Output);
         // Only on a release with no drag ended, so it never displaces a `DragEnd`.
         let panel = routed.output_click.then(|| panel_click(Which::Output));
         // A published message brings its own redraw (the shell's), whose frame carries the
         // highlights' next request (a canvas `Action` cannot publish and request together).
-        let Some(message) = click.or(output).or(help).or(grip).or(panel) else {
+        let Some(message) = click.or(output).or(help).or(grip).or(presets).or(panel) else {
             return ask(routed.capture, redraw, state.clock.wake());
         };
         let action = Action::publish(message);
@@ -834,4 +911,41 @@ pub fn view(
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod name_width_tests {
+    use super::*;
+
+    /// The name's measured width is keyed on the name and the room n, so after a
+    /// resize between W 920 and 1014 (n 85 … 179) the next mouse event measures the same name
+    /// again: the long name's width follows n both ways.
+    #[test]
+    fn q_f6_the_name_width_follows_the_room_after_a_resize() {
+        crate::theme::load_fonts();
+        let long = "Mastering chain for the long evening session";
+        let b = Bars(
+            BarState::default(),
+            Output::default(),
+            Arc::from(long),
+            &Regions::PRODUCT,
+            BarLook::default(),
+            Surface::default(),
+        );
+        let mut state = BarsState::default();
+        let mut widths = Vec::new();
+        for w in [1014.0, 920.0, 1014.0] {
+            let win = Size::new(w, 600.0);
+            let at = Point::new(10.0, 300.0);
+            let e = canvas::Event::Mouse(mouse::Event::CursorMoved { position: at });
+            let bounds = Rectangle::with_size(win);
+            let cursor = mouse::Cursor::Available(at);
+            let _ = canvas::Program::<Message>::update(&b, &mut state, &e, bounds, cursor);
+            let want = draw::preset_name_width(long, &Regions::PRODUCT, win);
+            let got = state.name_width.as_ref().map(|(_, _, width)| *width);
+            assert_eq!(got, Some(want), "at {w}");
+            widths.push(want);
+        }
+        assert!(widths[1] < widths[0], "cut at 85 against 179: {widths:?}");
+    }
 }

@@ -79,31 +79,49 @@ pub const fn release_tau_of(speed: AnalyzerSpeed) -> f32 {
 
 /// A single-consumer queue of mono samples filled by the audio thread.
 pub trait SampleSource {
-    /// Hands every sample currently queued to `sink`, oldest first, possibly
-    /// in several slices, and returns how many were handed over. Must not
-    /// block; an empty queue returns 0 without calling `sink`.
-    fn drain(&mut self, sink: &mut dyn FnMut(&[f32])) -> usize;
+    /// Samples currently queued. Must not block; the count only grows until the next drain
+    /// (the producer keeps pushing).
+    fn queued(&self) -> usize;
+
+    /// Hands at most `max` of the queued samples to `sink`, oldest first, possibly in several
+    /// slices, and returns how many were handed over; the rest stay queued. Must not block; an
+    /// empty queue (or `max` 0) returns 0 without calling `sink`.
+    fn drain_at_most(&mut self, max: usize, sink: &mut dyn FnMut(&[f32])) -> usize;
+
+    /// Hands every sample currently queued to `sink` ([`Self::drain_at_most`] without a limit).
+    fn drain(&mut self, sink: &mut dyn FnMut(&[f32])) -> usize {
+        self.drain_at_most(usize::MAX, sink)
+    }
 }
 
 /// A type-erased source the app owns; `Send` because the plugin's iced program must be.
 pub type BoxedSource = Box<dyn SampleSource + Send>;
 
 impl<S: SampleSource + ?Sized> SampleSource for Box<S> {
-    fn drain(&mut self, sink: &mut dyn FnMut(&[f32])) -> usize {
-        (**self).drain(sink)
+    fn queued(&self) -> usize {
+        (**self).queued()
+    }
+
+    fn drain_at_most(&mut self, max: usize, sink: &mut dyn FnMut(&[f32])) -> usize {
+        (**self).drain_at_most(max, sink)
     }
 }
 
 /// A one-shot queue: everything in the `Vec` is handed over on the next drain (the scenes'
 /// fixed signal; tests). `clear` keeps the capacity, so refilling does not reallocate.
 impl SampleSource for Vec<f32> {
-    fn drain(&mut self, sink: &mut dyn FnMut(&[f32])) -> usize {
-        if self.is_empty() {
+    fn queued(&self) -> usize {
+        self.len()
+    }
+
+    fn drain_at_most(&mut self, max: usize, sink: &mut dyn FnMut(&[f32])) -> usize {
+        let n = self.len().min(max);
+        if n == 0 {
             return 0;
         }
-        sink(self);
-        let n = self.len();
-        self.clear();
+        sink(&self[..n]);
+        // Moves the rest to the front in place; no allocation.
+        Vec::drain(self, ..n);
         n
     }
 }
@@ -131,10 +149,14 @@ impl SharedSource {
 
 #[cfg(test)]
 impl SampleSource for SharedSource {
-    fn drain(&mut self, sink: &mut dyn FnMut(&[f32])) -> usize {
+    fn queued(&self) -> usize {
+        self.0.lock().map_or(0, |queue| queue.len())
+    }
+
+    fn drain_at_most(&mut self, max: usize, sink: &mut dyn FnMut(&[f32])) -> usize {
         self.0
             .lock()
-            .map_or(0, |mut queue| SampleSource::drain(&mut *queue, sink))
+            .map_or(0, |mut queue| queue.drain_at_most(max, sink))
     }
 }
 
@@ -297,17 +319,26 @@ impl<S: SampleSource> AnalyzerView<S> {
     /// changed while drawn, or its last drawn bins fell below the canvas bottom.
     /// Changes nobody sees (zeros, a release under the bottom) return `false`. Does not
     /// allocate.
+    ///
+    /// Both analyzers take the **same number** of samples per tick, the count both sources hold
+    /// when the tick starts; the rest waits for the next tick. The audio thread keeps pushing
+    /// while the pre side is drained and analysed, so draining each source to empty would hand
+    /// the post analyzer a block the pre analyzer only gets a tick later: its analysis steps would
+    /// land one tick apart and two identical signals would draw different spectra (an added or
+    /// cut fill with a flat EQ, issue #4). With equal counts, identical samples give
+    /// bit-identical bins.
     pub fn tick(&mut self, dt: f32) -> bool {
         let started = Instant::now();
 
         let mut peak = 0.0f32;
+        let both = self.pre_source.queued().min(self.post_source.queued());
         let pre = &mut self.pre;
-        let drained_pre = self.pre_source.drain(&mut |samples| {
+        let drained_pre = self.pre_source.drain_at_most(both, &mut |samples| {
             peak = samples.iter().fold(peak, |m, x| m.max(x.abs()));
             pre.push(samples);
         });
         let post = &mut self.post;
-        let drained_post = self.post_source.drain(&mut |samples| {
+        let drained_post = self.post_source.drain_at_most(both, &mut |samples| {
             peak = samples.iter().fold(peak, |m, x| m.max(x.abs()));
             post.push(samples);
         });
@@ -475,6 +506,9 @@ impl<S: SampleSource> AnalyzerView<S> {
         Some(report)
     }
 }
+
+#[cfg(test)]
+mod fill_tests;
 
 #[cfg(test)]
 mod tests {

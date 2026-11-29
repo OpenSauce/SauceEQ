@@ -3,7 +3,7 @@
 //! max-merged into one atomic per channel until the UI takes it.
 //!
 //! **Publication.** [`MeterPeaks`] holds two `AtomicU32`s (f32 bits), made once in
-//! `SauceEq::default()` and never replaced, so an editor's clone survives `activate`. The audio
+//! the constructor ([`crate::SauceEq::starting_from`]) and never replaced, so an editor's clone survives `activate`. The audio
 //! thread merges with `fetch_max` on the bits: every stored value is non-negative and finite
 //! (`abs` turns −0.0 into +0.0, non-finite samples are skipped), and for those the bits' `u32`
 //! order is the numeric order, so `fetch_max` is an exact f32 max. The UI takes with `swap(0)`.
@@ -194,7 +194,7 @@ mod tests {
     fn plugin(params: SauceEqParams) -> SauceEq {
         let mut plugin = SauceEq {
             params: Arc::new(params),
-            ..SauceEq::default()
+            ..SauceEq::starting_from(None)
         };
         plugin.reset();
         plugin

@@ -364,7 +364,10 @@ pub fn hit_node(look: &FieldLook, room: Rectangle, text_w: f32) -> Rectangle {
 /// [`NAME_FIELD_PAD`] inside the field). [`hit_node`] makes `text_input` agree. The
 /// caret: at the end its left edge [`CARET_GAP`]
 /// right of the last advance, inside the text centred on the boundary, never left of the field's
-/// left edge (drawn whole: index 0 of an over-long text; the text does not move); the
+/// left edge (drawn whole: index 0 of an over-long text; the text does not move); in an empty
+/// start-anchored field (the save field) its left edge at the text's start, where the field's
+/// caret rule puts it ("in an empty field it stands where the … start would be"; a right-anchored field keeps
+/// the end rule, the caret in its right pad); the
 /// selection one em high, both centred on the field's middle row; the selection kept inside the
 /// rounded block at its top and bottom rows. Fractional, never snapped.
 #[must_use]
@@ -384,7 +387,14 @@ pub fn place(
     let mid = bounds.y + bounds.height / 2.0;
     let caret = match mark {
         MarkAt::Caret { x, at_end } => {
-            let left = text_x + x + if at_end { CARET_GAP } else { -CARET_W / 2.0 };
+            let empty_start = matches!(look.anchor, Anchor::Start) && text_w <= 0.0;
+            let left = text_x
+                + x
+                + match (empty_start, at_end) {
+                    (true, _) => 0.0,
+                    (false, true) => CARET_GAP,
+                    (false, false) => -CARET_W / 2.0,
+                };
             // Drawn whole: the field's left edge is the room's in every right-anchored
             // field; the save field's caret, 8 px in, never reaches it.
             let left = left.max(bounds.x);

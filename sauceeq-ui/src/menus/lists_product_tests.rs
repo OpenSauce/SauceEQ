@@ -251,7 +251,7 @@ mod b {
         let background = items::rows(eq, Target::Background);
         assert_eq!(size(&background), (155.0, 183.0), "the background menu");
         let help = items::rows(eq, Target::Help(Some(Lists::fresh())));
-        assert_eq!(size(&help), (190.0, 104.0), "the ? menu");
+        assert_eq!(size(&help), (190.0, 133.0), "the ? menu");
         let sub = |label: &str| band_rows[index(&band_rows, label)].submenu().expect("rows");
         assert_eq!(size(sub(items::SHAPE)), (150.0, 222.0), "the shape submenu");
         assert_eq!(size(sub(items::SLOPE)), (124.0, 180.0), "the slope submenu");
@@ -1401,7 +1401,7 @@ mod b {
                 (
                     BandParams::default_for(Shape::LowCut),
                     items::SLOPE,
-                    Size::new(124.0, 243.0),
+                    Size::new(124.0, 222.0),
                 ),
             ] {
                 let mut shell = Shell::with(params, Mode::Dark);
@@ -1741,9 +1741,10 @@ mod b {
             };
             let mut shell = Shell::with(bell(), Mode::Dark);
             let (rows, laid, place) = open(&mut shell);
-            assert_eq!(place.outer, r(993.0, 27.0, 190.0, 104.0));
+            assert_eq!(place.outer, r(993.0, 27.0, 190.0, 133.0));
             let ys: Vec<f32> = place.rows(&laid).iter().map(|r| r.y).collect();
-            assert_eq!(ys, [33.0, 54.0, 75.0, 96.0, 104.0], "two wells");
+            let want_ys = [33.0, 54.0, 75.0, 96.0, 104.0, 125.0, 133.0];
+            assert_eq!(ys, want_ys, "three wells");
             let labels: Vec<_> = rows.iter().map(Row::label).collect();
             let want = [
                 Some("Hover box"),
@@ -1751,6 +1752,8 @@ mod b {
                 Some("Auto-expand range"),
                 None,
                 Some("Window size"),
+                None,
+                Some("About SauceEQ"),
             ];
             assert_eq!(labels, want);
             assert!(
@@ -1960,17 +1963,17 @@ mod b {
         }
 
         /// The slope submenu is the shape's slope list steepest first — a Bell's eight
-        /// rows `96 dB/oct` … `12 dB/oct`, a Low Cut's eleven from `Brickwall` — the current slope
-        /// checked; no marks.
+        /// rows `96 dB/oct` … `12 dB/oct`, a Low Cut's ten from `96 dB/oct` (no Brickwall row
+        /// until its filter exists) — the current slope checked; no marks.
         #[test]
         fn slope_submenu_list() {
             for (params, first, last, n) in [
                 (bell(), "96 dB/oct", "12 dB/oct", 8),
                 (
                     BandParams::default_for(Shape::LowCut),
-                    "Brickwall",
+                    "96 dB/oct",
                     "0 dB/oct",
-                    11,
+                    10,
                 ),
             ] {
                 let eq = eq_with(params);
@@ -2467,7 +2470,7 @@ mod b {
             crate::theme::load_fonts();
             for (mode, p) in [(Mode::Dark, &DARK), (Mode::Light, &LIGHT)] {
                 let (mut shell, (_, laid, place), w) = from_help(mode, WindowState::default());
-                assert_eq!(place.outer, r(993.0, 27.0, 190.0, 104.0), "{mode:?}: `?`");
+                assert_eq!(place.outer, r(993.0, 27.0, 190.0, 133.0), "{mode:?}: `?`");
                 let (_, list) = place.sub.expect("the size list open");
                 assert_eq!(list, r(859.0, 98.0, 132.0, 125.0), "{mode:?}");
                 let parent = place.rows(&laid)[w];
@@ -2496,7 +2499,7 @@ mod b {
                 assert!(nearest(&img, check, p.menu_text) <= 8, "{mode:?}: checked");
             }
             let (small, _) = help_placed(SMALL, WindowState::default(), false);
-            assert_eq!(small.outer, r(726.0, 27.0, 190.0, 104.0));
+            assert_eq!(small.outer, r(726.0, 27.0, 190.0, 133.0));
             assert_eq!(
                 small.sub.map(|(_, s)| s),
                 Some(r(592.0, 98.0, 132.0, 125.0))
@@ -3493,7 +3496,7 @@ mod d2 {
     }
 
     /// The slope menu 120 × (21 · rows + 12) (`--sz-mn-slope-w`; Bell's 8: 180, a cut's
-    /// 11: 243) at block x 219, its bottom edge at block y 4; each row the marker (row x 4 … 18,
+    /// 10: 222, no Brickwall row until its filter exists) at block x 219, its bottom edge at block y 4; each row the marker (row x 4 … 18,
     /// y 4 … 17) and the text from row x 24, both `--c-ink-2` at rest; the current row and the
     /// row pointed at alike — the text `--c-ink`, the marker `--b-line` — and the row pointed at
     /// gets no fill. Both modes.
@@ -3502,7 +3505,7 @@ mod d2 {
         crate::theme::load_fonts();
         for (mode, p) in MODES {
             let what = |s: &str| format!("{mode:?}: {s}");
-            for (shape, rows, height) in [(Shape::Bell, 8, 180.0), (Shape::LowCut, 11, 243.0)] {
+            for (shape, rows, height) in [(Shape::Bell, 8, 180.0), (Shape::LowCut, 10, 222.0)] {
                 let mut sh = Shell::with(BandParams::default_for(shape), mode);
                 let _ = sh.open_settled(PanelButton::Slope, Instant::now());
                 let (m, pl) = sh.menu();

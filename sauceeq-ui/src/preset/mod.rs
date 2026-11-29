@@ -16,11 +16,11 @@ pub mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use sauceeq_dsp::band::{BandParams, MAX_BANDS};
+use sauceeq_dsp::band::{BandParams, MAX_BANDS, SLOPE_MAX, Slope};
 
 use crate::backend::params::{GAIN_SCALE_MAX, GAIN_SCALE_MIN};
 use crate::backend::{BandSlot, EqSnapshot, OutputState};
-pub use store::{Listing, Store};
+pub use store::{Entry, Listing, Store};
 
 /// The built-in entry: the empty EQ, output at its defaults. First in every list, never a file,
 /// never overwritten or deleted; the name the bar shows while no preset is loaded.
@@ -83,11 +83,16 @@ impl Preset {
     }
 
     /// Every value in its range: band parameters through [`BandParams::clamp`], the output gain
-    /// through `bar::output::clamp_gain`, Depth to its range (NaN: the default).
+    /// through `bar::output::clamp_gain`, Depth to its range (NaN: the default). Until the
+    /// brickwall cut is built, a cut's Brickwall becomes [`SLOPE_MAX`] dB/oct (the file format
+    /// keeps the word).
     #[must_use]
     pub fn clamped(mut self) -> Self {
         for params in self.bands.iter_mut().flatten() {
             *params = params.clamp();
+            if params.slope == Slope::Brickwall {
+                params.slope = Slope::DbPerOct(SLOPE_MAX);
+            }
         }
         self.gain_db = if self.gain_db.is_nan() {
             OutputState::default().gain_db
@@ -153,8 +158,8 @@ impl Preset {
 /// Why a store call or a file read failed. Never a panic; a failed read leaves the file as it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresetError {
-    /// The name is empty or longer than 64 characters after trimming, holds `/`, `\`, NUL or a
-    /// control character, or starts with `.`.
+    /// The name breaks the rule of the call: [`store::valid_name`] for a save,
+    /// [`store::listed_name`] for every other call.
     InvalidName,
     /// [`BUILT_IN`] cannot be saved over or deleted.
     BuiltIn,
@@ -162,8 +167,11 @@ pub enum PresetError {
     NotFound,
     /// The file's `format` is one this version does not know (greater than 1).
     Format(u64),
-    /// The file is not a format-1 preset (not JSON, truncated, empty, a value of the wrong type).
+    /// The file is not a format-1 preset (not UTF-8 or not JSON, truncated, empty, a value of
+    /// the wrong type, an unknown word).
     Parse(String),
+    /// The file is larger than [`store::PRESET_MAX_BYTES`]; it is not read.
+    TooLarge,
     /// A file-system call failed: its kind and message.
     Io(std::io::ErrorKind, String),
 }
@@ -176,6 +184,10 @@ impl std::fmt::Display for PresetError {
             PresetError::NotFound => write!(f, "no such preset"),
             PresetError::Format(n) => write!(f, "preset format {n} is newer than this version"),
             PresetError::Parse(msg) => write!(f, "unreadable preset: {msg}"),
+            PresetError::TooLarge => {
+                let kib = store::PRESET_MAX_BYTES / 1024;
+                write!(f, "preset file is over {kib} KiB")
+            }
             PresetError::Io(_, msg) => write!(f, "preset file error: {msg}"),
         }
     }

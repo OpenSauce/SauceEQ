@@ -19,11 +19,22 @@
 //!
 //! The release owed for a captured press is swallowed after the field has closed too (the
 //! click-away closes it before its release arrives); a later press of that button forgets it.
+//!
+//! The layer hosts one field at a time: a band's value field ([`view`]) or the preset save
+//! field (`entry::save::view`, through [`host`]), with the same routing for both. The save
+//! field's own keys ([`Keys::Save`]): Escape cancels (the layer publishes the field's cancel
+//! before the field sees the key) and Tab does nothing (captured, never forwarded); every other
+//! key goes to the field as above.
 
+use iced::advanced::Renderer as _;
 use iced::advanced::layout::{self, Layout};
+use iced::advanced::text as adv_text;
 use iced::advanced::widget::{Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, mouse, renderer};
-use iced::{Element, Event as IcedEvent, Length, Rectangle, Renderer, Size, Theme};
+use iced::alignment;
+use iced::keyboard::{self, key};
+use iced::widget::text::{LineHeight, Shaping, Wrapping};
+use iced::{Element, Event as IcedEvent, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
 
 use super::{Event, Open, rect, size};
 use crate::app::Message;
@@ -32,11 +43,103 @@ use crate::regions::Regions;
 use crate::widgets::entry_logic::FieldId;
 use crate::widgets::text_entry::{FieldKind, TextEntry};
 
-/// The layer: the open field, if any, and the state and layout it is placed from.
-pub struct Layer<'a> {
-    eq: &'a EqState,
-    regions: &'static Regions,
-    open: Option<(&'a Open, TextEntry<'a, FieldId, Message>)>,
+/// Where a hosted field is drawn in a window of the given size; `None` where it has no place
+/// (its owner then closes it as stale).
+pub(crate) type Place<'a> = Box<dyn Fn(Size) -> Option<Rectangle> + 'a>;
+
+/// Which keys the layer takes before the field sees them.
+#[derive(Debug, Clone)]
+pub(crate) enum Keys {
+    /// None: every key goes to the field (the band's value fields: Escape and Tab are the
+    /// field's own events, `entry_logic::on_key`).
+    Field,
+    /// The save field's: Escape publishes `cancel` (the field closes, nothing written) and Tab
+    /// does nothing; both are captured and never reach the field or the layers beneath.
+    Save {
+        /// The field's cancel.
+        cancel: Message,
+    },
+}
+
+/// One open field as the layer hosts it: the widget, its place, the message for a click-away
+/// the widget can no longer report (it already reported in this batch) and the keys the layer
+/// takes first.
+pub(crate) struct Hosted<'a, K> {
+    /// The field.
+    pub(crate) field: TextEntry<'a, K, Message>,
+    /// Where it is drawn.
+    pub(crate) at: Place<'a>,
+    /// A press outside after the field already reported an event in the same batch.
+    pub(crate) away: Message,
+    /// The keys taken before the field.
+    pub(crate) keys: Keys,
+    /// What the field shows over an empty text (the save field's; none for a band's field).
+    pub(crate) placeholder: Option<Placeholder>,
+}
+
+/// A field's placeholder: drawn over the field's text where `shown` gives one for it (the save
+/// field's `entry::save::placeholder`: while the text is empty), `x` px from the field's left
+/// edge, on the field's text line in its kind's type, in the second ink (`--c-ink-2`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Placeholder {
+    /// The placeholder for the field's text, if any.
+    pub(crate) shown: fn(&str) -> Option<&'static str>,
+    /// From the field's left edge, px.
+    pub(crate) x: f32,
+    /// The field's kind: its text's size, face and line.
+    pub(crate) kind: FieldKind,
+}
+
+/// The placeholder as drawn: its text and its line box's top-left, window coordinates (handed to
+/// [`Operation::custom`] by the layer's `operate`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlaceholderShown {
+    /// The text drawn.
+    pub(crate) text: &'static str,
+    /// Its line box's top-left.
+    pub(crate) at: Point,
+}
+
+impl Placeholder {
+    /// The text and its line box's top-left for a field at `field` holding `text`.
+    pub(crate) fn at(&self, field: Rectangle, text: &str) -> Option<(&'static str, Point)> {
+        let shown = (self.shown)(text)?;
+        let line = self.kind.look().line_px();
+        let top = field.y + field.height / 2.0 - line / 2.0;
+        Some((shown, Point::new(field.x + self.x, top)))
+    }
+
+    /// Draws it over the field at `field` holding `text` (above the field, clipped to it).
+    fn draw(&self, renderer: &mut Renderer, field: Rectangle, text: &str) {
+        let Some((content, at)) = self.at(field, text) else {
+            return;
+        };
+        let look = self.kind.look();
+        let line = look.line_px();
+        let text = adv_text::Text {
+            content: content.to_owned(),
+            bounds: Size::new(f32::INFINITY, line),
+            size: Pixels(look.text_px),
+            line_height: LineHeight::Absolute(Pixels(line)),
+            font: look.font,
+            align_x: adv_text::Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::default(),
+        };
+        let ink = crate::theme::palette().ink_2;
+        renderer.with_layer(field, |renderer| {
+            adv_text::Renderer::fill_text(renderer, text, at, ink, field);
+        });
+    }
+}
+
+/// The layer: the open field, if any, hosted with its place.
+pub struct Layer<'a, K> {
+    open: Option<Hosted<'a, K>>,
+    /// The layer published the field's cancel (Escape) in this event batch: every further key of
+    /// the batch is captured and dropped, as the field drops them after its own report.
+    cancelled: bool,
 }
 
 /// The layer over `eq` on `regions` for the open field `open` (none: inert), filling the window.
@@ -61,9 +164,25 @@ pub fn view<'a>(
             FieldId::Frequency | FieldId::Gain | FieldId::Q => FieldKind::Knob,
         };
         let padding = kind.look().padding(box_size.height);
-        (o, field.kind(kind).width(box_size.width).padding(padding))
+        Hosted {
+            field: field.kind(kind).width(box_size.width).padding(padding),
+            at: Box::new(move |window| rect(eq, o, window, regions)),
+            away: Message::Entry(Event::Away),
+            keys: Keys::Field,
+            placeholder: None,
+        }
     });
-    Element::new(Layer { eq, regions, open })
+    host(open)
+}
+
+/// The layer hosting `open` (none: inert), filling the window.
+pub(crate) fn host<'a, K: Copy + Eq + 'static>(
+    open: Option<Hosted<'a, K>>,
+) -> Element<'a, Message> {
+    Element::new(Layer {
+        open,
+        cancelled: false,
+    })
 }
 
 /// The buttons whose release the layer owes (it captured their press).
@@ -84,9 +203,9 @@ const fn bit(b: mouse::Button) -> u8 {
     }
 }
 
-type Field<'b, 'a> = (&'b mut TextEntry<'a, FieldId, Message>, Layout<'b>);
+type Field<'b, 'a, K> = (&'b mut TextEntry<'a, K, Message>, Layout<'b>);
 
-impl Widget<Message, Theme, Renderer> for Layer<'_> {
+impl<K: Copy + Eq + 'static> Widget<Message, Theme, Renderer> for Layer<'_, K> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -96,7 +215,7 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
     }
 
     fn children(&self) -> Vec<Tree> {
-        let field = self.open.as_ref().map(|(_, f)| f);
+        let field = self.open.as_ref().map(|h| &h.field);
         field
             .map(|f| Tree::new(f as &dyn Widget<Message, Theme, Renderer>))
             .into_iter()
@@ -105,7 +224,7 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
 
     fn diff(&self, tree: &mut Tree) {
         match &self.open {
-            Some((_, f)) => tree.diff_children(&[f as &dyn Widget<Message, Theme, Renderer>]),
+            Some(h) => tree.diff_children(&[&h.field as &dyn Widget<Message, Theme, Renderer>]),
             None => tree.children.clear(),
         }
     }
@@ -114,8 +233,8 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
         Size::new(Length::Fill, Length::Fill)
     }
 
-    /// The window; the field at [`rect`] when one is open (none where it has no place: the app
-    /// closes it as stale).
+    /// The window; the field at its place ([`Hosted::at`]: a band's [`rect`]) when one is open
+    /// (none where it has no place: the app closes it as stale).
     fn layout(
         &mut self,
         tree: &mut Tree,
@@ -123,15 +242,15 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
         limits: &layout::Limits,
     ) -> layout::Node {
         let size = limits.max();
-        let Some((open, field)) = self.open.as_mut() else {
+        let Some(hosted) = self.open.as_mut() else {
             return layout::Node::new(size);
         };
-        let Some(at) = rect(self.eq, open, size, self.regions) else {
+        let Some(at) = (hosted.at)(size) else {
             return layout::Node::new(size);
         };
         let limits = layout::Limits::new(Size::ZERO, at.size());
         let node = Widget::<Message, Theme, Renderer>::layout(
-            field,
+            &mut hosted.field,
             &mut tree.children[0],
             renderer,
             &limits,
@@ -150,12 +269,16 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if self.save_keys(event, shell) {
+            return;
+        }
         let state = tree.state.downcast_mut::<State>();
-        let field: Option<Field<'_, '_>> = match (&mut self.open, layout.children().next()) {
-            (Some((_, f)), Some(l)) => Some((f, l)),
-            _ => None,
-        };
-        let mut forward = |(f, l): Field<'_, '_>, shell: &mut Shell<'_, Message>| {
+        let (away, field): (Option<&Message>, Option<Field<'_, '_, K>>) =
+            match (&mut self.open, layout.children().next()) {
+                (Some(h), Some(l)) => (Some(&h.away), Some((&mut h.field, l))),
+                _ => (None, None),
+            };
+        let mut forward = |(f, l): Field<'_, '_, K>, shell: &mut Shell<'_, Message>| {
             Widget::<Message, Theme, Renderer>::update(
                 f,
                 &mut tree.children[0],
@@ -177,8 +300,10 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
                 state.owed |= bit(*b);
                 if cursor.is_over(l.bounds()) {
                     forward((f, l), shell);
-                } else if !f.click_away(shell) {
-                    shell.publish(Message::Entry(Event::Away));
+                } else if !f.click_away(shell)
+                    && let Some(away) = away
+                {
+                    shell.publish(away.clone());
                 }
                 // INFERRED: a right or middle press outside acts as a left one (only
                 // a left click was measured); a right press on the plot with a field open
@@ -218,14 +343,21 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        if let (Some((_, f)), Some(l)) = (self.open.as_mut(), layout.children().next()) {
+        if let (Some(h), Some(l)) = (self.open.as_mut(), layout.children().next()) {
             Widget::<Message, Theme, Renderer>::operate(
-                f,
+                &mut h.field,
                 &mut tree.children[0],
                 l,
                 renderer,
                 operation,
             );
+            // The placeholder as drawn, for a test to read (as the field's `Shown`).
+            if let Some((text, at)) =
+                (h.placeholder.as_ref()).and_then(|p| p.at(l.bounds(), h.field.text()))
+            {
+                let mut shown = PlaceholderShown { text, at };
+                operation.custom(None, l.bounds(), &mut shown);
+            }
         }
     }
 
@@ -240,9 +372,9 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
         renderer: &Renderer,
     ) -> mouse::Interaction {
         match (&self.open, layout.children().next()) {
-            (Some((_, f)), Some(l)) if cursor.is_over(l.bounds()) => {
+            (Some(h), Some(l)) if cursor.is_over(l.bounds()) => {
                 Widget::<Message, Theme, Renderer>::mouse_interaction(
-                    f,
+                    &h.field,
                     &tree.children[0],
                     l,
                     cursor,
@@ -264,9 +396,9 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        if let (Some((_, f)), Some(l)) = (&self.open, layout.children().next()) {
+        if let (Some(h), Some(l)) = (&self.open, layout.children().next()) {
             Widget::<Message, Theme, Renderer>::draw(
-                f,
+                &h.field,
                 &tree.children[0],
                 renderer,
                 theme,
@@ -275,6 +407,45 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
                 cursor,
                 viewport,
             );
+            if let Some(p) = &h.placeholder {
+                p.draw(renderer, l.bounds(), h.field.text());
+            }
         }
+    }
+}
+
+impl<K> Layer<'_, K> {
+    /// The save field's keys ([`Keys::Save`]), taken before the field sees them: Escape publishes
+    /// the cancel once, Tab is dropped, and after the cancel every key of the batch is dropped.
+    /// Whether `event` was taken (captured; nothing else sees it).
+    fn save_keys(&mut self, event: &IcedEvent, shell: &mut Shell<'_, Message>) -> bool {
+        let Some(Hosted {
+            keys: Keys::Save { cancel },
+            ..
+        }) = &self.open
+        else {
+            return false;
+        };
+        let IcedEvent::Keyboard(event) = event else {
+            return false;
+        };
+        let named = match event {
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(named),
+                ..
+            } => Some(*named),
+            _ => None,
+        };
+        match named {
+            _ if self.cancelled => {}
+            Some(key::Named::Escape) => {
+                shell.publish(cancel.clone());
+                self.cancelled = true;
+            }
+            Some(key::Named::Tab) => {}
+            _ => return false,
+        }
+        shell.capture_event();
+        true
     }
 }
