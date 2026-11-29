@@ -2,7 +2,7 @@
 # Prints a release's notes: the tag's section of CHANGELOG.md, then the platform notes
 # (scripts/ci/platform-notes.md). Fails when the section is missing or empty.
 #
-#   scripts/ci/release-notes.sh v0.1.0-alpha [CHANGELOG.md]   # section `## [0.1.0-alpha] …`
+#   scripts/ci/release-notes.sh v0.1.0 [CHANGELOG.md]   # section `## [0.1.0] …`
 set -euo pipefail
 
 tag="${1:?usage: $0 <tag> [changelog]}"

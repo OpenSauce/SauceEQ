@@ -6,9 +6,9 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
-## [0.1.0-alpha] - 2026-11-29
+## [0.1.0] - 2026-11-29
 
-The first public build: an early alpha, for trying out and for bug reports.
+The first public build.
 
 ### Added
 

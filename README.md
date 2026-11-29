@@ -2,13 +2,61 @@
 
 *The best open source EQ - or your money back.*
 
-**Version 0.1.0-alpha. This is an alpha release:** it works, but some things are missing and some will
-change. Expect rough edges. If something goes wrong, please report it, and don't rely on it for work you
-can't redo.
+![SauceEQ with five bands over the spectrum analyzer](sauceeq-ui/scenes/analyzer-pre-post/sauceeq.png)
 
-SauceEQ is a zero-latency parametric EQ plug-in for Linux, in CLAP and VST3 formats, written in Rust.
+SauceEQ is a zero-latency parametric EQ plug-in in CLAP and VST3 formats, written in Rust. It's free
+and open source.
+
+**[Download the latest release](https://github.com/OpenSauce/SauceEQ/releases/latest)** · Have any
+issues? [Let me know](https://github.com/OpenSauce/SauceEQ/issues).
+
+## Install
+
+Paste one line into a terminal, then restart your host or ask it to rescan for plug-ins.
+
+**Linux** (x86_64), CLAP:
+
+```
+mkdir -p ~/.clap && curl -fsSL https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-linux-x86_64.tar.gz | tar -xz --strip-components=1 -C ~/.clap --wildcards '*/SauceEQ.clap'
+```
+
+**Linux** (x86_64), VST3:
+
+```
+mkdir -p ~/.vst3 && curl -fsSL https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-linux-x86_64.tar.gz | tar -xz --strip-components=1 -C ~/.vst3 --wildcards '*/SauceEQ.vst3'
+```
+
+**macOS** (Intel and Apple silicon), CLAP and VST3:
+
+```
+curl -fsSL -o /tmp/SauceEQ.zip https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-macos-universal.zip && ditto -x -k /tmp/SauceEQ.zip /tmp/SauceEQ && mkdir -p ~/Library/Audio/Plug-Ins/CLAP ~/Library/Audio/Plug-Ins/VST3 && cp -R /tmp/SauceEQ/SauceEQ-v0.1.0-macos-universal/SauceEQ.clap ~/Library/Audio/Plug-Ins/CLAP/ && cp -R /tmp/SauceEQ/SauceEQ-v0.1.0-macos-universal/SauceEQ.vst3 ~/Library/Audio/Plug-Ins/VST3/
+```
+
+**Windows** (x86_64), CLAP and VST3, in PowerShell:
+
+```
+$z="$env:TEMP\SauceEQ.zip"; $d="$env:TEMP\SauceEQ"; $p="$env:LOCALAPPDATA\Programs\Common"; iwr https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-windows-x86_64.zip -OutFile $z; Expand-Archive $z $d -Force; New-Item -ItemType Directory -Force "$p\CLAP","$p\VST3" | Out-Null; Copy-Item "$d\SauceEQ-v0.1.0-windows-x86_64\SauceEQ.clap" "$p\CLAP" -Recurse -Force; Copy-Item "$d\SauceEQ-v0.1.0-windows-x86_64\SauceEQ.vst3" "$p\VST3" -Recurse -Force
+```
+
+SauceEQ is developed and used on Linux, in Ardour. The Windows and macOS builds are made automatically
+and nobody has tried them in a host yet, so the two lines above are untried too. If you run them, tell
+me how it went. The macOS builds are unsigned and not notarized.
+
+Or download by hand:
+
+| System | File |
+| --- | --- |
+| Linux, x86_64 | [SauceEQ-v0.1.0-linux-x86_64.tar.gz](https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-linux-x86_64.tar.gz) |
+| macOS, universal | [SauceEQ-v0.1.0-macos-universal.zip](https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-macos-universal.zip) |
+| Windows, x86_64 | [SauceEQ-v0.1.0-windows-x86_64.zip](https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-windows-x86_64.zip) |
+
+Each archive holds `SauceEQ.clap` and `SauceEQ.vst3`. Copy them to your plug-in folders: `~/.clap` and
+`~/.vst3` on Linux, `~/Library/Audio/Plug-Ins/CLAP` and `~/Library/Audio/Plug-Ins/VST3` on macOS,
+`C:\Program Files\Common Files\CLAP` and `C:\Program Files\Common Files\VST3` on Windows.
 
 ## What it does
+
+![A band's controls with the shape menu open](sauceeq-ui/scenes/shape-menu-open/sauceeq.png)
 
 - **Up to 24 bands.** Shapes: bell, low and high shelf, low and high cut, notch, band-pass, tilt shelf,
   even tilt and all-pass. Cuts run from 6 to 96 dB/oct or brickwall. The other shapes have a choice of
@@ -45,12 +93,12 @@ SauceEQ is a zero-latency parametric EQ plug-in for Linux, in CLAP and VST3 form
 - **Audible solo:** hold a band's solo button to hear only the part of the signal that band affects.
   Solo is never an undo step.
 
-## Not in this alpha
+## Not built yet
 
-Planned but not built yet:
+Planned next:
 - **Presets:** saving a preset, the preset menu, and choosing a default preset. The ‹ › arrows in the bar
-  already step through any preset files in `~/.config/sauceeq/presets` (or `$XDG_CONFIG_HOME/sauceeq/presets`),
-  starting from "Flat", but the plug-in can't write them yet.
+  already step through any preset files in `~/.config/sauceeq/presets` (or
+  `$XDG_CONFIG_HOME/sauceeq/presets`), starting from "Flat", but the plug-in can't write them yet.
 - **Analyzer settings:** the analyzer runs at its default speed, resolution, tilt and range. The panel
   that will change these, and turn the pre / post spectra on or off, has no controls yet.
 - **Output panel controls:** Depth, auto gain and phase invert work as host parameters and the bar
@@ -64,48 +112,34 @@ Planned but not built yet:
   stereo with the same signal on both channels, so the meter shows two equal tracks.
 - **A measured CPU budget.**
 
-Planned for later versions: dynamic EQ, linear and natural phase, per-band mid / side, grabbing bands
-from the spectrum, EQ matching, a sidechain input and collision display, MIDI controller mapping, a preset browser, a
-piano strip and LV2.
+Planned for later: dynamic EQ, linear and natural phase, per-band mid / side, grabbing bands from the
+spectrum, EQ matching, a sidechain input and collision display, MIDI controller mapping, a preset
+browser, a piano strip and LV2.
 
 ## Hosts
 
-CLAP and VST3 on Linux. The editor window is an X11 window (on Wayland desktops it runs through XWayland,
-like the host's other plug-in windows).
+CLAP and VST3. Tried in Ardour 9 on Linux; other hosts are untried. On Linux the editor window is an X11
+window (on Wayland desktops it runs through XWayland, like the host's other plug-in windows).
 
-Tried in Ardour 9 on Linux. Other hosts are untried.
-
-Windows and macOS builds are made automatically with each release and are untested: no one has tried
-them in a host yet. The macOS builds are unsigned and not notarized; the release notes say how to open
-them.
-
-## Build and install
+## Build from source
 
 You need stable Rust through [rustup](https://rustup.rs). The `rust-toolchain.toml` in the repository
 selects the toolchain, along with rustfmt and clippy. All dependencies come from crates.io, except
 `iced_baseview`, which is a patched copy under `vendor/`.
 
-```
-# release bundles → target/bundled/SauceEQ.clap and target/bundled/SauceEQ.vst3
-cargo xtask bundle sauceeq-plugin --release
+Clone, build and install on Linux in one line:
 
+```
+git clone https://github.com/OpenSauce/SauceEQ && cd SauceEQ && cargo xtask bundle sauceeq-plugin --release && mkdir -p ~/.clap ~/.vst3 && cp -r target/bundled/SauceEQ.clap ~/.clap/ && cp -r target/bundled/SauceEQ.vst3 ~/.vst3/
+```
+
+The bundles land in `target/bundled/`. The plug-in's id stays the same from one build to the next, so
+saved sessions find it again.
+
+```
 # optional: check the CLAP bundle (cargo install clap-validator)
 clap-validator validate target/bundled/SauceEQ.clap
 ```
-
-To build and install in one step:
-
-```
-scripts/install-plugin.sh              # build the bundles, then install them
-scripts/install-plugin.sh --no-build   # install bundles you already built
-scripts/install-plugin.sh --uninstall  # remove both
-```
-
-The script copies `SauceEQ.clap` to `~/.clap/` and `SauceEQ.vst3` to `~/.vst3/`. You can set
-`CLAP_PATH` / `VST3_PATH` to use other folders. It needs `rsync`. You can also copy the two bundles
-by hand to wherever your host looks for plug-ins. After installing, restart your host or ask it to
-rescan for plug-ins. The plug-in's id stays the same from one build to the next, so saved sessions
-find it again.
 
 For development there's also a standalone build that opens the plug-in window without a host:
 

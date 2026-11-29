@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-14]
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -74,7 +74,7 @@ jobs:
             platform: linux-x86_64
           - os: windows-latest
             platform: windows-x86_64
-          - os: macos-14
+          - os: macos-latest
             platform: macos-universal
     runs-on: ${{ matrix.os }}
     defaults:

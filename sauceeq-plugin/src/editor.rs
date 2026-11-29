@@ -305,7 +305,7 @@ impl Opener for IcedOpener {
     }
 
     /// Ardour or a sister build (Mixbus, LiveTrax), by this process's executable
-    /// ([`is_floor_host_exe`]), read once.
+    /// (`is_floor_host_exe`), read once.
     fn floor_host(&self) -> bool {
         floor_host_process()
     }
@@ -334,6 +334,7 @@ fn floor_host_process() -> bool {
 /// digit (`tools/linux_packaging/build:34,73,80,92`, `gtk2_ardour/wscript:649`). The headless
 /// `hardour`, the scanners and other tools do not match. The `-` and the digit are deliberate,
 /// narrower than a plain prefix: they keep `ardour9-lua` and the `ardour-*` helpers out.
+#[cfg(any(test, target_os = "linux"))]
 fn is_floor_host_exe(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["ardour", "mixbus", "mixbusvbm", "livetrax"]

@@ -10,8 +10,8 @@ body:
     id: version
     attributes:
       label: SauceEQ version
-      description: The release you downloaded, for example `v0.1.0-alpha`.
-      placeholder: v0.1.0-alpha
+      description: The release you downloaded, for example `v0.1.0`.
+      placeholder: v0.1.0
     validations:
       required: true
   - type: dropdown
