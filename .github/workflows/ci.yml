@@ -1,8 +1,13 @@
 name: CI
 
+# Runs on a push to main, on a pull request that is not a draft (when it is opened, reopened, pushed to
+# or marked ready), and on demand. Pushes to other branches and tags start no run here.
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +25,8 @@ env:
 jobs:
   checks:
     name: checks (${{ matrix.os }})
+    # A draft pull request gets a run with its jobs skipped; marking it ready starts the checks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     strategy:
       fail-fast: false
       matrix:
