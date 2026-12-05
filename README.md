@@ -17,25 +17,25 @@ Paste one line into a terminal, then restart your host or ask it to rescan for p
 **Linux** (x86_64), CLAP:
 
 ```
-mkdir -p ~/.clap && curl -fsSL https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-linux-x86_64.tar.gz | tar -xz --strip-components=1 -C ~/.clap --wildcards '*/SauceEQ.clap'
+mkdir -p ~/.clap && curl -fsSL https://github.com/OpenSauce/SauceEQ/releases/download/v0.3.0/SauceEQ-v0.3.0-linux-x86_64.tar.gz | tar -xz --strip-components=1 -C ~/.clap --wildcards '*/SauceEQ.clap'
 ```
 
 **Linux** (x86_64), VST3:
 
 ```
-mkdir -p ~/.vst3 && curl -fsSL https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-linux-x86_64.tar.gz | tar -xz --strip-components=1 -C ~/.vst3 --wildcards '*/SauceEQ.vst3'
+mkdir -p ~/.vst3 && curl -fsSL https://github.com/OpenSauce/SauceEQ/releases/download/v0.3.0/SauceEQ-v0.3.0-linux-x86_64.tar.gz | tar -xz --strip-components=1 -C ~/.vst3 --wildcards '*/SauceEQ.vst3'
 ```
 
 **macOS** (Intel and Apple silicon), CLAP and VST3:
 
 ```
-curl -fsSL -o /tmp/SauceEQ.zip https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-macos-universal.zip && ditto -x -k /tmp/SauceEQ.zip /tmp/SauceEQ && mkdir -p ~/Library/Audio/Plug-Ins/CLAP ~/Library/Audio/Plug-Ins/VST3 && cp -R /tmp/SauceEQ/SauceEQ-v0.1.0-macos-universal/SauceEQ.clap ~/Library/Audio/Plug-Ins/CLAP/ && cp -R /tmp/SauceEQ/SauceEQ-v0.1.0-macos-universal/SauceEQ.vst3 ~/Library/Audio/Plug-Ins/VST3/
+curl -fsSL -o /tmp/SauceEQ.zip https://github.com/OpenSauce/SauceEQ/releases/download/v0.3.0/SauceEQ-v0.3.0-macos-universal.zip && ditto -x -k /tmp/SauceEQ.zip /tmp/SauceEQ && mkdir -p ~/Library/Audio/Plug-Ins/CLAP ~/Library/Audio/Plug-Ins/VST3 && cp -R /tmp/SauceEQ/SauceEQ-v0.3.0-macos-universal/SauceEQ.clap ~/Library/Audio/Plug-Ins/CLAP/ && cp -R /tmp/SauceEQ/SauceEQ-v0.3.0-macos-universal/SauceEQ.vst3 ~/Library/Audio/Plug-Ins/VST3/
 ```
 
 **Windows** (x86_64), CLAP and VST3, in PowerShell:
 
 ```
-$z="$env:TEMP\SauceEQ.zip"; $d="$env:TEMP\SauceEQ"; $p="$env:LOCALAPPDATA\Programs\Common"; iwr https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-windows-x86_64.zip -OutFile $z; Expand-Archive $z $d -Force; New-Item -ItemType Directory -Force "$p\CLAP","$p\VST3" | Out-Null; Copy-Item "$d\SauceEQ-v0.1.0-windows-x86_64\SauceEQ.clap" "$p\CLAP" -Recurse -Force; Copy-Item "$d\SauceEQ-v0.1.0-windows-x86_64\SauceEQ.vst3" "$p\VST3" -Recurse -Force
+$z="$env:TEMP\SauceEQ.zip"; $d="$env:TEMP\SauceEQ"; $p="$env:LOCALAPPDATA\Programs\Common"; iwr https://github.com/OpenSauce/SauceEQ/releases/download/v0.3.0/SauceEQ-v0.3.0-windows-x86_64.zip -OutFile $z; Expand-Archive $z $d -Force; New-Item -ItemType Directory -Force "$p\CLAP","$p\VST3" | Out-Null; Copy-Item "$d\SauceEQ-v0.3.0-windows-x86_64\SauceEQ.clap" "$p\CLAP" -Recurse -Force; Copy-Item "$d\SauceEQ-v0.3.0-windows-x86_64\SauceEQ.vst3" "$p\VST3" -Recurse -Force
 ```
 
 SauceEQ is developed on Linux, in Ardour. A few people use it on Windows. The macOS build is made
@@ -46,9 +46,9 @@ Or download by hand:
 
 | System | File |
 | --- | --- |
-| Linux, x86_64 | [SauceEQ-v0.1.0-linux-x86_64.tar.gz](https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-linux-x86_64.tar.gz) |
-| macOS, universal | [SauceEQ-v0.1.0-macos-universal.zip](https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-macos-universal.zip) |
-| Windows, x86_64 | [SauceEQ-v0.1.0-windows-x86_64.zip](https://github.com/OpenSauce/SauceEQ/releases/download/v0.1.0/SauceEQ-v0.1.0-windows-x86_64.zip) |
+| Linux, x86_64 | [SauceEQ-v0.3.0-linux-x86_64.tar.gz](https://github.com/OpenSauce/SauceEQ/releases/download/v0.3.0/SauceEQ-v0.3.0-linux-x86_64.tar.gz) |
+| macOS, universal | [SauceEQ-v0.3.0-macos-universal.zip](https://github.com/OpenSauce/SauceEQ/releases/download/v0.3.0/SauceEQ-v0.3.0-macos-universal.zip) |
+| Windows, x86_64 | [SauceEQ-v0.3.0-windows-x86_64.zip](https://github.com/OpenSauce/SauceEQ/releases/download/v0.3.0/SauceEQ-v0.3.0-windows-x86_64.zip) |
 
 Each archive holds `SauceEQ.clap` and `SauceEQ.vst3`. Copy them to your plug-in folders: `~/.clap` and
 `~/.vst3` on Linux, `~/Library/Audio/Plug-Ins/CLAP` and `~/Library/Audio/Plug-Ins/VST3` on macOS,
@@ -59,12 +59,15 @@ Each archive holds `SauceEQ.clap` and `SauceEQ.vst3`. Copy them to your plug-in 
 ![A band's controls with the shape menu open](sauceeq-ui/scenes/shape-menu-open/sauceeq.png)
 
 - **Up to 24 bands.** Shapes: bell, low and high shelf, low and high cut, notch, band-pass, tilt shelf,
-  even tilt and all-pass. Cuts run from 6 to 96 dB/oct or brickwall. The other shapes have a choice of
-  slopes.
+  even tilt and all-pass. Cuts run from 6 to 96 dB/oct. The other shapes have a choice of slopes.
 - **No added latency.** The plug-in reports no latency to the host.
-- **Spectrum analyzer** showing the signal before and after the EQ.
-- **Output section:** output gain, Depth (scales every band's gain), auto gain, phase invert, global
-  bypass and a level meter with a peak hold.
+- **Spectrum analyzer** showing the signal before and after the EQ. Its panel in the bar sets the
+  range, resolution, speed and tilt, turns either spectrum off and freezes the display. Four colour
+  styles.
+- **Output section:** output gain, Depth (scales every band's gain), auto gain and phase invert in a
+  panel in the bar, global bypass and a level meter with a peak hold.
+- **Presets:** a list on the preset name with Save, Save as, Rename and Delete, and a default preset
+  for new instances.
 - **Light and dark looks**, switched with a button in the bar.
 - **A resizable window** with five sizes, scaling from 100 to 300 % for HiDPI screens, and a "System"
   setting that follows your desktop's scale.
@@ -96,21 +99,11 @@ Each archive holds `SauceEQ.clap` and `SauceEQ.vst3`. Copy them to your plug-in 
 ## Not built yet
 
 Planned next:
-- **Presets:** saving a preset, the preset menu, and choosing a default preset. The ‹ › arrows in the bar
-  already step through any preset files in `~/.config/sauceeq/presets` (or
-  `$XDG_CONFIG_HOME/sauceeq/presets`; on Windows `%APPDATA%\sauceeq\presets`), starting from "Flat",
-  but the plug-in can't write them yet.
-- **Analyzer settings:** the analyzer runs at its default speed, resolution, tilt and range. The panel
-  that will change these, and turn the pre / post spectra on or off, has no controls yet.
-- **Output panel controls:** Depth, auto gain and phase invert work as host parameters and the bar
-  shows their values, but there's no on-screen control for them yet. Output gain can be dragged in the
-  bar.
-- **Help hints** and an **About** view.
+- **Help hints** and value tooltips on the controls.
 - **The band box's shape picker and fields.** For now, shapes and slopes are changed from the right-click
   menu and the slope list.
-- **Fractional slopes** (any value between the fixed steps).
-- **Mono in Ardour.** The plug-in has a mono layout, but on a mono track or bus Ardour runs the VST3 as
-  stereo with the same signal on both channels, so the meter shows two equal tracks.
+- **Fractional slopes** (any value between the fixed steps) and **brickwall cuts.**
+- **Typing the output gain.** It can be dragged and reset.
 - **A measured CPU budget.**
 
 Planned for later: dynamic EQ, linear and natural phase, per-band mid / side, grabbing bands from the
@@ -126,7 +119,8 @@ window (on Wayland desktops it runs through XWayland, like the host's other plug
 
 You need stable Rust through [rustup](https://rustup.rs). The `rust-toolchain.toml` in the repository
 selects the toolchain, along with rustfmt and clippy. All dependencies come from crates.io, except
-`iced_baseview`, which is a patched copy under `vendor/`.
+`nice-plug` and `iced_baseview`, which come from patched branches of their OpenSauce forks, pinned by
+commit in `Cargo.toml`.
 
 Clone, build and install on Linux in one line:
 
