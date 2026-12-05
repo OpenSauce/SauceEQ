@@ -11,8 +11,8 @@
 //! "Copy" `Message::CopySlot`, on
 //! the Bypass icon `Message::Output` with
 //! [`OutputEvent::ToggleBypass`] ([`on_mouse`]); a left press with Ctrl held on the output-gain
-//! text is [`OutputEvent::Reset`]; a vertical drag on that text is the
-//! output-gain drag ([`output::GainDrag`]): its press is held through the pointer leaving the
+//! text or "100%" is its parameter's reset ([`output::Step::Reset`]); a vertical drag on either
+//! text is that parameter's drag ([`output::GainDrag`]): its press is held through the pointer leaving the
 //! bar or the window, its moves and wheel turns are captured, and it ends on its release
 //! wherever that lands (or on a new left press, its release lost). A left press on "Help" opens
 //! the Help menu on the press (`Message::OpenHelp`); a left press on the resize
@@ -56,6 +56,9 @@
 //! `BAR_TEXT_DISABLED`, `BAR_TEXT_MODIFIED`), re-exported here with `theme::shift_luma` for the
 //! bar's code and tests.
 
+pub mod confirm;
+#[cfg(test)]
+mod confirm_tests;
 pub mod draw;
 pub mod highlight;
 pub mod hint;
@@ -85,7 +88,7 @@ use crate::theme::Mode;
 pub use crate::theme::{BAR_TEXT, BAR_TEXT_DIM, BAR_TEXT_DISABLED, BAR_TEXT_MODIFIED, shift_luma};
 use highlight::Wake;
 use layout::{ANALYZER_VALUE, BarButton, Content, HELP, Icon, Readout, Tone};
-use output::GainDrag;
+use output::{Dragged, GainDrag, Step};
 pub use output::{Output, OutputEvent};
 
 /// The instance state the bars show: the undo flags of
@@ -107,7 +110,7 @@ pub struct BarState {
 }
 
 /// The left and right presses the bars captured and whose releases they still owe, the
-/// clickable item the captured left press landed on, the output-gain press, Shift and Ctrl.
+/// clickable item the captured left press landed on, the output text's press, Shift and Ctrl.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Held {
     pub(crate) left: bool,
@@ -132,7 +135,7 @@ pub struct Routed {
     pub capture: bool,
     /// The event completes a click on this item: a left press and its release on it.
     pub click: Option<BarButton>,
-    /// The output-gain drag's step or the reset this event makes.
+    /// The output gain's or Depth's drag step or reset this event makes.
     pub output: Option<OutputEvent>,
     /// The event is a captured left press on "Help": the Help menu opens.
     pub help: bool,
@@ -155,8 +158,8 @@ impl Held {
     }
 }
 
-/// Whether the bars of `regions` capture `event` ([`on_mouse`]'s capture; the output gain only
-/// sets the drag's values, never what is captured).
+/// Whether the bars of `regions` capture `event` ([`on_mouse`]'s capture; the output values only
+/// set the drag's values, never what is captured).
 pub fn route(
     held: &mut Held,
     event: &mouse::Event,
@@ -164,19 +167,19 @@ pub fn route(
     window: Size,
     at: Option<Point>,
 ) -> bool {
-    on_mouse(held, event, regions, window, at, 0.0).capture
+    on_mouse(held, event, regions, window, at, Output::default()).capture
 }
 
 /// What the bars of `regions` (their items and capture) do with `event`, the pointer at `at`
 /// relative to a `window`-sized canvas (inside or outside it; `None` when the shell has no
-/// position) and the output gain at `gain_db`.
+/// position) and the output section at `values` (the dragged texts' values at a press).
 ///
 /// **Capture:** a left/right press inside that [`layout::captures`] assigns to the bars (or on the
 /// preset name's text where it reaches past its item, [`layout::on_preset_name`]), and later
 /// the release of exactly that button. A new press of a button resets its slot (a release lost
 /// outside the window cannot leak into the next gesture); leaving the window clears both, so a
 /// bar press ends there and its release, wherever it lands, clicks nothing and reaches the
-/// layers beneath, which never saw the press. The output-gain press is the exception: like the
+/// layers beneath, which never saw the press. An output text's press is the exception: like the
 /// display's dot drag it is held through the leave (X11's implicit grab keeps sending
 /// its moves and its release), and its moves and wheel turns are captured too (a wheel goes
 /// nowhere meanwhile, as during a panel press). The bars never capture a display press or its
@@ -201,32 +204,36 @@ pub fn route(
 ///
 /// **Output value click**: a
 /// captured left press without Ctrl on "100%" or the output-gain text ([`layout::on_output_text`])
-/// whose release lands on the output value ([`layout::output_trigger`]) with no drag started:
-/// an unstarted [`GainDrag`] or a "100%" press (which starts none). A started drag gives only
-/// its [`OutputEvent::DragEnd`]; a Ctrl press is only the reset; a press whose release was lost
+/// whose release lands on the output value ([`layout::output_trigger`]) with no drag started
+/// (an unstarted [`GainDrag`] on either text). A started drag gives only
+/// its [`Step::End`]; a Ctrl press is only the reset; a press whose release was lost
 /// clicks nothing (the next press only ends its drag); leaving the window forgets the press.
 /// The output value is no [`BarButton`]: one message per event would drop a drag's end.
 ///
-/// **Output:** a captured left press on the output-gain text starts a [`GainDrag`]; its moves
-/// give [`OutputEvent::DragStart`] / [`OutputEvent::DragTo`], its release (anywhere, with or
-/// without a position) [`OutputEvent::DragEnd`] once started. A new left press while it is
-/// still held (its release lost) ends it first. With Ctrl held (Shift or not, the knobs' rule)
-/// that press is [`OutputEvent::Reset`] instead and starts no drag, so its moves and release
-/// step nothing; the reset ends a drag still held itself.
+/// **Output:** a captured left press on the output-gain text starts a [`GainDrag`] of the output
+/// gain, one on "100%" a [`GainDrag`] of Depth (review C22: one drag, its parameter named in
+/// every message, [`Dragged::event`]); its moves give [`Step::Start`] / [`Step::To`], its
+/// release (anywhere, with or without a position) [`Step::End`] once started. A new left press
+/// while it is still held (its release lost) ends it first. With Ctrl held (Shift or not, the
+/// knobs' rule) that press is the text's [`Step::Reset`] instead and starts no drag, so its
+/// moves and release step nothing; the reset ends a drag still held itself (the app ends either
+/// parameter's open bar gesture first).
 pub fn on_mouse(
     held: &mut Held,
     event: &mouse::Event,
     regions: &Regions,
     window: Size,
     at: Option<Point>,
-    gain_db: f64,
+    values: Output,
 ) -> Routed {
     use mouse::Event::{ButtonPressed, ButtonReleased, CursorLeft, CursorMoved, WheelScrolled};
     let inside = at.filter(|p| Rectangle::with_size(window).contains(*p));
     let button_at = |at: Option<Point>| at.and_then(|p| layout::button_at(regions, window, p));
     let left = |button| button == mouse::Button::Left;
-    let ended =
-        |drag: Option<GainDrag>| drag.filter(GainDrag::started).map(|_| OutputEvent::DragEnd);
+    let ended = |drag: Option<GainDrag>| {
+        drag.filter(GainDrag::started)
+            .map(|d| d.dragged().event(Step::End))
+    };
     let mut output = match *event {
         ButtonPressed(button) if left(button) => ended(held.drag.take()),
         _ => None,
@@ -280,13 +287,24 @@ pub fn on_mouse(
             // P-1: the preset list opens on the press, as `?`'s menu does.
             let name = |p| layout::on_preset_name(regions, window, p, held.name_width);
             presets = capture && has_list(regions) && inside.is_some_and(name);
-            let on_gain = inside.filter(|&p| capture && layout::on_output_gain(regions, window, p));
-            // Ctrl+click resets the output gain (user hands-on 2026-11-13). The
-            // Depth text ("100%") takes no input yet: its reset is the output panel task's.
-            if on_gain.is_some() && held.command {
-                output = Some(OutputEvent::Reset);
-            } else {
-                held.drag = on_gain.map(|p| GainDrag::press(p.y, gain_db));
+            // The text pressed, its parameter and value: the output gain or Depth ("100%").
+            let on = |p: &Point| {
+                let gain = layout::on_output_gain(regions, window, *p);
+                let scale = layout::on_gain_scale(regions, window, *p);
+                match (gain, scale) {
+                    (true, _) => Some((Dragged::Gain, values.gain_db)),
+                    (false, true) => Some((Dragged::Depth, values.gain_scale)),
+                    (false, false) => None,
+                }
+            };
+            let text = inside
+                .filter(|_| capture)
+                .and_then(|p| on(&p).map(|(d, v)| (d, p, v)));
+            // Ctrl+click resets the output gain (user hands-on 2026-11-13) and Depth
+            // (our own rule: Ctrl+click on "100%" resets it to 100 %).
+            match text {
+                Some((dragged, ..)) if held.command => output = Some(dragged.event(Step::Reset)),
+                _ => held.drag = text.map(|(d, p, v)| GainDrag::press(d, p.y, v)),
             }
             None
         }
@@ -775,7 +793,7 @@ impl canvas::Program<Message> for Bars {
     /// `Event::Click` of `Which::Analyzer`), a click on the output value (`Routed::output_click`)
     /// `Message::HoverPanel` with `Event::Click` of `Which::Output`, a left press on "Help"
     /// `Message::OpenHelp` and a left press on the resize grip `Message::OpenWindowSize`; each
-    /// step of the output-gain drag and the reset also publishes its message. Shift and Ctrl are
+    /// step of the output gain's or Depth's drag and their resets also publishes its message. Shift and Ctrl are
     /// read from the modifier events (never captured).
     fn update(
         &self,
@@ -822,7 +840,7 @@ impl canvas::Program<Message> for Bars {
         if matches!(event, mouse::Event::ButtonPressed(_)) {
             state.held.name_width = width;
         }
-        let routed = on_mouse(&mut state.held, event, self.3, size, at, self.1.gain_db);
+        let routed = on_mouse(&mut state.held, event, self.3, size, at, self.1);
         // The plugin redraws only on a published message or a redraw request (the shell), so a
         // change of the shown press asks for one; what is routed stays `on_mouse`'s.
         let redraw = self.follow(state, event, routed.capture, size, at);

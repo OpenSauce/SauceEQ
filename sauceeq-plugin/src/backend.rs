@@ -1714,6 +1714,8 @@ mod tests {
                 ParamValue::Bool(false),
             ),
             (ParamId::Analyzer(AnalyzerParam::Speed), ParamValue::Int(0)),
+            // Range 120 dB (index 2), the analyzer panel's Range row.
+            (ParamId::Analyzer(AnalyzerParam::Range), ParamValue::Int(2)),
             (
                 ParamId::Analyzer(AnalyzerParam::Freeze),
                 ParamValue::Bool(true),
@@ -1747,7 +1749,12 @@ mod tests {
         for (p, v) in sets {
             assert_eq!(snap.get(p), v, "{p:?}");
         }
-        assert_eq!(snap.analyzer.range, EqSnapshot::default().analyzer.range);
+        // The rejected index left the 120 dB set before it.
+        assert_eq!(
+            snap.analyzer.range,
+            sauceeq_ui::backend::AnalyzerRange::Db120
+        );
+        assert_ne!(snap.analyzer.range, EqSnapshot::default().analyzer.range);
         assert_eq!(snap, be.read_all());
     }
 

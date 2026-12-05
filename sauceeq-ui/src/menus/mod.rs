@@ -40,6 +40,7 @@
 //! [`DOUBLE_CLICK_MS`]: crate::widgets::pairing::DOUBLE_CLICK_MS
 //! [`DOUBLE_CLICK_MAX_PX`]: crate::widgets::pairing::DOUBLE_CLICK_MAX_PX
 
+pub mod analyzer;
 pub mod context;
 pub mod help;
 pub mod presets;

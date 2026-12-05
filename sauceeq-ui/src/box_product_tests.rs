@@ -1774,7 +1774,14 @@ pub(crate) mod b2 {
         let power = centre_of(&placed, Target::Power);
         let band = m.band;
         let (range_cell, context_cell) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
-        let cells = Some((Passed::new(&range_cell), Passed::new(&context_cell)));
+        // The analyzer lists' cell, never marked here (`smoke_tests::analyzer_panel` presses
+        // with a list open).
+        let list_cell = Rc::new(Cell::new(false));
+        let cells = Some((
+            Passed::new(&range_cell),
+            Passed::new(&context_cell),
+            Passed::new(&list_cell),
+        ));
         // The cells as the layers leave them for every press: (range, context).
         let run = |menus: &Option<crate::param_display::MenuCells>,
                    marks: (bool, bool),

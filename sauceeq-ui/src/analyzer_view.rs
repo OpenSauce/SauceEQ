@@ -20,6 +20,12 @@
 //! notifies once, `sauceeq-plugin` `audio.rs` `set_bypass`); the estimator's no-input hold turns
 //! that into a two-stage fade.
 //!
+//! Freeze ([`AnalyzerView::set_freeze`], the snapshot's `freeze`): both estimators suspend their
+//! release (`sauceeq_dsp::analyzer` module docs, "Freeze"), so the spectrum stops falling at once
+//! and holds its maximum; the attack is unchanged. A frozen view in silence lets the frame loop
+//! stop with its bins still drawn — they cannot move until audio arrives (which wakes it as
+//! always) or Freeze is cleared (which resumes the release, so the caller restarts the loop).
+//!
 //! Idle policy: [`AnalyzerView::idle`]; the wake path is documented in `sauceeq-plugin`'s `editor.rs`.
 //! "Drawn" is the display's rule: a bin is drawn when its level
 //! plus the tilt at its frequency is above the gray dB of the canvas bottom
@@ -216,6 +222,8 @@ pub struct AnalyzerView<S> {
     audio_amplitude: f32,
     /// Whether a bin of either spectrum is drawn.
     visible: bool,
+    /// Freeze is on in both estimators; a new resolution keeps it.
+    frozen: bool,
     /// Seconds since a source last delivered a sample at or above `audio_amplitude`
     /// (saturates).
     silent_for: f32,
@@ -271,6 +279,7 @@ impl<S: SampleSource> AnalyzerView<S> {
             draw_above: Vec::new(),
             audio_amplitude: 0.0,
             visible: false,
+            frozen: false,
             silent_for: IDLE_TIMEOUT_S,
             last_tick_micros: 0,
             drained_pre: 0,
@@ -378,10 +387,29 @@ impl<S: SampleSource> AnalyzerView<S> {
     }
 
     /// Whether the frame loop can stop (an idle window does not redraw): no audible
-    /// sample arrived for [`IDLE_TIMEOUT_S`] and no bin of either spectrum is drawn.
+    /// sample arrived for [`IDLE_TIMEOUT_S`] and no bin of either spectrum is drawn — or the
+    /// view is frozen, when drawn bins are held and cannot change without audio.
     #[must_use]
     pub fn idle(&self) -> bool {
-        self.silent_for >= IDLE_TIMEOUT_S && !self.visible
+        self.silent_for >= IDLE_TIMEOUT_S && (!self.visible || self.frozen)
+    }
+
+    /// Whether Freeze is on.
+    #[must_use]
+    pub fn frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Turns Freeze on or off in both estimators (the spectrum stops falling and holds
+    /// its maximum, at once; the attack is unchanged). Returns whether the state changed: a
+    /// cleared Freeze resumes the release, so a caller whose loop stopped on a frozen view
+    /// restarts it when [`Self::idle`] says so. Changes no drawn bin; does not allocate.
+    pub fn set_freeze(&mut self, on: bool) -> bool {
+        let changed = on != self.frozen;
+        self.pre.set_freeze(on);
+        self.post.set_freeze(on);
+        self.frozen = on;
+        changed
     }
 
     /// Gray dB of the canvas bottom the bins are judged against.
@@ -436,13 +464,17 @@ impl<S: SampleSource> AnalyzerView<S> {
     }
 
     /// Rebuilds both analyzers at a new resolution (the displayed spectrum
-    /// restarts from silence). Allocates; UI thread only.
+    /// restarts from silence). Freeze stays as it is: frozen, the new spectra rise from silence
+    /// with the attack and hold their new maximum (ours, INFERRED: the reference's Resolution change
+    /// while frozen is unobserved). Allocates; UI thread only.
     pub fn set_resolution(&mut self, resolution: Resolution) {
         if resolution != self.pre.resolution() {
             self.pre = SpectrumAnalyzer::new(resolution, self.sample_rate);
             self.post = SpectrumAnalyzer::new(resolution, self.sample_rate);
             self.pre.set_release_tau(self.release_tau_s);
             self.post.set_release_tau(self.release_tau_s);
+            self.pre.set_freeze(self.frozen);
+            self.post.set_freeze(self.frozen);
             self.rebuild_limits();
         }
     }
@@ -529,6 +561,177 @@ mod tests {
             .collect();
         assert_eq!(taus, [3.47, 1.74, 0.869, 0.43, 0.22]);
         assert_eq!(release_tau_of(AnalyzerSpeed::default()), 0.869);
+    }
+
+    /// A view at High over shared sources that has drawn 1 s of pink noise (≈ −20 dBFS RMS).
+    fn view_with_noise() -> (AnalyzerView<SharedSource>, [SharedSource; 2]) {
+        let sources = [SharedSource::new(), SharedSource::new()];
+        let mut view = AnalyzerView::new(
+            sources[0].clone(),
+            sources[1].clone(),
+            Resolution::High,
+            48_000.0,
+            &Regions::PRODUCT,
+        );
+        let noise = pink_noise(7, 48_000);
+        for source in &sources {
+            source.push(&noise);
+        }
+        assert!(view.tick(0.0), "the noise draws");
+        assert!(view.drawn() && !view.idle());
+        (view, sources)
+    }
+
+    /// Ticks `seconds` of 1/64 s frames without input; returns how many asked for a redraw.
+    fn tick_silence(view: &mut AnalyzerView<SharedSource>, seconds: f32) -> usize {
+        let frames = (seconds * 64.0) as usize;
+        (0..frames).filter(|_| view.tick(1.0 / 64.0)).count()
+    }
+
+    /// Freeze's hold and the idle rule: frozen in silence the drawn spectrum holds bit for bit, so the
+    /// loop may stop once [`IDLE_TIMEOUT_S`] passes without audio, bins still drawn; the same
+    /// view unfrozen is still releasing (drawn, not idle). Clearing Freeze reports a change,
+    /// leaves the view not idle (the release runs again) and it then falls to rest and goes idle.
+    #[test]
+    fn a_frozen_silent_view_goes_idle() {
+        let (mut view, _sources) = view_with_noise();
+        let (mut free, _free_sources) = view_with_noise();
+        assert!(view.set_freeze(true), "off → on is a change");
+        assert!(!view.set_freeze(true), "on → on is none");
+        assert!(view.frozen() && view.pre.frozen() && view.post.frozen());
+        let held = (view.pre_bins().to_vec(), view.post_bins().to_vec());
+        assert!(!view.idle(), "audio arrived just now");
+        assert_eq!(tick_silence(&mut view, 1.5), 0, "frozen: nothing to redraw");
+        assert_eq!((view.pre_bins().to_vec(), view.post_bins().to_vec()), held);
+        assert!(
+            view.drawn() && view.idle(),
+            "held on screen, the loop may stop"
+        );
+        let _ = tick_silence(&mut free, 1.5);
+        assert!(free.drawn() && !free.idle(), "unfrozen: still falling");
+        assert!(view.set_freeze(false), "on → off is a change");
+        assert!(!view.idle(), "the release runs again");
+        assert!(tick_silence(&mut view, 0.5) > 0, "falling");
+        assert!(view.pre_bins() != held.0.as_slice());
+        let _ = tick_silence(&mut view, 14.0);
+        assert!(!view.drawn() && view.idle(), "at rest");
+    }
+
+    /// A frozen, idle view wakes on new audio as an unfrozen one does: an audible sample makes
+    /// it not idle, and a louder tone rises above the held spectrum.
+    #[test]
+    fn a_frozen_view_wakes_on_new_audio() {
+        let (mut view, sources) = view_with_noise();
+        let _ = view.set_freeze(true);
+        let _ = tick_silence(&mut view, 1.5);
+        assert!(view.idle());
+        let hz = 1_000.0f64;
+        let tone: Vec<f32> = (0..4_800)
+            .map(|i| (0.5 * (std::f64::consts::TAU * hz * f64::from(i) / 48_000.0).sin()) as f32)
+            .collect();
+        let width = f64::from(view.pre.resolution().bin_width_hz(48_000.0));
+        let bin = (hz / width).round() as usize;
+        let before = view.post_bins()[bin];
+        for source in &sources {
+            source.push(&tone);
+        }
+        let _ = view.tick(0.0);
+        assert!(!view.idle(), "woken by audio");
+        assert!(
+            view.post_bins()[bin] > before,
+            "the tone rises above the held level"
+        );
+    }
+
+    /// A Resolution change while frozen restarts both spectra from silence, as it does unfrozen
+    /// (`set_resolution`), and keeps Freeze: the new spectra rise with new audio and hold it.
+    #[test]
+    fn a_resolution_change_while_frozen_restarts_from_silence_and_stays_frozen() {
+        let (mut view, sources) = view_with_noise();
+        let _ = view.set_freeze(true);
+        view.set_resolution(Resolution::Medium);
+        assert!(view.frozen() && view.pre.frozen() && view.post.frozen());
+        assert!(!view.drawn(), "restarted from silence");
+        assert!(view.pre_bins().iter().all(|&b| b == DB_FLOOR));
+        let noise = pink_noise(9, 24_000);
+        for source in &sources {
+            source.push(&noise);
+        }
+        assert!(view.tick(0.0) && view.drawn(), "the new spectra rise");
+        let held = view.pre_bins().to_vec();
+        assert_eq!(tick_silence(&mut view, 1.5), 0);
+        assert_eq!(view.pre_bins(), held.as_slice(), "and hold");
+        assert!(view.idle());
+    }
+
+    /// An app over shared sources whose snapshot has Freeze on, that drew 1 s of pink noise
+    /// and then ticked 2 s of silence; with its clock's start and the backend.
+    fn frozen_app_at_rest() -> (crate::app::SauceApp, crate::backend::MockBackend, Instant) {
+        use crate::app::{Message, SauceApp};
+        use crate::backend::{EqSnapshot, MockBackend};
+        use std::sync::Arc;
+        let mut snapshot = EqSnapshot::default();
+        snapshot.analyzer.freeze = true;
+        let mock = MockBackend::new(snapshot);
+        let (pre, post) = (SharedSource::new(), SharedSource::new());
+        let mut app = SauceApp::new(Arc::new(mock.clone())).with_analyzer_sources(
+            Box::new(pre.clone()),
+            Box::new(post.clone()),
+            48_000.0,
+        );
+        let noise = pink_noise(5, 48_000);
+        for source in [&pre, &post] {
+            source.push(&noise);
+        }
+        app.update(Message::HostChanged);
+        let t0 = Instant::now();
+        let at = |s: f32| t0 + Duration::from_secs_f32(s);
+        app.update(Message::Tick(at(0.0)));
+        let view = app.analyzer().expect("sources");
+        assert!(view.frozen() && view.drawn() && app.animating());
+        let held = view.pre_bins().to_vec();
+        for k in 1..=40u16 {
+            app.update(Message::Tick(at(f32::from(k) / 20.0)));
+        }
+        let view = app.analyzer().expect("sources");
+        assert!(!app.animating(), "frozen and silent: the loop stopped");
+        assert!(view.drawn() && view.pre_bins() == held.as_slice(), "held");
+        (app, mock, t0)
+    }
+
+    /// C11: the snapshot's Freeze reaches the view through `sync_analyzer_settings`; a frozen,
+    /// silent app stops its frame loop with the spectrum drawn ([`frozen_app_at_rest`]), and a
+    /// host clearing Freeze restarts it so the release runs to rest.
+    #[test]
+    fn the_snapshots_freeze_reaches_the_view_and_clearing_it_wakes_the_loop() {
+        use crate::app::Message;
+        use crate::backend::{AnalyzerParam, ParamId, ParamValue};
+        let (mut app, mock, t0) = frozen_app_at_rest();
+        let at = |s: f32| t0 + Duration::from_secs_f32(s);
+        assert!(mock.host_set(
+            ParamId::Analyzer(AnalyzerParam::Freeze),
+            ParamValue::Bool(false)
+        ));
+        app.update(Message::HostChanged);
+        assert!(!app.analyzer().expect("sources").frozen());
+        assert!(app.animating(), "cleared: the loop runs the release");
+        app.update(Message::Tick(at(3.0)));
+        app.update(Message::Tick(at(20.0)));
+        assert!(!app.animating(), "at rest");
+        assert!(!app.analyzer().expect("sources").drawn());
+    }
+
+    /// The same clearing made on the UI side (the state written, as a control's write leaves it)
+    /// restarts the stopped loop at the end of any message — here a frame tick, which does not
+    /// run the host wake path.
+    #[test]
+    fn a_ui_side_freeze_clear_wakes_the_stopped_loop() {
+        use crate::app::Message;
+        let (mut app, _mock, t0) = frozen_app_at_rest();
+        app.state_mut().snapshot.analyzer.freeze = false;
+        app.update(Message::Tick(t0 + Duration::from_secs(3)));
+        assert!(!app.analyzer().expect("sources").frozen());
+        assert!(app.animating(), "cleared: the loop runs the release");
     }
 
     #[test]

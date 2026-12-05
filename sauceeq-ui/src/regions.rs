@@ -321,6 +321,8 @@ pub enum ListKind {
     Size,
     /// The scaling list.
     Scaling,
+    /// An analyzer setting's choice list (the `?` menu's analyzer colours list).
+    Choice,
 }
 
 /// The light lists' token widths, px.
@@ -340,6 +342,8 @@ pub struct ListTokens {
     pub size: f32,
     /// `--sz-mn-scale-w`.
     pub scaling: f32,
+    /// `--sz-mn-choice-w`.
+    pub choice: f32,
 }
 
 impl ListTokens {
@@ -354,6 +358,7 @@ impl ListTokens {
             ListKind::Help => self.help,
             ListKind::Size => self.size,
             ListKind::Scaling => self.scaling,
+            ListKind::Choice => self.choice,
         }
     }
 }

@@ -201,29 +201,52 @@ pub fn in_clear(eq: &EqState, layout: &Layout, p: Point) -> bool {
 
 /// The overall curve's row at column `x`, the curve [`on_composite`] and [`in_clear`] (and so
 /// [`hit`], [`press_target`] and the hover) measure from: the summed curve as drawn
-/// ([`summed_row`] over the snapshot's bands; flat on 0 dB while the plug-in is bypassed, the
-/// snapshot's `output.bypass`, the flag the display draws with).
+/// ([`summed_row_at`] over the snapshot's bands under Depth, as [`drawn`]; flat on 0 dB while the
+/// plug-in is bypassed, the snapshot's `output.bypass`, the flag the display draws with).
 #[must_use]
 pub fn composite_y(eq: &EqState, layout: &Layout, x: f64) -> f64 {
-    summed_row(layout, &eq.snapshot.bands, eq.snapshot.output.bypass, x)
+    let output = &eq.snapshot.output;
+    summed_row_at(
+        layout,
+        &eq.snapshot.bands,
+        (output.bypass, output.gain_scale),
+        x,
+    )
 }
 
-/// The summed curve's row at column `x` over `slots`: the sum of the used bands' dB
-/// (`geometry::composite_db_at`'s sum, in its order), or the 0 dB row while `bypassed` — the row
-/// the summed curve is drawn on then (`draw::top_at`, `curves::draw_composite_flat`). The one row
-/// of both the zones ([`composite_y`]) and the ghost node's centre (`hover::look_on`).
+/// `band`'s parameters as its curve is drawn and hit-tested: under Depth (the snapshot's
+/// `output.gain_scale`, [`geometry::heard`]), as the display draws it (`draw::Bands::drawn`).
+/// Its dot stays on its own gain ([`dot_at`]).
+#[must_use]
+pub fn drawn(eq: &EqState, band: BandId) -> BandParams {
+    geometry::heard(
+        &eq.snapshot.band(band).params,
+        eq.snapshot.output.gain_scale,
+    )
+}
+
+/// The summed curve's row at column `x` over `slots`, every band under Depth `scale`
+/// ([`geometry::heard`]): the sum of the used bands' dB (`geometry::composite_db_at`'s sum, in
+/// its order), or the 0 dB row while `bypassed` — the row the summed curve is drawn on then
+/// (`draw::top_at`, `curves::draw_composite_flat`). The one row of both the zones
+/// ([`composite_y`]) and the ghost node's centre (`hover::look_on`).
 // Measured (both repeats 0 px): under global Bypass the ghost node sits on the flat 0 dB row at the
 // pointer's column ((664, 276), (580, 276)), none on the shaped response ((664, 220),
 // (580, 214): the band's hover). INFERRED: a press on the flat line under Bypass is the summed
 // curve's press (only the hover was traced; a press there is unmeasured).
-#[must_use]
-pub fn summed_row(layout: &Layout, slots: &[BandSlot], bypassed: bool, x: f64) -> f64 {
+pub(crate) fn summed_row_at(
+    layout: &Layout,
+    slots: &[BandSlot],
+    (bypassed, scale): (bool, f64),
+    x: f64,
+) -> f64 {
     if bypassed {
         return layout.y_of_db(0.0);
     }
     let f = layout.freq_of_x(x);
     let used = slots.iter().filter(|s| s.used);
-    layout.y_of_db(used.map(|s| geometry::band_db(&s.params, f)).sum())
+    let db = |s: &BandSlot| geometry::band_db(&geometry::heard(&s.params, scale), f);
+    layout.y_of_db(used.map(db).sum())
 }
 
 /// Whether a used band of `slots` has its dot under `p`: [`dot_at`]'s reach without its choice
@@ -293,8 +316,7 @@ pub fn near_own_curve(params: &BandParams, layout: &Layout, p: Point) -> bool {
 pub fn area_at(eq: &EqState, layout: &Layout, p: Point) -> Option<BandId> {
     let mut best: Option<(f64, BandId)> = None;
     for band in eq.used_bands() {
-        let params = &eq.snapshot.band(band).params;
-        if let Some(dist) = area_distance(params, layout, p)
+        if let Some(dist) = area_distance(&drawn(eq, band), layout, p)
             && best.is_none_or(|(d, _)| dist < d)
         {
             best = Some((dist, band));
@@ -313,7 +335,7 @@ pub fn band_curve_at(eq: &EqState, layout: &Layout, p: Point) -> Option<BandId> 
     let (f, zero) = (layout.freq_of_x(p.x), layout.y_of_db(0.0));
     let mut best: Option<(f64, BandId)> = None;
     for band in eq.used_bands() {
-        let y = layout.y_of_db(geometry::band_db(&eq.snapshot.band(band).params, f));
+        let y = layout.y_of_db(geometry::band_db(&drawn(eq, band), f));
         let dist = (p.y - y).abs();
         let off_zero = (y - zero).abs() > k::CURVE_HIT_PX;
         if dist <= k::CURVE_HIT_PX && off_zero && best.is_none_or(|(d, _)| dist < d) {

@@ -32,17 +32,22 @@ use crate::theme;
 use crate::widgets::pairing::DOUBLE_CLICK_MS;
 
 pub(crate) mod ab;
+mod analyzer_panel;
 pub(crate) mod band_clipboard;
+mod bar_depth;
 mod bar_look;
 mod bypass_view;
 pub(crate) mod context_menu;
 mod curve_drag;
 mod curve_moments;
+mod depth_curve;
 pub(crate) mod help_menu;
 mod hover_readout;
 pub(crate) mod hoverpanel;
 mod menu_look;
+mod output_panel;
 mod panel_look;
+mod panel_routing;
 mod plot_look;
 pub(crate) mod reset_and_slope_wheel;
 pub(crate) mod scale_zoom;
@@ -143,6 +148,20 @@ impl Rig {
 
     /// One shell iteration for any `event` (keyboard ones included), the cursor as it is.
     pub(crate) fn send_event(&mut self, event: Event) {
+        self.send_event_seen(event);
+    }
+
+    /// [`Rig::send`], returning the messages the interface published (each already through
+    /// `SauceApp::update`).
+    pub(crate) fn send_seen(&mut self, event: mouse::Event) -> Vec<crate::app::Message> {
+        if let mouse::Event::CursorMoved { position } = event {
+            self.cursor = mouse::Cursor::Available(position);
+        }
+        self.send_event_seen(Event::Mouse(event))
+    }
+
+    /// [`Rig::send_event`], returning the messages the interface published.
+    pub(crate) fn send_event_seen(&mut self, event: Event) -> Vec<crate::app::Message> {
         let cache = std::mem::take(&mut self.cache);
         let mut ui =
             UserInterface::build(self.app.view(), REFERENCE_SIZE, cache, &mut self.renderer);
@@ -151,9 +170,10 @@ impl Rig {
         let r = &mut self.renderer;
         let _ = ui.update(&events, self.cursor, r, &mut clipboard::Null, &mut messages);
         self.cache = ui.into_cache();
-        for message in messages {
+        for message in messages.clone() {
             self.app.update(message);
         }
+        messages
     }
 
     pub(crate) fn move_to(&mut self, x: f32, y: f32) {

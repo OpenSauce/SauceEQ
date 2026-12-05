@@ -51,8 +51,24 @@ fn scale_at(rig: &Rig) -> (f32, f32) {
 
 /// The centre of `w`'s panel rect in `rig`'s regions: a bare fill pixel (the panels are plain
 /// rounded rects), over the plot ([`ON_PANEL`] at the reference: the analyzer panel's centre).
+/// The output drawer's centre holds the Depth slider since part P4a: there, the centre
+/// column at the row between the knob's area and the Depth label, clear of every control.
+/// The analyzer drawer's centre holds the Resolution value since part P2b-2: there, the
+/// centre column at the row between the Range and the Resolution values.
 fn on_panel(rig: &Rig, w: Which) -> (u32, u32) {
-    let (x, y) = centre(panel_rect(w, rig.app.regions(), REFERENCE_SIZE));
+    let r = panel_rect(w, rig.app.regions(), REFERENCE_SIZE);
+    let (x, mut y) = centre(r);
+    if w == A {
+        use crate::hoverpanel::{Control::Setting as Value, controls::Setting};
+        let range = Value(Setting::Range).area();
+        let resolution = Value(Setting::Resolution).area();
+        y = r.y + (range.y + range.height + resolution.y) / 2.0;
+    }
+    if w == O {
+        let knob = crate::hoverpanel::Control::OutputKnob.area();
+        let label = crate::hoverpanel::output::DEPTH_LABEL_AT.1;
+        y = r.y + (knob.y + knob.height + label) / 2.0;
+    }
     (x as u32, y as u32)
 }
 

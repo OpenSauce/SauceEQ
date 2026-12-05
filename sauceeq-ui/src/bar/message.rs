@@ -34,7 +34,7 @@ use crate::hoverpanel::Which;
 use crate::menus::context::{self, Laid, Target};
 use crate::menus::presets::Listed;
 use crate::preset::PresetError;
-use crate::preset::store::{NameRule, name_rule};
+use crate::preset::store::{NameRule, RenameError, name_rule};
 use crate::regions::Regions;
 use crate::theme;
 use crate::widgets::text_entry::CARET_R;
@@ -61,6 +61,27 @@ pub const TEXTS: [&str; 15] = [
 /// The refused name's text when no P-31 rule is named (L-8's fallback).
 pub const FALLBACK: &str = "Not saved. The name is not allowed.";
 
+/// The rename's twelve texts (the preset-edit design's E-11), in the design's order:
+/// the nine name rules in L-8's order, the clash, the gone file, any other failure.
+pub const RENAME_TEXTS: [&str; 12] = [
+    "Not renamed. The name is empty.",
+    "Not renamed. A name has 64 characters at most.",
+    "Not renamed. The name is too long for a file.",
+    "Not renamed. No / \\ : * ? \" < > | in a name.",
+    "Not renamed. No control characters in a name.",
+    "Not renamed. A name cannot start with a full stop.",
+    "Not renamed. A name cannot end with a full stop.",
+    "Not renamed. Flat is the built-in preset\u{2019}s name.",
+    "Not renamed. Windows keeps this name for itself.",
+    "Not renamed. Another preset has this name.",
+    "Not renamed. The preset\u{2019}s file is gone.",
+    "Not renamed. The preset\u{2019}s file cannot be renamed.",
+];
+
+/// The delete's failure (the preset-edit design's E-11): any file-system error, the file
+/// still there.
+pub const DELETE_FAILED: &str = "Not deleted. The preset\u{2019}s file cannot be deleted.";
+
 /// Why a greyed preset row does not load (P-8, P-34, P-42).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Greyed {
@@ -85,8 +106,19 @@ pub enum Failure {
     LoadFailed,
     /// A greyed row's reason (texts 12 … 14).
     Greyed(Greyed),
-    /// `Set as default`'s marker not written (text 15).
+    /// `Set as default`'s marker not written (text 15); also a rename whose marker did not
+    /// follow (the file stays renamed; the message says the marker did not move).
     DefaultFailed,
+    /// Rename's field: the name breaks this P-31 rule (one text per rule).
+    RenameRefused(NameRule),
+    /// Rename's field: another preset has the name, ignoring case.
+    RenameClash,
+    /// Rename's field: the loaded preset's file is gone.
+    RenameGone,
+    /// Rename's field: any other failure of the rename.
+    RenameFailed,
+    /// The loaded preset's file not removed by a delete, the file still there.
+    DeleteFailed,
 }
 
 impl Failure {
@@ -94,6 +126,24 @@ impl Failure {
     #[must_use]
     pub fn refused(name: &str) -> Self {
         Self::Refused(name_rule(name))
+    }
+
+    /// The refusal of Rename's text `name`: [`Self::RenameRefused`] by the first P-31 rule it
+    /// breaks; [`Self::RenameFailed`] where no rule is named (the slice has no rename fallback).
+    #[must_use]
+    pub fn rename_refused(name: &str) -> Self {
+        name_rule(name).map_or(Self::RenameFailed, Self::RenameRefused)
+    }
+
+    /// What Rename's field shows for the store's `error` (E-4, the rename's twelve texts).
+    #[must_use]
+    pub fn rename_error(error: &RenameError) -> Self {
+        match error {
+            RenameError::Refused(rule) => Self::RenameRefused(*rule),
+            RenameError::Clash => Self::RenameClash,
+            RenameError::Gone => Self::RenameGone,
+            RenameError::Failed(_) => Self::RenameFailed,
+        }
     }
 
     /// The reason a listing entry greyed by `error` shows.
@@ -111,25 +161,35 @@ impl Failure {
     pub fn text(self) -> &'static str {
         let i = match self {
             Self::Refused(None) => return FALLBACK,
-            Self::Refused(Some(rule)) => match rule {
-                NameRule::Empty => 0,
-                NameRule::TooManyChars => 1,
-                NameRule::TooManyBytes => 2,
-                NameRule::ReservedChar => 3,
-                NameRule::ControlChar => 4,
-                NameRule::LeadingDot => 5,
-                NameRule::TrailingDot => 6,
-                NameRule::Flat => 7,
-                NameRule::DeviceName => 8,
-            },
+            Self::Refused(Some(rule)) => rule_index(rule),
             Self::SaveFailed => 9,
             Self::LoadFailed => 10,
             Self::Greyed(Greyed::Format) => 11,
             Self::Greyed(Greyed::NotPreset) => 12,
             Self::Greyed(Greyed::TooLarge) => 13,
             Self::DefaultFailed => 14,
+            Self::RenameRefused(rule) => return RENAME_TEXTS[rule_index(rule)],
+            Self::RenameClash => return RENAME_TEXTS[9],
+            Self::RenameGone => return RENAME_TEXTS[10],
+            Self::RenameFailed => return RENAME_TEXTS[11],
+            Self::DeleteFailed => return DELETE_FAILED,
         };
         TEXTS[i]
+    }
+}
+
+/// `rule`'s place in L-8's order (the save's texts 1 … 9 and the rename's nine rule texts alike).
+fn rule_index(rule: NameRule) -> usize {
+    match rule {
+        NameRule::Empty => 0,
+        NameRule::TooManyChars => 1,
+        NameRule::TooManyBytes => 2,
+        NameRule::ReservedChar => 3,
+        NameRule::ControlChar => 4,
+        NameRule::LeadingDot => 5,
+        NameRule::TrailingDot => 6,
+        NameRule::Flat => 7,
+        NameRule::DeviceName => 8,
     }
 }
 
@@ -491,4 +551,126 @@ pub fn view(layer: Layer<'_>) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod rename_text_tests {
+    //! The rename's texts (the preset-edit design's E-11; review N9: tested here,
+    //! not in `words_tests.rs`).
+
+    use super::{Failure, size_of, under_name};
+    use crate::hoverpanel::Which;
+    use crate::preset::PresetError;
+    use crate::preset::store::{NameRule as R, RenameError};
+    use crate::regions::Regions;
+    use crate::theme;
+    use iced::Size;
+
+    /// Each case maps to its text letter for letter (the slice's table: the marker, rename and the
+    /// delete's failure texts); the store's errors and a typed name map to their case; each text is
+    /// ≤ 68 characters, ends with one full stop, holds no "!", "…", "you" or "please"; every
+    /// block is ≤ 371 wide and fits L-2's place at 920 × 384 with and without the analyzer
+    /// drawer.
+    #[test]
+    fn rename_texts_are_the_slices_letter_for_letter() {
+        theme::load_fonts();
+        let table: [(Failure, &str); 14] = [
+            (
+                Failure::RenameRefused(R::Empty),
+                "Not renamed. The name is empty.",
+            ),
+            (
+                Failure::RenameRefused(R::TooManyChars),
+                "Not renamed. A name has 64 characters at most.",
+            ),
+            (
+                Failure::RenameRefused(R::TooManyBytes),
+                "Not renamed. The name is too long for a file.",
+            ),
+            (
+                Failure::RenameRefused(R::ReservedChar),
+                "Not renamed. No / \\ : * ? \" < > | in a name.",
+            ),
+            (
+                Failure::RenameRefused(R::ControlChar),
+                "Not renamed. No control characters in a name.",
+            ),
+            (
+                Failure::RenameRefused(R::LeadingDot),
+                "Not renamed. A name cannot start with a full stop.",
+            ),
+            (
+                Failure::RenameRefused(R::TrailingDot),
+                "Not renamed. A name cannot end with a full stop.",
+            ),
+            (
+                Failure::RenameRefused(R::Flat),
+                "Not renamed. Flat is the built-in preset\u{2019}s name.",
+            ),
+            (
+                Failure::RenameRefused(R::DeviceName),
+                "Not renamed. Windows keeps this name for itself.",
+            ),
+            (
+                Failure::RenameClash,
+                "Not renamed. Another preset has this name.",
+            ),
+            (
+                Failure::RenameGone,
+                "Not renamed. The preset\u{2019}s file is gone.",
+            ),
+            (
+                Failure::RenameFailed,
+                "Not renamed. The preset\u{2019}s file cannot be renamed.",
+            ),
+            (
+                Failure::DefaultFailed,
+                "Not set as default. The preset folder cannot be written to.",
+            ),
+            (
+                Failure::DeleteFailed,
+                "Not deleted. The preset\u{2019}s file cannot be deleted.",
+            ),
+        ];
+        assert_eq!(Failure::rename_refused("  "), table[0].0);
+        assert_eq!(Failure::rename_refused("a/b"), table[3].0);
+        assert_eq!(Failure::rename_refused(".x"), table[5].0);
+        assert_eq!(Failure::rename_refused("FLAT"), table[7].0);
+        assert_eq!(Failure::rename_refused("Drum bus"), table[11].0);
+        let rename = |e: RenameError| Failure::rename_error(&e);
+        assert_eq!(rename(RenameError::Refused(R::DeviceName)), table[8].0);
+        assert_eq!(rename(RenameError::Clash), table[9].0);
+        assert_eq!(rename(RenameError::Gone), table[10].0);
+        let failed = RenameError::Failed(PresetError::BuiltIn);
+        assert_eq!(rename(failed), table[11].0);
+
+        let small = Size::new(920.0, 384.0);
+        let regions = &Regions::PRODUCT;
+        let drawer = crate::hoverpanel::layer::panel_rect(Which::Analyzer, regions, small);
+        for (failure, want) in table {
+            let text = failure.text();
+            assert_eq!(text, want, "{failure:?}");
+            let chars = text.chars().count();
+            assert!(chars <= 68, "{text:?}: {chars} characters");
+            assert!(text.ends_with('.') && !text.ends_with(".."), "{text:?}");
+            let lower = text.to_lowercase();
+            for banned in ["!", "\u{2026}", "please"] {
+                assert!(!lower.contains(banned), "{text:?}: {banned:?}");
+            }
+            let words: Vec<&str> = lower
+                .split(|c: char| !c.is_alphanumeric() && c != '\u{2019}')
+                .collect();
+            assert!(!words.contains(&"you"), "{text:?}");
+            let size = size_of(text);
+            assert!(size.width <= 371.0, "{text:?}: block {}", size.width);
+            for drawers in [&[][..], &[drawer][..]] {
+                let b = under_name(regions, small, size, drawers).expect("the name");
+                assert!(b.x >= 4.0 && b.x + b.width <= small.width - 4.0, "{text:?}");
+                assert!(
+                    drawers.iter().all(|d| b.x + b.width <= d.x - 4.0),
+                    "{text:?}"
+                );
+            }
+        }
+    }
 }

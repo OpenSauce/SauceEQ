@@ -58,6 +58,14 @@
 //! INFERRED mechanism). Digital silence that does arrive (a stopped transport pushing zeros) is
 //! input: the steps go on, F falls with the window, and no hold applies.
 //!
+//! **Freeze** ([`SpectrumAnalyzer::set_freeze`]; the design: "stop falling"; measured: "stops falling
+//! and holds its maximum"). While frozen the release is suspended and nothing else changes: the
+//! attack (stage 2's one-pole, then L following F upward at once) runs as always, so a rise above
+//! the held level takes the same updates it takes unfrozen, and a bin never falls. Setting it
+//! takes the law back to what is drawn (the release since the last refresh was never shown), so
+//! the drawn bins stop at once and a frozen analyzer without a rise reports nothing from `poll`.
+//! Clearing it resumes the release from the held level at τ from the next poll.
+//!
 //! **Idle and the floor value.** After the release, a bin within [`REST_SNAP_DB`] above F snaps
 //! onto it; `poll` returns `None` when no step is pending and no drawn bin changed at a no-step
 //! refresh (or none was due). A bin resting on its silence floor reads [`DB_FLOOR`] (the
@@ -258,6 +266,8 @@ pub struct SpectrumAnalyzer {
     since_input_s: f32,
     /// The input was cleared after the hold and nothing arrived since.
     input_cleared: bool,
+    /// Freeze is on: the release is suspended (module docs, "Freeze").
+    frozen: bool,
     frames_computed: u64,
 }
 
@@ -330,6 +340,7 @@ impl SpectrumAnalyzer {
             input_since_poll: false,
             since_input_s: 0.0,
             input_cleared: true,
+            frozen: false,
             frames_computed: 0,
         }
     }
@@ -396,6 +407,29 @@ impl SpectrumAnalyzer {
         } else {
             DEFAULT_RELEASE_TAU_S
         };
+    }
+
+    /// Whether Freeze is on ([`Self::set_freeze`]).
+    #[must_use]
+    pub fn frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Turns Freeze on or off (module docs, "Freeze"). On: the release is suspended from now on
+    /// and the law is taken back to the drawn bins, so what is shown is what is held; the attack
+    /// is unchanged. Off: the release resumes from the held level at the current τ from the next
+    /// poll. Setting the current state changes nothing. Does not allocate.
+    pub fn set_freeze(&mut self, on: bool) {
+        if on && !self.frozen {
+            let drawn = self.bins_db.iter().zip(&self.floor_db);
+            for (level, (&bin, &floor)) in self.level_db.iter_mut().zip(drawn) {
+                // `shown` reads DB_FLOOR for a bin at rest on its floor. The law is never above
+                // the drawn bins (a rise refreshes them in the same poll); `max` keeps it so.
+                let drawn = if bin <= floor { floor } else { bin };
+                *level = level.max(drawn);
+            }
+        }
+        self.frozen = on;
     }
 
     /// Sets every bin's silence floor to `floor_at(bin centre in Hz)` dB (a non-finite result
@@ -532,6 +566,9 @@ impl SpectrumAnalyzer {
             let level = self.level_db[i];
             self.level_db[i] = if peak >= level {
                 peak
+            } else if self.frozen {
+                // Freeze: the release is suspended; the rise above stays the attack's.
+                level
             } else {
                 let released = target + (level - target) * keep;
                 if released - target < REST_SNAP_DB {
@@ -1580,6 +1617,128 @@ mod tests {
         assert_eq!(ANALYSIS_STEPS_PER_S, 30.0);
         assert_eq!(ATTACK_TAU_DIVISOR, 4.0);
         assert_eq!(REST_SNAP_DB, 0.01);
+    }
+
+    /// Freeze ("stop falling"; measured: "holds its maximum"): set mid-release, between
+    /// two refreshes, the drawn bins stop at once and stay bit-identical — through 10 s without
+    /// input (`poll` reports nothing) and 5 s of pushed digital silence — while the same
+    /// analyzer unfrozen falls to rest.
+    #[test]
+    fn freeze_holds_the_maximum_and_does_not_fall() {
+        let run = |freeze: bool| {
+            let mut a = settled_on_tone(Resolution::Low, 22, -12.0);
+            a.clear_input();
+            // 0.3 s of release, then one more frame: the law is a frame below the drawn bins.
+            for _ in 0..19 {
+                let _ = a.poll(FRAME_S);
+            }
+            let drawn = a.bins_db().to_vec();
+            assert!(drawn[22] < -12.0 && drawn[22] > -60.0, "{}", drawn[22]);
+            a.set_freeze(freeze);
+            assert_eq!(a.frozen(), freeze);
+            let reports: usize = (0..600).filter(|_| a.poll(FRAME_S).is_some()).count();
+            (a, drawn, reports)
+        };
+        let (mut frozen, drawn, reports) = run(true);
+        assert_eq!(reports, 0, "frozen without input: nothing to redraw");
+        assert_eq!(frozen.bins_db(), drawn.as_slice(), "held at once");
+        let zeros = vec![0.0f32; CHUNK];
+        for _ in 0..(5 * SAMPLE_RATE as usize / CHUNK) {
+            frozen.push(&zeros);
+            let _ = frozen.poll(FRAME_S);
+        }
+        assert_eq!(frozen.bins_db(), drawn.as_slice(), "digital silence: held");
+        let (unfrozen, _, _) = run(false);
+        assert!(
+            unfrozen.bins_db().iter().all(|&b| b == DB_FLOOR),
+            "fell to rest"
+        );
+    }
+
+    /// P3's law: while frozen the attack is unchanged. A frozen and an unfrozen analyzer fed the
+    /// same signal draw bit-identical bins while it rises (the attack's one-pole, pinned by
+    /// `attack_first_drawn_to_within_0_1_db_per_resolution`); after it ends the frozen one holds
+    /// the highest level the unfrozen one drew; a louder tone then rises above the held level
+    /// exactly as it does unfrozen — never a jump to max(held, frame).
+    #[test]
+    fn freeze_leaves_the_attack_unchanged() {
+        let r = Resolution::Medium;
+        let hz = bin_hz(r, BIN);
+        let rate = SAMPLE_RATE as usize;
+        let mut frozen = SpectrumAnalyzer::new(r, SAMPLE_RATE);
+        let mut free = SpectrumAnalyzer::new(r, SAMPLE_RATE);
+        frozen.set_freeze(true);
+        let both = |frozen: &mut SpectrumAnalyzer, free: &mut SpectrumAnalyzer, s: &[f32]| {
+            let mut pairs = Vec::new();
+            for chunk in s.chunks(CHUNK) {
+                for a in [&mut *frozen, &mut *free] {
+                    a.push(chunk);
+                    let _ = a.poll(FRAME_S);
+                }
+                pairs.push((frozen.bins_db()[BIN], free.bins_db()[BIN]));
+            }
+            pairs
+        };
+        let mut onset = vec![0.0f32; rate / 5];
+        onset.extend(sine(hz, -12.0, rate / 2));
+        // Frozen draws the highest level unfrozen has drawn: the same rise, and where a frame of
+        // the steady tone comes out a hair lower, unfrozen follows it down and frozen does not.
+        let mut peak = f32::NEG_INFINITY;
+        for (i, (f, u)) in both(&mut frozen, &mut free, &onset).into_iter().enumerate() {
+            peak = peak.max(u);
+            assert_eq!(f.to_bits(), peak.to_bits(), "rise, poll {i}: {f} vs {u}");
+        }
+        let fall = both(&mut frozen, &mut free, &vec![0.0f32; rate]);
+        peak = fall.iter().fold(peak, |m, p| m.max(p.1));
+        let held = frozen.bins_db()[BIN];
+        assert_eq!(
+            held.to_bits(),
+            peak.to_bits(),
+            "holds the highest drawn level"
+        );
+        assert!((held - -12.0).abs() < 0.1, "held at the tone: {held}");
+        assert!(fall.iter().all(|p| p.0 == held), "frozen: no fall");
+        assert!(free.bins_db()[BIN] < held - 6.0, "unfrozen: falls");
+        let louder = sine(hz, -6.0, rate / 2);
+        let rise = both(&mut frozen, &mut free, &louder);
+        // Frozen draws the highest of the held level and every level unfrozen drew since: the
+        // same rise, and on a steady tone no tiny release after a frame a hair lower.
+        let mut highest = held;
+        for (i, &(f, u)) in rise.iter().enumerate() {
+            highest = highest.max(u);
+            assert_eq!(
+                f.to_bits(),
+                highest.to_bits(),
+                "louder, poll {i}: {f} vs {u}"
+            );
+        }
+        let (f, u) = rise[rise.len() - 1];
+        assert!(
+            (f - -6.0).abs() < 0.1 && (u - -6.0).abs() < 0.1,
+            "at the louder tone: {f}, {u}"
+        );
+        let first_above = rise.iter().position(|p| p.1 > held).unwrap_or(rise.len());
+        assert!(
+            first_above > 0 && rise[first_above].0 == rise[first_above].1,
+            "no jump"
+        );
+    }
+
+    /// Clearing Freeze resumes the release from the held level at τ: after 2 s frozen without
+    /// input (the input cleared at 0.57 s, the target −104 dB), 0.5 s unfrozen draws
+    /// −104 + (L0 + 104)·e^(−0.5 / 0.869) (Freeze's release law and Medium's τ).
+    #[test]
+    fn freeze_off_resumes_the_release_from_the_held_level() {
+        let mut a = settled_on_tone(Resolution::Low, 22, -12.0);
+        a.set_freeze(true);
+        assert!(a.poll(2.0).is_none(), "frozen: nothing moves");
+        let l0 = a.bins_db()[22];
+        assert!((l0 - -12.0).abs() < 0.1, "held: {l0}");
+        a.set_freeze(false);
+        assert!(a.poll(0.5).is_some(), "the release runs again");
+        let want = -104.0 + (l0 + 104.0) * (-0.5f32 / 0.869).exp();
+        let got = a.bins_db()[22];
+        assert!((got - want).abs() < 1e-3, "{got} vs {want}");
     }
 
     /// The release τ setter takes any finite positive value and restores the default otherwise.

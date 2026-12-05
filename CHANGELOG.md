@@ -6,6 +6,37 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
+Analyzer and output: the two panels in the bar work.
+
+### Added
+
+- **Analyzer panel:** turn the Pre and Post spectra on and off, freeze the display (a click
+  toggles it; held down, it freezes only while held), and choose Range, Resolution, Speed and
+  Tilt from lists. Each change is one undo step and is saved with the session.
+- **Output panel:** the output gain knob, Depth (scales every band's gain at once), Auto gain,
+  Phase invert and the meter's switch. A click on the bar's output value opens it; dragging that
+  value still changes the output gain.
+- **Analyzer colours:** the `?` menu offers Two-tone, Grey, Prism and Heat for the spectrum. The
+  choice holds for every instance on the machine; it is not stored in a session or a preset.
+- **Presets:** Rename and Delete in the preset list. Delete asks before it removes the file. A
+  name that cannot be used, or a file that cannot be renamed or deleted, is explained in a short
+  message.
+
+### Changed
+
+- The output gain reads as a whole number from 10 dB (`-12 dB`), with one decimal below that.
+
+### Fixed
+
+- macOS: characters typed with Option are entered in text fields.
+
+### Known gaps
+
+- No help hints or value tooltips on the controls yet.
+- The output gain can be dragged and reset, but not typed in.
+
 ## [0.2.0] - 2026-11-29
 
 No dead ends: every control that shows does something.

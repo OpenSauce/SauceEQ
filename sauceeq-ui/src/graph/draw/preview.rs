@@ -160,7 +160,8 @@ pub fn draw_curve_faded(
     let Some(index) = free_band(bands) else {
         return;
     };
-    let (path, look) = stroke(layout, &band, dashed, index);
+    // Drawn as heard: the band a click would make under Depth (`Bands::drawn`).
+    let (path, look) = stroke(layout, &bands.drawn(&band), dashed, index);
     let look = CurveLook {
         colour: faded(look.colour, f64::from(k)),
         ..look
@@ -196,6 +197,7 @@ pub fn draw_fill_faded(
         return;
     };
     frame.with_clip(layout.plot(), |f| {
+        let band = bands.drawn(&band);
         fill(f, layout, &band, faded(fill_colour(index), f64::from(k)));
     });
 }

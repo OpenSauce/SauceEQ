@@ -342,13 +342,13 @@ pub const fn stack_index(layer: BoxLayer) -> usize {
 }
 
 /// The menus' per-press cells a box over the band controls reads:
-/// the range drop-down layer's and the right-click menus' layer's [`Passed`], each set
-/// for every press the layer sees to whether that press closed its menu and goes on (the
-/// right-click menus' never for a right press, their rule 2). Their shields take such a press
-/// where the box is (`menus::range::Shield`: it only closes the menu); a box over the band
-/// controls lies above those shields and below both layers, so it keeps their rule itself on the
-/// same cells (`draw::ParamDisplay`), read, never spent.
-pub type MenuCells = (Passed, Passed);
+/// the range drop-down layer's, the right-click menus' layer's and the analyzer lists' layer's
+/// [`Passed`], each set for every press the layer sees to whether that press closed its menu or
+/// list and goes on (the right-click menus' never for a right press, their rule 2). Their
+/// shields take such a press where the box is (`menus::range::Shield`: it only closes the menu);
+/// a box over the band controls lies above those shields and below the three layers, so it keeps
+/// their rule itself on the same cells (`draw::ParamDisplay`), read, never spent.
+pub type MenuCells = (Passed, Passed, Passed);
 
 /// A menu of the box's own that is open: its button is
 /// drawn engaged while it is open.

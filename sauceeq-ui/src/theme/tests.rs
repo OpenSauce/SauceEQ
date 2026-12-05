@@ -905,6 +905,13 @@ pin_table! {
     analyzer_twotone_post_fill: ANALYZER_TWOTONE_POST_FILL,
     analyzer_twotone_add_fill: ANALYZER_TWOTONE_ADD_FILL,
     analyzer_twotone_cut_fill: ANALYZER_TWOTONE_CUT_FILL,
+    // Prism's and Heat's seven stops a role.
+    analyzer_prism_fill: ANALYZER_PRISM_FILL,
+    analyzer_prism_line: ANALYZER_PRISM_LINE,
+    analyzer_prism_pre: ANALYZER_PRISM_PRE,
+    analyzer_heat_fill: ANALYZER_HEAT_FILL,
+    analyzer_heat_line: ANALYZER_HEAT_LINE,
+    analyzer_heat_pre: ANALYZER_HEAT_PRE,
     band_pops: BAND_POPS,
     band_multi_pop: BAND_MULTI_POP,
     band_pop_text: BAND_POP_TEXT,
@@ -1024,7 +1031,7 @@ fn theme_both_palettes_hold_todays_values() {
 
 /// The fields the colour roles fill with a light value (the roles, the band colours and the
 /// derived roles they re-point): `LIGHT` sets each, the rest are the dark palette's (`..DARK`).
-const LIGHT_FILLED: [&str; 105] = [
+const LIGHT_FILLED: [&str; 111] = [
     "display_bg_stops",
     "display_bg_top",
     "display_bg_mid",
@@ -1098,6 +1105,13 @@ const LIGHT_FILLED: [&str; 105] = [
     "analyzer_twotone_post_fill",
     "analyzer_twotone_add_fill",
     "analyzer_twotone_cut_fill",
+    // Prism's and Heat's stops, each with its light value.
+    "analyzer_prism_fill",
+    "analyzer_prism_line",
+    "analyzer_prism_pre",
+    "analyzer_heat_fill",
+    "analyzer_heat_line",
+    "analyzer_heat_pre",
     "band_pops",
     "band_multi_pop",
     // The text on a pop block.
@@ -1357,15 +1371,15 @@ fn palette_tables_count_101_108_108_rows() {
     let rows = pin_rows();
     assert_eq!(
         rows.len(),
-        112,
-        "112 constant rows (each look change edits this count and its own rows)"
+        118,
+        "118 constant rows (each look change edits this count and its own rows)"
     );
     let (rows, derived) = (pin_rows(), derived_rows());
     assert_eq!(
         rows.len() + derived.len(),
-        116,
-        "116 palette fields (each look change edits this count and its own rows)"
+        122,
+        "122 palette fields (each look change edits this count and its own rows)"
     );
     let rows = name_rows();
-    assert_eq!(rows.len(), 116);
+    assert_eq!(rows.len(), 122);
 }

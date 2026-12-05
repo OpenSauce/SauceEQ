@@ -251,7 +251,7 @@ mod b {
         let background = items::rows(eq, Target::Background);
         assert_eq!(size(&background), (155.0, 183.0), "the background menu");
         let help = items::rows(eq, Target::Help(Some(Lists::fresh())));
-        assert_eq!(size(&help), (190.0, 133.0), "the ? menu");
+        assert_eq!(size(&help), (190.0, 154.0), "the ? menu");
         let sub = |label: &str| band_rows[index(&band_rows, label)].submenu().expect("rows");
         assert_eq!(size(sub(items::SHAPE)), (150.0, 222.0), "the shape submenu");
         assert_eq!(size(sub(items::SLOPE)), (124.0, 180.0), "the slope submenu");
@@ -1724,12 +1724,13 @@ mod b {
             }
         }
 
-        /// The `?` menu (the rows main has): the `?` menu 190 × 104 at x 993 … 1183, y 27 …
-        /// 131 — the three switches in one well (rows 21 high from y 33) in the design's order
-        /// (`Hover box`, `New-band preview`, `Auto-expand range`), each checked
-        /// while on, then the third well, `Window size ▸` on y 104
-        /// (12 + 4 · 21 + 8). The order read twice: each row's text, and a press on each switch row
-        /// through the app turning off that row's switch (and only it).
+        /// The `?` menu (the rows main has), its wells in the menu's order, each holding its rows
+        /// that exist: the `?` menu 190 × 154 at x 993 … 1183, y 27 … 181 — the three switches in
+        /// one well (rows 21 high from y 33) in the design's order (`Hover box`,
+        /// `New-band preview`, `Auto-expand range`), each checked while on; then the third well,
+        /// `Window size ▸` on y 104 and `Analyzer colours ▸` its last row on y 125; then the last
+        /// well, `About SauceEQ` on y 154. The order read twice: each row's text, and a press on
+        /// each switch row through the app turning off that row's switch (and only it).
         #[test]
         fn help_menu_rows_and_switch_order() {
             crate::theme::load_fonts();
@@ -1741,9 +1742,9 @@ mod b {
             };
             let mut shell = Shell::with(bell(), Mode::Dark);
             let (rows, laid, place) = open(&mut shell);
-            assert_eq!(place.outer, r(993.0, 27.0, 190.0, 133.0));
+            assert_eq!(place.outer, r(993.0, 27.0, 190.0, 154.0));
             let ys: Vec<f32> = place.rows(&laid).iter().map(|r| r.y).collect();
-            let want_ys = [33.0, 54.0, 75.0, 96.0, 104.0, 125.0, 133.0];
+            let want_ys = [33.0, 54.0, 75.0, 96.0, 104.0, 125.0, 146.0, 154.0];
             assert_eq!(ys, want_ys, "three wells");
             let labels: Vec<_> = rows.iter().map(Row::label).collect();
             let want = [
@@ -1752,6 +1753,7 @@ mod b {
                 Some("Auto-expand range"),
                 None,
                 Some("Window size"),
+                Some("Analyzer colours"),
                 None,
                 Some("About SauceEQ"),
             ];
@@ -1762,6 +1764,7 @@ mod b {
                     .all(|r| matches!(r, Row::Action { checked: true, .. }))
             );
             assert!(rows[4].submenu().is_some(), "`Window size ▸`");
+            assert!(rows[5].submenu().is_some(), "`Analyzer colours ▸`");
             let pressed = [
                 DisplaySwitch::ParamBox,
                 DisplaySwitch::Previews,
@@ -1782,7 +1785,8 @@ mod b {
         /// `kind_of` tells every list the layer
         /// opens — so each takes its own token width — without its fallback: the band menu (a
         /// Bell, a bypassed Bell, a Low Cut), the background menu (bands, no band), the `?` menu,
-        /// the size list and their submenus; rows a command does not tell (only `Paste`) go by
+        /// its analyzer colours list (its own `Choice`, not the size list's kind), the size list
+        /// and their submenus; rows a command does not tell (only `Paste`) go by
         /// their submenu, and with none to go by, to the band menu.
         #[test]
         fn kind_of_tells_every_list_the_layer_opens() {
@@ -1810,6 +1814,12 @@ mod b {
             assert_eq!(kind_of(&empty), ListKind::Background, "no band");
             let help = crate::menus::help::rows(Default::default(), Some(&Lists::fresh()));
             assert_eq!(kind_of(&help), ListKind::Help);
+            let colours = submenu_rows(&help, "Analyzer colours");
+            assert_eq!(
+                kind_of(colours),
+                ListKind::Choice,
+                "the analyzer colours list"
+            );
             let lists = Lists {
                 state: WindowState::default(),
                 monitor: None,
@@ -2462,7 +2472,7 @@ mod b {
         /// From `?`: the size
         /// list 132 × 125 beside `?` to its left, 2 px off — x W − 328 … W − 196 — its first row
         /// level with `Window size` (y 104), so its top 98 (6 above); 859 … 991 × 98 … 223 at
-        /// 1187 × 712, 592 … 724 at 920 × 384. `?` (993 … 1183 × 27 … 131) stays open and drawn
+        /// 1187 × 712, 592 … 724 at 920 × 384. `?` (993 … 1183 × 27 … 181) stays open and drawn
         /// under it, `Window size` in the open look while the pointer is in the list;
         /// the list in the list form, `1312 × 668` (the default) checked.
         #[test]
@@ -2470,7 +2480,7 @@ mod b {
             crate::theme::load_fonts();
             for (mode, p) in [(Mode::Dark, &DARK), (Mode::Light, &LIGHT)] {
                 let (mut shell, (_, laid, place), w) = from_help(mode, WindowState::default());
-                assert_eq!(place.outer, r(993.0, 27.0, 190.0, 133.0), "{mode:?}: `?`");
+                assert_eq!(place.outer, r(993.0, 27.0, 190.0, 154.0), "{mode:?}: `?`");
                 let (_, list) = place.sub.expect("the size list open");
                 assert_eq!(list, r(859.0, 98.0, 132.0, 125.0), "{mode:?}");
                 let parent = place.rows(&laid)[w];
@@ -2499,7 +2509,7 @@ mod b {
                 assert!(nearest(&img, check, p.menu_text) <= 8, "{mode:?}: checked");
             }
             let (small, _) = help_placed(SMALL, WindowState::default(), false);
-            assert_eq!(small.outer, r(726.0, 27.0, 190.0, 133.0));
+            assert_eq!(small.outer, r(726.0, 27.0, 190.0, 154.0));
             assert_eq!(
                 small.sub.map(|(_, s)| s),
                 Some(r(592.0, 98.0, 132.0, 125.0))

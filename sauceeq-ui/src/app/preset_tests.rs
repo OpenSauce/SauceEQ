@@ -1576,7 +1576,7 @@ mod save_field {
 
     /// The product rig ([`Rig`], 1187 × 712) on a backend at [`start`] and a [`stocked`] store,
     /// `Flat` loaded, the call log cleared.
-    fn ui_rig() -> (TempStore, Rig) {
+    pub(super) fn ui_rig() -> (TempStore, Rig) {
         let temp = stocked();
         let mut rig = Rig::with_regions(start(), &Regions::PRODUCT);
         let backend: Arc<dyn ParamBackend> = Arc::new(rig.mock.clone());
@@ -1615,7 +1615,7 @@ mod save_field {
 
     /// The open field as drawn ([`Shown`]: its text and its caret or selection), read through
     /// the live widget tree.
-    fn drawn(rig: &mut Rig) -> Option<Shown> {
+    pub(super) fn drawn(rig: &mut Rig) -> Option<Shown> {
         use iced::advanced::widget::{Id, Operation};
         struct Find(Option<Shown>);
         impl Operation for Find {
@@ -1642,7 +1642,7 @@ mod save_field {
     }
 
     /// The field drawn with `text` wholly selected (an empty text: the caret at the start).
-    fn selected(text: &str) -> Shown {
+    pub(super) fn selected(text: &str) -> Shown {
         let n = text.chars().count();
         let mark = if n == 0 {
             Mark::Caret(0)
@@ -2383,7 +2383,15 @@ mod list {
         };
         let mut want = vec![s("Flat"), None];
         want.extend_from_slice(names);
-        want.extend([None, s("Save"), s("Save as"), s("Set as default")]);
+        // `Rename` and `Delete` after the three actions (E-1: each shown once its act exists).
+        want.extend([
+            None,
+            s("Save"),
+            s("Save as"),
+            s("Set as default"),
+            s("Rename"),
+            s("Delete"),
+        ]);
         assert_eq!(labels, want, "case-blind file system: {case_blind}");
     }
 
@@ -2412,9 +2420,10 @@ mod list {
         assert_eq!(rig.app.preset_label(), long);
     }
 
-    /// P-5, the list's column rule: past 27 saved presets at 1187 × 712 further columns of 32 open right of
-    /// the first, 2 px apart, from y 23; a row there is picked as any other. At 920 × 384 the
-    /// first column holds 11, a further column 16, at x 362, then 502.
+    /// P-5, the list's column rule with five action rows (E-2): past 25 saved presets at
+    /// 1187 × 712 further columns of 32 open right of the first, 2 px apart, from y 23; a row
+    /// there is picked as any other. At 920 × 384 the first column holds 9, a further column 16,
+    /// at x 362, then 502.
     #[test]
     fn p5_further_columns_at_712_and_384() {
         let temp = TempStore::new("list-columns");
@@ -2429,23 +2438,25 @@ mod list {
         assert_eq!(
             laid.size(),
             size(180.0, 679.0),
-            "27 in the first: y 23 … 702"
+            "25 in the first (E-2): y 23 … 702"
         );
         let column = |x, height| Rectangle::new(Point::new(x, 23.0), size(180.0, height));
         assert_eq!(
             laid.further_columns(),
-            [column(576.0, 684.0), column(758.0, 54.0)]
+            [column(576.0, 684.0), column(758.0, 96.0)]
         );
         let y = |label| row_rect(&rig.app, label).y;
-        assert_eq!(y("p26"), 37.0 + 21.0 * 27.0, "the first column's last");
-        assert_eq!(y("Save"), 66.0 + 21.0 * 27.0);
-        assert_eq!(y("Set as default"), 108.0 + 21.0 * 27.0);
-        let p27 = Rectangle::new(Point::new(582.0, 29.0), size(168.0, 21.0));
-        assert_eq!(row_rect(&rig.app, "p27"), p27);
+        assert_eq!(y("p24"), 37.0 + 21.0 * 25.0, "the first column's last");
+        assert_eq!(y("Save"), 66.0 + 21.0 * 25.0);
+        assert_eq!(y("Set as default"), 108.0 + 21.0 * 25.0);
+        assert_eq!(y("Rename"), 129.0 + 21.0 * 25.0);
+        assert_eq!(y("Delete"), 150.0 + 21.0 * 25.0);
+        let p25 = Rectangle::new(Point::new(582.0, 29.0), size(168.0, 21.0));
+        assert_eq!(row_rect(&rig.app, "p25"), p25);
         click_row(&mut rig, "p60");
         assert_eq!(rig.app.preset_label(), "p60", "a further column's row");
         assert!(!is_open(&rig.app));
-        // At 920 × 384: 11 + 16 + 2 presets.
+        // At 920 × 384: 9 + 16 + 4 presets.
         let entries: Vec<_> = (0..29)
             .map(|i| crate::preset::store::Entry {
                 name: format!("p{i:02}"),
@@ -2458,7 +2469,7 @@ mod list {
         let column = |x, height| Rectangle::new(Point::new(x, 23.0), size(138.0, height));
         assert_eq!(
             small.further_columns(),
-            [column(362.0, 348.0), column(502.0, 54.0)]
+            [column(362.0, 348.0), column(502.0, 96.0)]
         );
     }
 
@@ -2615,7 +2626,18 @@ mod list {
             .map(|r| r.label().map(str::to_owned))
             .collect();
         let s = |l: &str| Some(l.to_owned());
-        assert_eq!(greyed, [s("Broken"), s("Future"), s("Huge")]);
+        // And `Rename` and `Delete`: greyed with `Flat` loaded (E-2).
+        let edits = [s("Rename"), s("Delete")];
+        assert_eq!(
+            greyed,
+            [
+                s("Broken"),
+                s("Future"),
+                s("Huge"),
+                edits[0].clone(),
+                edits[1].clone()
+            ]
+        );
         assert_eq!(row_index(&rig.app, "Broken"), 2, "in its place");
         click_row(&mut rig, "Future");
         assert!(is_open(&rig.app), "nothing chosen");
@@ -3072,5 +3094,1753 @@ mod list {
         app.update(Message::NextPreset);
         assert_eq!(app.preset_label(), BUILT_IN, "over Icy and Low, wrapping");
         assert_eq!(shown(&app, &mock), name(BUILT_IN, false, Some(BUILT_IN)));
+    }
+}
+
+// Rename (the preset-edit design's E-3 – E-5, approach §2.2 / §2.4, review B3 / N4 / N5; issue #10
+// part 3): the list's `Rename` opens the save field on the loaded name, its Enter renames the
+// file through `SauceApp::rename_preset`.
+
+mod rename {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+    use crate::bar::message::Failure;
+    use crate::entry::save::{Event, Purpose, SaveField};
+    use crate::menus::context::{self, Command};
+    use crate::preset::store::NameRule;
+    use crate::regions::Regions;
+    use crate::widgets::entry_logic::EntryEvent;
+
+    /// [`rig`] with `Low` loaded, the call log cleared.
+    pub(super) fn low_loaded() -> (TempStore, Arc<MockBackend>, SauceApp) {
+        let (temp, mock, mut app) = rig();
+        app.load_named(LOW);
+        mock.clear_calls();
+        (temp, mock, app)
+    }
+
+    /// Through `update`: the list opened and its `Rename` row chosen (it must be enabled).
+    fn choose_rename(app: &mut SauceApp) {
+        app.update(Message::OpenPresets);
+        let open = app.context_menu().current().expect("the list");
+        let rows = app.listed().rows();
+        let row = rows.iter().find(|r| r.label() == Some("Rename"));
+        let command = row.and_then(context::Row::command);
+        assert_eq!(command, Some(Command::RenamePreset), "enabled: {rows:?}");
+        let choose = context::Event::Choose(open.serial, Command::RenamePreset);
+        app.update(Message::ContextMenu(choose));
+    }
+
+    /// The open field's text typed as `text`.
+    fn type_in(app: &mut SauceApp, text: &str) {
+        app.update(Message::SaveField(Event::Input(text.to_owned())));
+    }
+
+    /// Enter in the open field.
+    fn enter(app: &mut SauceApp) {
+        let text = app.save_field().expect("open").session().text().to_owned();
+        let commit = EntryEvent::Commit(SaveField, text);
+        app.update(Message::SaveField(Event::Field(commit)));
+    }
+
+    /// `Rename` chosen, `text` typed, Enter.
+    fn rename_to(app: &mut SauceApp, text: &str) {
+        choose_rename(app);
+        type_in(app, text);
+        enter(app);
+    }
+
+    /// The presets folder's files with their modified times, by name.
+    pub(super) fn folder(temp: &TempStore) -> Vec<(String, SystemTime)> {
+        let mut files: Vec<_> = std::fs::read_dir(temp.store.dir())
+            .expect("the folder")
+            .map(|e| {
+                let e = e.expect("an entry");
+                let modified = e.metadata().and_then(|m| m.modified()).expect("mtime");
+                (e.file_name().to_string_lossy().into_owned(), modified)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The presets folder's file names, sorted.
+    pub(super) fn names(temp: &TempStore) -> Vec<String> {
+        folder(temp).into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// The open field's text and failure message.
+    fn field(app: &SauceApp) -> Option<(String, Option<Failure>)> {
+        let f = app.save_field()?;
+        Some((f.session().text().to_owned(), f.failure()))
+    }
+
+    /// Escape in the open field (the layer's cancel).
+    fn escape(app: &mut SauceApp) {
+        let cancel = EntryEvent::Cancel(SaveField);
+        app.update(Message::SaveField(Event::Field(cancel)));
+    }
+
+    /// E-3 / N5: with `Low` loaded, `Rename` opens the field over the name — (488, 3, 180, 19)
+    /// at 1312 × 668 — on `Low` wholly selected (drawn so: no caret), forgetting a pending field
+    /// write and the bar's message; `Save` stays at rest (`save_open` false) where `Save as`'s
+    /// field draws it open. With `Flat` loaded nothing opens.
+    #[test]
+    fn ds_v03_e3_rename_field() {
+        let (_temp, mut rig) = super::save_field::ui_rig();
+        rig.app.load_named(LOW);
+        rig.app.save_field_job = Some(7);
+        rig.app.failure = Some(Failure::LoadFailed);
+        rig.mock.clear_calls();
+        choose_rename(&mut rig.app);
+        let open = rig.app.save_field().expect("open");
+        let old = LOW.to_owned();
+        assert_eq!(open.purpose(), &Purpose::Rename { old });
+        assert_eq!(open.session().text(), LOW);
+        assert_eq!(
+            rig.app.save_field_job, None,
+            "N5: the pending write forgotten"
+        );
+        assert_eq!(rig.app.failure(), None, "N5: the message gone");
+        assert_eq!(
+            super::save_field::drawn(&mut rig),
+            Some(super::save_field::selected(LOW)),
+            "wholly selected"
+        );
+        let look = rig.app.bar_look();
+        assert!(!look.save_open && look.covered, "Save at rest");
+        assert!(rig.app.keyboard_taken());
+        let at = crate::entry::save::rect(&Regions::PRODUCT, Size::new(1312.0, 668.0));
+        let at = at.map(|r| (r.x, r.y, r.width, r.height));
+        assert_eq!(at, Some((488.0, 3.0, 180.0, 19.0)));
+        assert_eq!(rig.mock.calls(), [], "opening calls nothing");
+        rig.app.update(Message::OpenSaveField);
+        assert!(rig.app.bar_look().save_open, "Save as: Save drawn open");
+        let open = rig.app.save_field().expect("open");
+        assert_eq!(open.purpose(), &Purpose::SaveAs);
+
+        let (_temp, _mock, mut app) = super::rig();
+        app.update(Message::OpenPresets);
+        let open = app.context_menu().current().expect("the list");
+        let choose = context::Event::Choose(open.serial, Command::RenamePreset);
+        app.update(Message::ContextMenu(choose));
+        assert_eq!(app.save_field(), None, "Flat: nothing opens");
+    }
+
+    /// E-3, answers 3: Enter on the unchanged name — untouched, typed away and back, padded
+    /// with spaces — closes the field with nothing written (files and modified times as they
+    /// were), no message, the name and its tone as they were; Escape after an edit the same.
+    #[test]
+    fn ds_v03_e3_rename_unchanged() {
+        let (temp, mock, mut app) = low_loaded();
+        edit(&mut app);
+        mock.clear_calls();
+        let before = (folder(&temp), shown(&app, &mock));
+        assert!(before.1.1, "dimmed");
+        let generation = app.saves.generation;
+        for typed in [None, Some(LOW), Some("  Low  ")] {
+            choose_rename(&mut app);
+            if let Some(typed) = typed {
+                type_in(&mut app, "Lo");
+                type_in(&mut app, typed);
+            }
+            enter(&mut app);
+            // Review N-1: the app's own unchanged-name check, not the store's no-op rename.
+            assert_eq!(app.saves.generation, generation, "{typed:?}: no rename");
+            assert_eq!(app.save_field(), None, "{typed:?}: closed");
+            assert_eq!((folder(&temp), shown(&app, &mock)), before, "{typed:?}");
+            assert_eq!(app.failure(), None, "{typed:?}: no message");
+        }
+        choose_rename(&mut app);
+        type_in(&mut app, "Lower");
+        escape(&mut app);
+        assert_eq!(app.save_field(), None, "Escape closes");
+        assert_eq!((folder(&temp), shown(&app, &mock)), before);
+        assert_eq!(mock.calls(), []);
+    }
+
+    /// E-4 (the rename's refusal texts): each refusal keeps the field open on the typed text, wholly selected
+    /// again, with its text; a typed key hides it; nothing is written. A case-only change of its
+    /// own name renames with no message.
+    #[test]
+    fn ds_v03_e4_rename_message() {
+        use NameRule as R;
+        let (long, emoji) = ("x".repeat(65), "\u{1F600}".repeat(51));
+        let cases: [(&str, Failure, &str); 10] = [
+            (
+                "   ",
+                Failure::RenameRefused(R::Empty),
+                "Not renamed. The name is empty.",
+            ),
+            (
+                &long,
+                Failure::RenameRefused(R::TooManyChars),
+                "Not renamed. A name has 64 characters at most.",
+            ),
+            (
+                &emoji,
+                Failure::RenameRefused(R::TooManyBytes),
+                "Not renamed. The name is too long for a file.",
+            ),
+            (
+                "a/b",
+                Failure::RenameRefused(R::ReservedChar),
+                "Not renamed. No / \\ : * ? \" < > | in a name.",
+            ),
+            (
+                "a\u{1}b",
+                Failure::RenameRefused(R::ControlChar),
+                "Not renamed. No control characters in a name.",
+            ),
+            (
+                ".x",
+                Failure::RenameRefused(R::LeadingDot),
+                "Not renamed. A name cannot start with a full stop.",
+            ),
+            (
+                "x.",
+                Failure::RenameRefused(R::TrailingDot),
+                "Not renamed. A name cannot end with a full stop.",
+            ),
+            (
+                "flat",
+                Failure::RenameRefused(R::Flat),
+                "Not renamed. Flat is the built-in preset\u{2019}s name.",
+            ),
+            (
+                "CON",
+                Failure::RenameRefused(R::DeviceName),
+                "Not renamed. Windows keeps this name for itself.",
+            ),
+            (
+                "high",
+                Failure::RenameClash,
+                "Not renamed. Another preset has this name.",
+            ),
+        ];
+        let (temp, mock, mut app) = low_loaded();
+        let before = folder(&temp);
+        for (typed, failure, text) in cases {
+            choose_rename(&mut app);
+            type_in(&mut app, typed);
+            let generation = app.save_field().expect("open").session().generation();
+            enter(&mut app);
+            let open = app.save_field().expect("kept open");
+            assert_ne!(
+                open.session().generation(),
+                generation,
+                "{typed:?}: reselected"
+            );
+            assert_eq!(
+                field(&app),
+                Some((typed.to_owned(), Some(failure))),
+                "{typed:?}"
+            );
+            assert_eq!(failure.text(), text);
+            // Review N-3: the message under the field at the slice's place (488, 26).
+            let block = app.message_layer().named_block(Size::new(1312.0, 668.0));
+            let at = block.map(|(b, t)| (b.x, b.y, t));
+            assert_eq!(at, Some((488.0, 26.0, text)), "{typed:?}: its place");
+            assert_eq!(folder(&temp), before, "{typed:?}: nothing written");
+            type_in(&mut app, "k");
+            assert_eq!(field(&app), Some(("k".to_owned(), None)), "a key hides it");
+            escape(&mut app);
+        }
+        // .26: the loaded preset's file gone since the opening.
+        choose_rename(&mut app);
+        std::fs::remove_file(temp.store.dir().join("Low.json")).expect("gone");
+        type_in(&mut app, "Low room");
+        enter(&mut app);
+        let gone = Some(("Low room".to_owned(), Some(Failure::RenameGone)));
+        assert_eq!(field(&app), gone);
+        let text = "Not renamed. The preset\u{2019}s file is gone.";
+        assert_eq!(Failure::RenameGone.text(), text);
+        assert_eq!(mock.calls(), []);
+        // .27: any other failure (here: no preset folder).
+        let (temp, mock, mut app) = low_loaded();
+        choose_rename(&mut app);
+        app.presets = None;
+        type_in(&mut app, "Low room");
+        enter(&mut app);
+        let failed = Some(("Low room".to_owned(), Some(Failure::RenameFailed)));
+        assert_eq!(field(&app), failed);
+        let text = "Not renamed. The preset\u{2019}s file cannot be renamed.";
+        assert_eq!(Failure::RenameFailed.text(), text);
+        assert_eq!(names(&temp), ["High.json", "Low.json"]);
+        assert_eq!(mock.calls(), []);
+        // A case-only change of its own name: renamed, closed, no message.
+        let (temp, _mock, mut app) = low_loaded();
+        rename_to(&mut app, "low");
+        assert_eq!((app.save_field(), app.failure()), (None, None));
+        assert_eq!(names(&temp), ["High.json", "low.json"]);
+        assert_eq!(app.preset_label(), "low");
+    }
+
+    /// E-5: after `Low` → `Low room` the bar and the session name `Low room` at the tone it had
+    /// (normal; and dimmed when it was); the list next opened holds it in its sorted place,
+    /// checked. No undo state, no host call.
+    #[test]
+    fn ds_v03_e5_after_rename() {
+        let (temp, mock, mut app) = low_loaded();
+        let states = app.state.undo.past.len();
+        rename_to(&mut app, "Low room");
+        assert_eq!(app.save_field(), None);
+        assert_eq!(
+            shown(&app, &mock),
+            name("Low room", false, Some("Low room"))
+        );
+        assert_eq!(names(&temp), ["High.json", "Low room.json"]);
+        app.update(Message::OpenPresets);
+        let rows = app.listed().rows();
+        let checked: Vec<_> = (rows.iter())
+            .filter(|r| matches!(r, context::Row::Action { checked: true, .. }))
+            .map(|r| r.label().map(str::to_owned))
+            .collect();
+        assert_eq!(checked, [Some("Low room".to_owned())]);
+        let labels: Vec<_> = rows.iter().take(4).map(context::Row::label).collect();
+        assert_eq!(labels, [Some(BUILT_IN), None, Some(HIGH), Some("Low room")]);
+        assert_eq!(app.state.undo.past.len(), states, "no undo state");
+        assert_eq!(mock.calls(), []);
+        // A dimmed name stays dimmed.
+        edit(&mut app);
+        rename_to(&mut app, "Low end");
+        assert_eq!(shown(&app, &mock), name("Low end", true, Some("Low end")));
+    }
+
+    /// The default follows a rename: the marker names `Low room`, the list's tag moves with it,
+    /// no message.
+    #[test]
+    fn rename_keeps_the_default() {
+        let (temp, _mock, mut app) = low_loaded();
+        assert_eq!(app.set_default_preset(), Defaulted::Set);
+        rename_to(&mut app, "Low room");
+        assert_eq!(temp.store.default_name().as_deref(), Some("Low room"));
+        assert_eq!(app.failure(), None);
+        app.update(Message::OpenPresets);
+        let rows = app.listed().rows();
+        let tagged = app.listed().tagged_row();
+        assert_eq!(rows[tagged].label(), Some("Low room"));
+    }
+
+    /// The marker-not-moved message: the file renamed but the marker not moved (its folder read-only):
+    /// the field closes, the new name shows, and `Not set as default. …` under it. Skipped where
+    /// the mode is not enforced (root).
+    #[cfg(unix)]
+    #[test]
+    fn rename_says_when_the_default_did_not_follow() {
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, mock, mut app) = low_loaded();
+        assert_eq!(app.set_default_preset(), Defaulted::Set);
+        let root = temp.store.dir().parent().expect("root").to_path_buf();
+        let mode = |m| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m));
+        mode(0o555).expect("read-only");
+        rename_to(&mut app, "Low room");
+        // Stderr once across the marker's writers (PE-3 review): the same error again from
+        // `Set as default` is not written again.
+        let again = app.set_default_preset();
+        mode(0o755).expect("writable");
+        if temp.store.default_name().as_deref() == Some("Low room") {
+            eprintln!("read-only folder not enforced for this user: case skipped");
+            return;
+        }
+        assert_eq!(again, Defaulted::Failed { reported: false });
+        assert_eq!(app.reported.len(), 1, "{:?}", app.reported);
+        let line = "sauceeq: preset \"Low room\" not set as default: preset file error: ";
+        assert!(app.reported[0].starts_with(line), "{:?}", app.reported);
+        assert_eq!(app.save_field(), None, "closed: the rename was done");
+        assert_eq!(
+            shown(&app, &mock),
+            name("Low room", false, Some("Low room"))
+        );
+        assert_eq!(app.failure(), Some(Failure::DefaultFailed));
+        let text = "Not set as default. The preset folder cannot be written to.";
+        assert_eq!(Failure::DefaultFailed.text(), text);
+        assert_eq!(names(&temp), ["High.json", "Low room.json"]);
+    }
+
+    /// Approach §2.2 "Saves first": a `Save` clicked before the rename lands first, under the
+    /// old name, and the rename then moves that file — never a later write re-creating `Low`.
+    #[test]
+    fn rename_waits_for_earlier_saves() {
+        let (temp, _mock, mut app) = low_loaded();
+        app.set_preset_writer(Arc::new(|store, name, preset| {
+            std::thread::sleep(Duration::from_millis(300));
+            store.save_under(name, preset)
+        }));
+        edit(&mut app);
+        app.update(Message::SavePreset);
+        rename_to(&mut app, "Low room");
+        assert!(!app.saves.busy());
+        assert_eq!(
+            names(&temp),
+            ["High.json", "Low room.json"],
+            "no Low re-created"
+        );
+        let p = temp.store.load("Low room").expect("stored");
+        assert!(p.is_in(&app.state.snapshot), "the save's state, moved");
+        assert_eq!(app.preset_label(), "Low room");
+    }
+
+    /// The `chain` case (approach §2.2): `Save as Drum bus`, renamed `Drum room`, then `Save`:
+    /// the write goes to `Drum room` (the rename's new load generation), `Drum bus` is not
+    /// re-created.
+    #[test]
+    fn save_after_rename_writes_the_new_name() {
+        let (temp, mock, mut app) = low_loaded();
+        save_as_in_field(&mut app, "Drum bus");
+        app.settle_saves();
+        assert_eq!(app.preset_label(), "Drum bus");
+        rename_to(&mut app, "Drum room");
+        edit(&mut app);
+        assert_eq!(save_now(&mut app), Saved::Written("Drum room".to_owned()));
+        assert_eq!(names(&temp), ["Drum room.json", "High.json", "Low.json"]);
+        assert!(holds(&temp, &app, "Drum room"));
+        assert_eq!(
+            shown(&app, &mock),
+            name("Drum room", false, Some("Drum room"))
+        );
+    }
+
+    /// Answers 2: Undo / Redo across a rename show the new name. `Low`, then `High` loaded, Undo
+    /// (`Low`), `Low` → `Low room`; Redo shows `High`, Undo `Low room` at the normal tone, Undo
+    /// `Flat`, Redo `Low room` again — never `Low`, whose file is gone.
+    #[test]
+    fn undo_after_rename_shows_the_new_name() {
+        let (temp, mock, mut app) = low_loaded();
+        app.load_named(HIGH);
+        app.update(Message::Undo);
+        assert_eq!(app.preset_label(), LOW);
+        rename_to(&mut app, "Low room");
+        let steps = [
+            (Message::Redo, name(HIGH, false, Some(HIGH))),
+            (Message::Undo, name("Low room", false, Some("Low room"))),
+            (Message::Undo, name(BUILT_IN, false, None)),
+            (Message::Redo, name("Low room", false, Some("Low room"))),
+        ];
+        for (n, (step, want)) in steps.into_iter().enumerate() {
+            app.update(step);
+            assert_eq!(shown(&app, &mock), want, "step {n}");
+        }
+        assert!(holds(&temp, &app, "Low room"));
+    }
+
+    /// Approach §2.2: a rename does not wait for the host: while its writes are pending it
+    /// renames all the same and calls nothing.
+    #[test]
+    fn rename_while_the_host_is_behind() {
+        let (temp, mock, mut app) = low_loaded();
+        mock.set_writes_pending(true);
+        assert!(app.host_behind());
+        rename_to(&mut app, "Low room");
+        assert_eq!(names(&temp), ["High.json", "Low room.json"]);
+        assert_eq!(
+            shown(&app, &mock),
+            name("Low room", false, Some("Low room"))
+        );
+        assert_eq!(mock.calls(), []);
+    }
+
+    /// A host restore naming another preset closes Rename's field, nothing written;
+    /// one naming the field's preset leaves it open.
+    #[test]
+    fn a_host_restore_closes_the_rename_field() {
+        let (temp, mock, mut app) = low_loaded();
+        let before = folder(&temp);
+        let restore = |app: &mut SauceApp, name| {
+            mock.host_replace(mock.snapshot());
+            mock.host_set_preset_name(Some(name));
+            app.update(Message::HostChanged);
+        };
+        choose_rename(&mut app);
+        type_in(&mut app, "Low room");
+        restore(&mut app, LOW);
+        let kept = Some(("Low room".to_owned(), None));
+        assert_eq!(field(&app), kept, "the same preset: open");
+        restore(&mut app, HIGH);
+        assert_eq!(app.save_field(), None, "another preset: closed");
+        assert_eq!(folder(&temp), before, "nothing written");
+        assert_eq!(app.preset_label(), HIGH);
+    }
+
+    /// Review B3: a save still writing after the wait — the rename touches nothing: the field
+    /// stays open with the rename-failed message, `Low` untouched; once released, `Low` gets the save's bytes.
+    #[test]
+    fn rename_refused_while_a_save_still_writes() {
+        let (temp, _mock, mut app) = low_loaded();
+        let gate = super::Gate::on(&mut app, false);
+        app.set_save_wait(Duration::from_millis(50));
+        let on_disk = stored(&temp, LOW);
+        edit(&mut app);
+        app.update(Message::SavePreset);
+        gate.entered();
+        rename_to(&mut app, "Low room");
+        let failed = Some(("Low room".to_owned(), Some(Failure::RenameFailed)));
+        assert_eq!(field(&app), failed, "kept open");
+        assert_eq!(names(&temp), ["High.json", "Low.json"]);
+        assert_eq!(stored(&temp, LOW), on_disk, "untouched");
+        assert_eq!(app.preset_label(), LOW);
+        gate.release();
+        app.set_save_wait(Duration::from_secs(10));
+        app.settle_saves();
+        assert_eq!(stored(&temp, LOW), Preset::of(&app.state.snapshot));
+        assert_eq!(names(&temp), ["High.json", "Low.json"]);
+    }
+
+    /// Review B3: the "still the loaded name" check comes after the settle. `Save as Kick` is in
+    /// flight when `Rename` opens on `Low`; at Enter the settled save makes `Kick` the loaded
+    /// name, so the field closes and nothing is renamed.
+    #[test]
+    fn rename_checks_the_name_after_settling() {
+        let (temp, mock, mut app) = low_loaded();
+        let gate = super::Gate::on(&mut app, false);
+        save_as_in_field(&mut app, "Kick");
+        gate.entered();
+        choose_rename(&mut app);
+        assert_eq!(app.save_field().map(|f| f.session().text()), Some(LOW));
+        type_in(&mut app, "Low room");
+        gate.release();
+        enter(&mut app);
+        assert_eq!(app.save_field(), None, "closed");
+        assert_eq!(names(&temp), ["High.json", "Kick.json", "Low.json"]);
+        assert_eq!(shown(&app, &mock), name("Kick", false, Some("Kick")));
+        assert_eq!(app.failure(), None);
+    }
+
+    /// Stderr once (PE-3 review N-2 and its open question): a failed rename (`Failed`, `Gone`)
+    /// writes one line, with the error's Display; the same failure again writes nothing; a
+    /// rename that is done clears it, so the next failure is written again.
+    #[test]
+    fn rename_failure_reports_once() {
+        let (temp, _mock, mut app) = low_loaded();
+        let low = temp.store.dir().join("Low.json");
+        // The list is read with the folder there (`Rename` enabled); the act then meets none.
+        for _ in 0..2 {
+            choose_rename(&mut app);
+            let store = app.presets.take();
+            type_in(&mut app, "Low room");
+            enter(&mut app);
+            assert_eq!(field(&app).and_then(|f| f.1), Some(Failure::RenameFailed));
+            enter(&mut app);
+            escape(&mut app);
+            app.presets = store;
+        }
+        let failed = "sauceeq: preset \"Low\" not renamed to \"Low room\": preset file error: no preset folder";
+        assert_eq!(app.reported, [failed], "once");
+        let bytes = std::fs::read(&low).expect("Low");
+        choose_rename(&mut app);
+        std::fs::remove_file(&low).expect("gone");
+        type_in(&mut app, "Low room");
+        enter(&mut app);
+        assert_eq!(field(&app).and_then(|f| f.1), Some(Failure::RenameGone));
+        enter(&mut app);
+        escape(&mut app);
+        let gone = "sauceeq: preset \"Low\" not renamed to \"Low room\": its file is gone";
+        assert_eq!(app.reported, [failed, gone], "another error: written once");
+        std::fs::write(&low, bytes).expect("back");
+        rename_to(&mut app, "Low room");
+        assert_eq!(app.preset_label(), "Low room", "done");
+        choose_rename(&mut app);
+        std::fs::remove_file(temp.store.dir().join("Low room.json")).expect("gone");
+        type_in(&mut app, "Low end");
+        enter(&mut app);
+        escape(&mut app);
+        let again = "sauceeq: preset \"Low room\" not renamed to \"Low end\": its file is gone";
+        assert_eq!(app.reported, [failed, gone, again], "after a done one");
+    }
+}
+
+/// Delete's act (approach §2.2 "Delete", slice E-12, review B3, answers 2 and 4): the loaded
+/// preset's one file removed, tested directly (no control reaches the act until PE-5b).
+mod delete {
+    use std::time::Duration;
+
+    use super::rename::{folder, low_loaded, names};
+    use super::*;
+    use crate::app::Deleted;
+    #[cfg(unix)]
+    use crate::bar::message::Failure;
+    use crate::menus::context;
+
+    /// The default marker's file (beside the store's folder).
+    fn marker(temp: &TempStore) -> std::path::PathBuf {
+        let dir = temp.store.dir();
+        dir.with_file_name(crate::preset::store::DEFAULT_MARKER)
+    }
+
+    /// Every file's bytes, by name: the folder and the marker beside it.
+    fn bytes(temp: &TempStore) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = folder(temp)
+            .into_iter()
+            .map(|(n, _)| {
+                let b = std::fs::read(temp.store.dir().join(&n)).expect("reads");
+                (n, b)
+            })
+            .collect();
+        files.push((
+            "marker".to_owned(),
+            std::fs::read(marker(temp)).unwrap_or_default(),
+        ));
+        files
+    }
+
+    /// The list opened again (read from disk, P-7): each row's label and whether it is
+    /// enabled, the checked rows' labels, the tagged row's label.
+    fn reopened(app: &mut SauceApp) -> (Vec<(String, bool)>, Vec<String>, String) {
+        app.update(Message::OpenPresets);
+        let rows = app.listed().rows();
+        let label = |r: &context::Row| r.label().unwrap_or_default().to_owned();
+        let all = (rows.iter())
+            .filter(|r| r.label().is_some())
+            .map(|r| (label(r), r.command().is_some()))
+            .collect();
+        let checked = (rows.iter())
+            .filter(|r| matches!(r, context::Row::Action { checked: true, .. }))
+            .map(label)
+            .collect();
+        let tagged = label(&rows[app.listed().tagged_row()]);
+        let open = app.context_menu().current().expect("the list");
+        app.update(Message::ContextMenu(context::Event::Dismiss(open.serial)));
+        (all, checked, tagged)
+    }
+
+    /// Whether the reopened list's row `label` is enabled (`None`: not listed).
+    fn enabled(rows: &[(String, bool)], label: &str) -> Option<bool> {
+        rows.iter().find(|(l, _)| l == label).map(|&(_, e)| e)
+    }
+
+    /// E-12 after a delete: with `Low` loaded, its delete removes `Low.json` only; the name
+    /// keeps its text in the modified tone (`ink_2`: the state dimmed), the session's name kept,
+    /// no message, no undo state, no host call. The list opened again holds no `Low`, no row
+    /// checked, `Set as default` and `Rename` greyed, `Save` and `Save as` enabled, the tag where
+    /// it was; the default deleted → the tag on `Flat`, the marker gone.
+    #[test]
+    fn ds_v03_e12_after_delete() {
+        let (temp, mock, mut app) = low_loaded();
+        let states = (app.state.undo.past.len(), app.state.undo.future.len());
+        assert_eq!(shown(&app, &mock), name(LOW, false, Some(LOW)));
+        assert_eq!(app.delete_preset(LOW), Deleted::Done { gone_before: false });
+        assert_eq!(names(&temp), ["High.json"]);
+        assert_eq!(shown(&app, &mock), name(LOW, true, Some(LOW)), "dimmed");
+        assert_eq!(app.failure(), None);
+        let after = (app.state.undo.past.len(), app.state.undo.future.len());
+        assert_eq!(after, states, "no undo state");
+        assert_eq!(mock.calls(), []);
+        let (rows, checked, tagged) = reopened(&mut app);
+        assert_eq!(enabled(&rows, LOW), None, "not listed");
+        assert_eq!(enabled(&rows, HIGH), Some(true));
+        assert_eq!(checked, Vec::<String>::new(), "no row checked");
+        for (row, want) in [
+            ("Set as default", false),
+            ("Rename", false),
+            ("Save", true),
+            ("Save as", true),
+        ] {
+            assert_eq!(enabled(&rows, row), Some(want), "{row}");
+        }
+        assert_eq!(tagged, BUILT_IN, "no marker: Flat");
+
+        // The default deleted: the marker removed, the tag on `Flat`.
+        let (temp, _mock, mut app) = low_loaded();
+        app.load_named(HIGH);
+        assert_eq!(app.set_default_preset(), Defaulted::Set);
+        let (_, _, tagged) = reopened(&mut app);
+        assert_eq!(tagged, HIGH);
+        assert_eq!(
+            app.delete_preset(HIGH),
+            Deleted::Done { gone_before: false }
+        );
+        assert_eq!(names(&temp), ["Low.json"]);
+        assert!(!marker(&temp).exists(), "the marker removed");
+        let (rows, checked, tagged) = reopened(&mut app);
+        assert_eq!((enabled(&rows, HIGH), checked.len()), (None, 0));
+        assert_eq!(tagged, BUILT_IN);
+        assert_eq!(app.reported, Vec::<String>::new(), "nothing on stderr");
+    }
+
+    /// E-12 / F-4: the file of `Low` (the default) removed outside the plug-in before the act:
+    /// the delete ends as a done one — no message, the name dimmed, the marker removed, the
+    /// same list as after a delete.
+    #[test]
+    fn ds_v03_e12_already_gone() {
+        let (temp, mock, mut app) = low_loaded();
+        assert_eq!(app.set_default_preset(), Defaulted::Set);
+        std::fs::remove_file(temp.store.dir().join("Low.json")).expect("gone");
+        assert_eq!(app.delete_preset(LOW), Deleted::Done { gone_before: true });
+        assert_eq!(app.failure(), None, "no message");
+        assert_eq!(shown(&app, &mock), name(LOW, true, Some(LOW)));
+        assert!(!marker(&temp).exists(), "the marker removed");
+        assert_eq!(names(&temp), ["High.json"]);
+        let (rows, checked, tagged) = reopened(&mut app);
+        assert_eq!((enabled(&rows, LOW), checked.len()), (None, 0));
+        assert_eq!(enabled(&rows, "Set as default"), Some(false));
+        assert_eq!(tagged, BUILT_IN);
+        assert_eq!(app.reported, Vec::<String>::new());
+    }
+
+    /// E-12, the delete-failed message: a delete that cannot remove the file (its folder read-only; skipped
+    /// where the mode is not enforced) changes nothing but the message — every file's bytes,
+    /// the name and its tone, the history — and shows `Not deleted. …` under the name at
+    /// (488, 26); stderr once with the error's Display.
+    #[cfg(unix)]
+    #[test]
+    fn delete_failure_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, mock, mut app) = low_loaded();
+        let before = (bytes(&temp), shown(&app, &mock), app.state.undo.past.len());
+        let dir = temp.store.dir().to_path_buf();
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m));
+        mode(0o555).expect("read-only");
+        let done = app.delete_preset(LOW);
+        mode(0o755).expect("writable");
+        if done != Deleted::Failed {
+            eprintln!("read-only folder not enforced for this user: case skipped");
+            return;
+        }
+        let after = (bytes(&temp), shown(&app, &mock), app.state.undo.past.len());
+        assert_eq!(after, before, "nothing changed");
+        assert_eq!(app.failure(), Some(Failure::DeleteFailed));
+        let text = "Not deleted. The preset\u{2019}s file cannot be deleted.";
+        let block = app.message_layer().named_block(Size::new(1312.0, 668.0));
+        let at = block.map(|(b, t)| (b.x, b.y, t));
+        assert_eq!(at, Some((488.0, 26.0, text)), "its place");
+        let line = "sauceeq: preset \"Low\" not deleted: preset file error: ";
+        assert_eq!(app.reported.len(), 1, "{:?}", app.reported);
+        assert!(app.reported[0].starts_with(line), "{:?}", app.reported);
+        assert_eq!(mock.calls(), []);
+    }
+
+    /// Stderr once for a delete: the same failure again writes nothing; a done delete clears
+    /// it, so the next failure is written again. A marker not removed after a done delete
+    /// (answers 4): no message, one line, not again for the same error on the next delete.
+    #[cfg(unix)]
+    #[test]
+    fn delete_failure_reports_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, _mock, mut app) = low_loaded();
+        let store = app.presets.take();
+        assert_eq!(app.delete_preset(LOW), Deleted::Failed);
+        assert_eq!(app.delete_preset(LOW), Deleted::Failed);
+        let failed = "sauceeq: preset \"Low\" not deleted: preset file error: no preset folder";
+        assert_eq!(app.reported, [failed], "once");
+        app.presets = store;
+        assert_eq!(app.delete_preset(LOW), Deleted::Done { gone_before: false });
+        assert_eq!(app.failure(), None, "the message gone");
+        app.presets = None;
+        assert_eq!(app.delete_preset(LOW), Deleted::Failed);
+        assert_eq!(app.reported, [failed, failed], "after a done one");
+
+        // The marker not removed: the file deleted, no message, stderr once.
+        let (temp2, _mock, mut app) = low_loaded();
+        drop(temp);
+        assert_eq!(app.set_default_preset(), Defaulted::Set);
+        let root = temp2.store.dir().parent().expect("root").to_path_buf();
+        let mode = |m| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m));
+        mode(0o555).expect("read-only");
+        let done = app.delete_preset(LOW);
+        let saved = save_now(&mut app);
+        let again = app.delete_preset(LOW);
+        mode(0o755).expect("writable");
+        if !marker(&temp2).exists() {
+            eprintln!("read-only folder not enforced for this user: case skipped");
+            return;
+        }
+        let deleted = Deleted::Done { gone_before: false };
+        assert_eq!(
+            (done, again.clone()),
+            (deleted.clone(), deleted),
+            "both deleted"
+        );
+        assert_eq!(
+            saved,
+            Saved::Written(LOW.to_owned()),
+            "written back between"
+        );
+        assert_eq!(names(&temp2), ["High.json"], "the file deleted");
+        assert_eq!(app.failure(), None, "no message");
+        let line = "sauceeq: preset \"Low\" deleted; the default marker not removed: ";
+        assert_eq!(app.reported.len(), 1, "once: {:?}", app.reported);
+        assert!(app.reported[0].starts_with(line), "{:?}", app.reported);
+    }
+
+    /// Approach §2.2 "Saves first": a `Save` clicked before the delete lands first, and the
+    /// delete then removes that file — never a later write re-creating `Low`.
+    #[test]
+    fn delete_waits_for_earlier_saves() {
+        let (temp, _mock, mut app) = low_loaded();
+        app.set_preset_writer(Arc::new(|store, name, preset| {
+            std::thread::sleep(Duration::from_millis(300));
+            store.save_under(name, preset)
+        }));
+        edit(&mut app);
+        app.update(Message::SavePreset);
+        assert!(app.saves.busy(), "the save in flight");
+        assert_eq!(app.delete_preset(LOW), Deleted::Done { gone_before: false });
+        assert!(!app.saves.busy());
+        assert_eq!(app.settle_saves(), [], "nothing left to land");
+        assert_eq!(names(&temp), ["High.json"], "no Low re-created");
+        assert!(app.state.undo.differs_from_preset(), "dimmed");
+    }
+
+    /// Review B3: a save still writing after the wait — the delete touches nothing (`Busy`, no
+    /// message): `Low` untouched; once released, `Low` gets the save's bytes.
+    #[test]
+    fn delete_refused_while_a_save_still_writes() {
+        let (temp, mock, mut app) = low_loaded();
+        let gate = super::Gate::on(&mut app, false);
+        app.set_save_wait(Duration::from_millis(50));
+        let on_disk = bytes(&temp);
+        edit(&mut app);
+        app.update(Message::SavePreset);
+        gate.entered();
+        let before = shown(&app, &mock);
+        assert_eq!(app.delete_preset(LOW), Deleted::Busy);
+        assert_eq!(bytes(&temp), on_disk, "untouched");
+        assert_eq!(shown(&app, &mock), before);
+        assert_eq!(app.failure(), None);
+        gate.release();
+        app.set_save_wait(Duration::from_secs(10));
+        app.settle_saves();
+        assert_eq!(stored(&temp, LOW), Preset::of(&app.state.snapshot));
+        assert_eq!(names(&temp), ["High.json", "Low.json"]);
+    }
+
+    /// Approach §2.2: the act takes the name it deletes; not the loaded name letter for letter
+    /// (another preset, a case variant, `Flat`) → nothing; and the check comes after the settle
+    /// (review B3): `Save as Kick` in flight when the delete of `Low` was asked, the settled save
+    /// makes `Kick` the loaded name, so nothing is deleted.
+    #[test]
+    fn delete_does_nothing_for_a_name_no_longer_loaded() {
+        let (temp, mock, mut app) = low_loaded();
+        let before = (folder(&temp), bytes(&temp), shown(&app, &mock));
+        for other in [HIGH, "low", "LOW", BUILT_IN, ""] {
+            assert_eq!(app.delete_preset(other), Deleted::NotLoaded, "{other:?}");
+            let after = (folder(&temp), bytes(&temp), shown(&app, &mock));
+            assert_eq!(after, before, "{other:?}");
+        }
+        let (_temp, _mock, mut flat) = super::rig();
+        assert_eq!(flat.delete_preset(BUILT_IN), Deleted::NotLoaded, "Flat");
+
+        let gate = super::Gate::on(&mut app, false);
+        save_as_in_field(&mut app, "Kick");
+        gate.entered();
+        assert_eq!(app.preset_label(), LOW, "asked while Low is loaded");
+        gate.release();
+        assert_eq!(app.delete_preset(LOW), Deleted::NotLoaded);
+        assert_eq!(names(&temp), ["High.json", "Kick.json", "Low.json"]);
+        assert_eq!(shown(&app, &mock), name("Kick", false, Some("Kick")));
+        assert_eq!(app.failure(), None);
+    }
+
+    /// Answers 2: a delete forgets that name's marks (no undo state). `Low`, then `High` loaded,
+    /// Undo (`Low`, normal), `Low` deleted (dimmed); Redo shows `High` normal, Undo `Low`
+    /// dimmed, Undo `Flat` normal, Redo `Low` dimmed — never `Low` at the normal tone, as no
+    /// state is its file any more.
+    #[test]
+    fn undo_after_delete_shows_the_name_dimmed() {
+        let (temp, mock, mut app) = low_loaded();
+        app.load_named(HIGH);
+        app.update(Message::Undo);
+        assert_eq!(shown(&app, &mock), name(LOW, false, Some(LOW)));
+        assert_eq!(app.delete_preset(LOW), Deleted::Done { gone_before: false });
+        assert_eq!(shown(&app, &mock), name(LOW, true, Some(LOW)));
+        let steps = [
+            (Message::Redo, name(HIGH, false, Some(HIGH))),
+            (Message::Undo, name(LOW, true, Some(LOW))),
+            (Message::Undo, name(BUILT_IN, false, None)),
+            (Message::Redo, name(LOW, true, Some(LOW))),
+        ];
+        for (n, (step, want)) in steps.into_iter().enumerate() {
+            app.update(step);
+            assert_eq!(shown(&app, &mock), want, "step {n}");
+        }
+        assert_eq!(names(&temp), ["High.json"]);
+    }
+
+    /// P-21: after a delete, `Save` writes the file back under the loaded name — the state
+    /// heard — and the name returns to the normal tone.
+    #[test]
+    fn save_after_delete_writes_the_file_back() {
+        let (temp, mock, mut app) = low_loaded();
+        edit(&mut app);
+        assert_eq!(app.delete_preset(LOW), Deleted::Done { gone_before: false });
+        assert_eq!(names(&temp), ["High.json"]);
+        assert_eq!(save_now(&mut app), Saved::Written(LOW.to_owned()));
+        assert_eq!(names(&temp), ["High.json", "Low.json"]);
+        assert!(holds(&temp, &app, LOW));
+        assert_eq!(shown(&app, &mock), name(LOW, false, Some(LOW)));
+    }
+
+    /// The one file named: a folder of three — `Low`, its case variant `low` and `High` — and
+    /// the marker naming `High`; deleting `Low` leaves the other two and the marker
+    /// byte-identical (modified times too), and deleting the variant then leaves `High` so.
+    /// Linux only (a case-blind file system cannot hold both spellings).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delete_never_touches_another_preset() {
+        let (temp, _mock, mut app) = super::rig();
+        app.load_named(HIGH);
+        assert_eq!(app.set_default_preset(), Defaulted::Set);
+        let dir = temp.store.dir();
+        std::fs::copy(dir.join("High.json"), dir.join("low.json")).expect("the variant");
+        let variant = stored(&temp, "low");
+        app.load_named(LOW);
+        assert_eq!(app.preset_label(), LOW);
+        let others = |temp: &TempStore| {
+            let all = bytes(temp).into_iter().filter(|(n, _)| n != "Low.json");
+            let times = folder(temp).into_iter().filter(|(n, _)| n != "Low.json");
+            (all.collect::<Vec<_>>(), times.collect::<Vec<_>>())
+        };
+        let before = others(&temp);
+        assert_eq!(names(&temp), ["High.json", "Low.json", "low.json"]);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(app.delete_preset(LOW), Deleted::Done { gone_before: false });
+        assert_eq!(names(&temp), ["High.json", "low.json"]);
+        assert_eq!(
+            others(&temp),
+            before,
+            "the two others and the marker untouched"
+        );
+        assert_eq!(temp.store.load("low").expect("reads"), variant);
+
+        app.load_named("low");
+        assert_eq!(app.preset_label(), "low");
+        let high = (
+            stored(&temp, HIGH),
+            std::fs::read(marker(&temp)).expect("marker"),
+        );
+        assert_eq!(
+            app.delete_preset("low"),
+            Deleted::Done { gone_before: false }
+        );
+        assert_eq!(names(&temp), ["High.json"]);
+        let after = (
+            stored(&temp, HIGH),
+            std::fs::read(marker(&temp)).expect("marker"),
+        );
+        assert_eq!(after, high);
+    }
+
+    /// The act's review (its non-blocking note): the marker naming `low`, a case variant of
+    /// `Low` whose own file `low.json` is there, names that file, not `Low`'s; deleting `Low`
+    /// removes `Low.json` only and leaves the marker byte-identical (the store's `marker_names`
+    /// rule, through the act). Linux only (a case-blind file system cannot hold both spellings).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delete_keeps_a_marker_naming_a_case_variant() {
+        let (temp, _mock, mut app) = super::rig();
+        let dir = temp.store.dir();
+        std::fs::copy(dir.join("High.json"), dir.join("low.json")).expect("the variant");
+        app.load_named("low");
+        assert_eq!(app.set_default_preset(), Defaulted::Set);
+        let marked = std::fs::read(marker(&temp)).expect("marker");
+        assert_eq!(String::from_utf8_lossy(&marked).lines().next(), Some("low"));
+        app.load_named(LOW);
+        assert_eq!(app.preset_label(), LOW);
+        assert_eq!(app.delete_preset(LOW), Deleted::Done { gone_before: false });
+        assert_eq!(names(&temp), ["High.json", "low.json"]);
+        assert_eq!(std::fs::read(marker(&temp)).expect("marker"), marked);
+        assert_eq!(temp.store.default_name().as_deref(), Some("low"));
+    }
+}
+
+/// The delete confirm through the full shell (`smoke_tests::Rig`: the product layout at
+/// 1187 × 712, one pass per event, every message to `SauceApp::update`): the slice's E-8, E-9 and
+/// E-12 tests, the approach review's N6 – N8, answers 1 and 5.
+mod confirm {
+    use std::time::{Duration, Instant};
+
+    use iced::advanced::clipboard;
+    use iced::keyboard::{self, key};
+    use iced::{Event, Point, Rectangle, mouse, window};
+    use iced_test::runtime::UserInterface;
+
+    use super::rename::names;
+    use super::*;
+    use crate::bar::confirm::{Button, Chosen, Parts};
+    use crate::bar::layout::{Content, ITEMS, SAVE};
+    use crate::bar::message::Failure;
+    use crate::graph::interaction::InputEvent;
+    use crate::menus::context::{self, Command, Target};
+    use crate::regions::Regions;
+    use crate::scenes::REFERENCE_SIZE;
+    use crate::smoke_tests::typed_entry::char_key;
+    use crate::smoke_tests::{Rig, key_event, rgb};
+    use crate::theme;
+    use crate::widgets::pairing::DOUBLE_CLICK_MS;
+
+    /// `Low` as this module stores it: band 1 a Bell at 200 Hz, −3 dB, band 2 one at 2 kHz, +4 dB.
+    fn low_bands() -> EqSnapshot {
+        let mut s = with_bell(200.0, -3.0);
+        s.bands[1] = BandSlot {
+            used: true,
+            params: BandParams {
+                freq_hz: 2000.0,
+                gain_db: 4.0,
+                q: 1.0,
+                ..BandParams::default_for(Shape::Bell)
+            },
+            solo: false,
+        };
+        s
+    }
+
+    /// The product rig on a store holding `Low` ([`low_bands`]) and `High`, `Low` loaded, both
+    /// its bands selected, the call log cleared.
+    fn low_rig() -> (TempStore, Rig) {
+        let temp = TempStore::new("delete-confirm");
+        let save = |name, s: EqSnapshot| temp.store.save(name, &Preset::of(&s)).expect("save");
+        save(LOW, low_bands());
+        save(HIGH, with_bell(5000.0, 2.0));
+        let mut rig = Rig::with_regions(start(), &Regions::PRODUCT);
+        let backend: Arc<dyn ParamBackend> = Arc::new(rig.mock.clone());
+        let app = SauceApp::with_regions(backend, &Regions::PRODUCT);
+        rig.app = app.with_presets(temp.store.clone());
+        rig.app.update(Message::Resized(REFERENCE_SIZE));
+        rig.app.load_named(LOW);
+        let state = rig.app.state_mut();
+        let ids = state.used_bands();
+        assert_eq!(ids.len(), 2, "Low's two bands");
+        state.select_only(ids[0]);
+        state.toggle_select(ids[1]);
+        rig.mock.clear_calls();
+        (temp, rig)
+    }
+
+    /// Whether `Low.json` is in the folder.
+    fn low_there(temp: &TempStore) -> bool {
+        names(temp).iter().any(|n| n == "Low.json")
+    }
+
+    /// The bands and the selection: what no input reaching the display may change.
+    fn bands(rig: &Rig) -> (Vec<BandId>, String) {
+        let state = rig.app.state();
+        (state.used_bands(), format!("{:?}", state.selection))
+    }
+
+    /// Through `update`: the list opened and its `Delete` chosen, as the list's layer publishes the
+    /// choice; then a frame. The confirm is open.
+    fn ask(rig: &mut Rig) {
+        rig.app.update(Message::OpenPresets);
+        let open = rig.app.context_menu().current().expect("the list");
+        let choose = context::Event::Choose(open.serial, Command::DeletePreset);
+        rig.app.update(Message::ContextMenu(choose));
+        assert!(rig.app.delete_confirm().is_some(), "the confirm opens");
+        let _ = rig.frame();
+    }
+
+    /// The block's parts as its layer places them.
+    fn parts(rig: &Rig) -> Parts {
+        let layer = rig.app.confirm_layer();
+        layer.parts(REFERENCE_SIZE).expect("the block is placed")
+    }
+
+    /// The message of `Cancel` chosen in the last opening.
+    fn cancelled(rig: &Rig) -> Message {
+        let serial = rig.app.confirm_serial;
+        Message::Confirm(Chosen {
+            serial,
+            choice: Button::Cancel,
+        })
+    }
+
+    /// Whether the confirm is open.
+    fn open(rig: &Rig) -> bool {
+        rig.app.delete_confirm().is_some()
+    }
+
+    fn at(rig: &mut Rig, p: Point) {
+        rig.move_to(p.x, p.y);
+    }
+
+    /// A left press and its release at `p`.
+    fn click(rig: &mut Rig, p: Point) {
+        at(rig, p);
+        rig.press();
+        rig.release();
+    }
+
+    fn key(rig: &mut Rig, k: key::Named) {
+        rig.send_event(key_event(k));
+    }
+
+    fn key_released(k: key::Named) -> Event {
+        let k = keyboard::Key::Named(k);
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: k.clone(),
+            modified_key: k,
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        })
+    }
+
+    /// One shell pass for `events` as one batch; the messages, each through `update`.
+    fn batch(rig: &mut Rig, events: &[Event]) -> Vec<Message> {
+        let cache = std::mem::take(&mut rig.cache);
+        let mut ui = UserInterface::build(rig.app.view(), REFERENCE_SIZE, cache, &mut rig.renderer);
+        let mut messages = Vec::new();
+        let r = &mut rig.renderer;
+        let _ = ui.update(events, rig.cursor, r, &mut clipboard::Null, &mut messages);
+        rig.cache = ui.into_cache();
+        for m in messages.clone() {
+            rig.app.update(m);
+        }
+        messages
+    }
+
+    /// The centre of the product bar item showing `content` (`bar::layout::ITEMS`).
+    fn item(content: Content) -> Point {
+        let item = ITEMS.iter().find(|i| i.content == content).expect("item");
+        item.block_rect(REFERENCE_SIZE).center()
+    }
+
+    /// A point on the plot's empty ground: 60 Hz at +8 dB, off both bands' dots and curves and
+    /// off the band controls (the rig's layout).
+    fn empty_ground(rig: &Rig) -> Point {
+        let l = rig.layout();
+        let (x, y) = (l.pointer_x_of_freq(60.0), l.y_of_db(8.0));
+        Point::new(x.round() as f32, y.round() as f32)
+    }
+
+    /// The centre of band `i`'s dot (in band order).
+    fn dot(rig: &Rig, i: usize) -> Point {
+        let state = rig.app.state();
+        let band = state.snapshot.band(state.used_bands()[i]).params;
+        let (x, y) = rig.centre(&band);
+        Point::new(x as f32, y as f32)
+    }
+
+    /// `c` as the frame's whole-channel triple.
+    fn rgb_of(c: iced::Color) -> [i32; 3] {
+        [c.r, c.g, c.b].map(|v| (v * 255.0).round() as i32)
+    }
+
+    /// Whether `a` and `b` are within one step a channel.
+    fn near(a: [i32; 3], b: [i32; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1)
+    }
+
+    fn px(p: Point) -> (u32, u32) {
+        (p.x as u32, p.y as u32)
+    }
+
+    /// Whether the block is drawn in `img`: its fill 4 px in from its left edge on its middle row,
+    /// and the `Delete` button's fill 2 px in from its left edge (`--c-fail`, or `--mn-hover`
+    /// pointed at).
+    fn drawn_in(img: &[u8], parts: &Parts) -> bool {
+        let p = theme::palette();
+        let mid = parts.block.center_y();
+        let fill = rgb(img, px(Point::new(parts.block.x + 4.0, mid)));
+        let button = rgb(img, px(Point::new(parts.delete.x + 2.0, mid)));
+        let lit = near(button, rgb_of(p.fail())) || near(button, rgb_of(p.menu_highlight));
+        near(fill, rgb_of(p.menu_bg)) && lit
+    }
+
+    /// Whether the next frame draws the block where it was placed as `parts`.
+    fn drawn(rig: &mut Rig, parts: &Parts) -> bool {
+        let img = rig.frame();
+        drawn_in(&img, parts)
+    }
+
+    /// The pixels outside `block` that differ between `a` and `b`.
+    fn differ_outside(a: &[u8], b: &[u8], block: Rectangle) -> usize {
+        let w = REFERENCE_SIZE.width as usize;
+        (a.chunks(4).zip(b.chunks(4)).enumerate())
+            .filter(|&(i, (pa, pb))| {
+                let p = Point::new((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                pa != pb && !block.contains(p)
+            })
+            .count()
+    }
+
+    /// E-8's `ds_v03_e8_confirm_input`: Enter and Escape cancel; a press and release on `Delete`
+    /// deletes; a press on `Delete` released on `Cancel` and a press on the ground do nothing;
+    /// with two bands selected the `Delete` key and Backspace remove none; a letter does nothing;
+    /// Tab and the arrows move nothing and Enter after them still cancels; a press on the plot's
+    /// empty ground cancels and creates, selects or deselects nothing; a press on the bar's A/B
+    /// cancels and switches nothing. No host call.
+    #[test]
+    fn delete_confirm_takes_every_input() {
+        let (temp, mut rig) = low_rig();
+        for k in [key::Named::Enter, key::Named::Escape] {
+            ask(&mut rig);
+            key(&mut rig, k);
+            assert!(!open(&rig), "{k:?} cancels");
+            assert!(low_there(&temp), "{k:?}: no file removed");
+        }
+
+        ask(&mut rig);
+        let p = parts(&rig);
+        at(&mut rig, p.delete.center());
+        rig.press();
+        at(&mut rig, p.cancel.center());
+        rig.release();
+        assert!(open(&rig), "a press on Delete released on Cancel: open");
+        // The ground between the question and `Cancel`.
+        click(&mut rig, Point::new(p.cancel.x - 3.0, p.cancel.center_y()));
+        assert!(open(&rig), "a press on the ground: open");
+
+        let before = bands(&rig);
+        key(&mut rig, key::Named::Delete);
+        key(&mut rig, key::Named::Backspace);
+        assert_eq!(
+            bands(&rig),
+            before,
+            "the Delete key and Backspace remove no band"
+        );
+        rig.send_event(char_key("a", keyboard::Modifiers::empty()));
+        assert!(open(&rig), "Delete, Backspace, a: open");
+        for k in [
+            key::Named::Tab,
+            key::Named::ArrowUp,
+            key::Named::ArrowDown,
+            key::Named::ArrowLeft,
+            key::Named::ArrowRight,
+        ] {
+            key(&mut rig, k);
+            assert!(open(&rig), "{k:?}: open");
+        }
+        key(&mut rig, key::Named::Enter);
+        assert!(!open(&rig), "Enter after Tab and the arrows: Cancel");
+        assert!(low_there(&temp));
+
+        ask(&mut rig);
+        let before = bands(&rig);
+        let ground = empty_ground(&rig);
+        at(&mut rig, ground);
+        let seen = rig.send_seen(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert_eq!(seen, [cancelled(&rig)], "the press on the plot is consumed");
+        assert!(!open(&rig), "a press on the plot cancels");
+        rig.release();
+        assert_eq!(
+            bands(&rig),
+            before,
+            "no band created, selected or deselected"
+        );
+        assert!(low_there(&temp));
+
+        ask(&mut rig);
+        let ab = rig.app.state().ab.clone();
+        at(&mut rig, item(Content::AB));
+        let seen = rig.send_seen(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert_eq!(seen, [cancelled(&rig)], "the press on A/B is consumed");
+        rig.release();
+        assert!(!open(&rig), "a press on A/B cancels");
+        assert_eq!(rig.app.state().ab, ab, "A/B unchanged");
+
+        ask(&mut rig);
+        let p = parts(&rig);
+        click(&mut rig, p.delete.center());
+        assert!(!open(&rig), "Delete chosen: closed");
+        assert!(!low_there(&temp), "the file removed");
+        assert_eq!(names(&temp), ["High.json"]);
+        assert_eq!(rig.mock.calls(), [], "no host call");
+    }
+
+    /// E-8's `ds_v03_e8_confirm_hover` (the help hint and the value tooltip are not built: no
+    /// hint to show or close): a band dot hovered before the opening — its box goes in the
+    /// opening's update; with the block open, the pointer resting on `Save`, on the name and on a
+    /// band dot draws nothing outside the block that the pointer on the block's ground does not
+    /// (no hover box, no pointed-at bar item or dot) and sets no hover; over `Cancel` its
+    /// `--mn-hover` fill.
+    #[test]
+    fn delete_confirm_hides_hover() {
+        let (_temp, mut rig) = low_rig();
+        let dot0 = dot(&rig, 0);
+        at(&mut rig, dot0);
+        assert!(rig.app.param_display().is_some(), "the dot's box shows");
+        ask(&mut rig);
+        assert!(
+            rig.app.param_display().is_none(),
+            "the box goes at the opening"
+        );
+        let p = parts(&rig);
+        at(&mut rig, Point::new(p.cancel.x - 3.0, p.cancel.center_y()));
+        let ground = rig.frame();
+        assert!(drawn_in(&ground, &p));
+        for (what, point) in [
+            ("Save", item(SAVE)),
+            ("the name", item(Content::PresetName)),
+            ("a dot", dot(&rig, 1)),
+        ] {
+            at(&mut rig, point);
+            let img = rig.frame();
+            assert_eq!(rig.app.state().hover, None, "{what}: no hover");
+            assert!(rig.app.param_display().is_none(), "{what}: no box");
+            let n = differ_outside(&ground, &img, p.block);
+            assert_eq!(n, 0, "{what}: {n} px outside the block differ");
+        }
+        at(&mut rig, p.cancel.center());
+        let img = rig.frame();
+        let lit = rgb(&img, px(Point::new(p.cancel.x + 2.0, p.cancel.center_y())));
+        assert!(
+            near(lit, rgb_of(theme::palette().menu_highlight)),
+            "{lit:?}"
+        );
+        assert!(open(&rig));
+    }
+
+    /// An input that closes the block, given its parts.
+    type Closing = fn(&mut Rig, &Parts);
+
+    /// E-9's `ds_v03_e9_confirm_life`: drawn in the frame after `Delete` is chosen, the list
+    /// closed; still drawn after any number of frames and ticks with no input; a press on its
+    /// ground, Tab, an arrow key or a letter leave it drawn; each closing input — a release on
+    /// `Cancel`, Enter, Escape, a press outside, the window losing the focus, a release on
+    /// `Delete` — removes it in one frame.
+    #[test]
+    fn delete_confirm_life() {
+        let (temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let p = parts(&rig);
+        assert!(
+            rig.app.context_menu().current().is_none(),
+            "the list closed"
+        );
+        assert!(drawn(&mut rig, &p), "drawn in the frame after the choice");
+        let t0 = Instant::now();
+        for i in 1..=20 {
+            rig.app
+                .update(Message::Tick(t0 + Duration::from_millis(100 * i)));
+            assert!(drawn(&mut rig, &p), "frame {i}");
+        }
+        click(&mut rig, Point::new(p.cancel.x - 3.0, p.cancel.center_y()));
+        key(&mut rig, key::Named::Tab);
+        key(&mut rig, key::Named::ArrowDown);
+        rig.send_event(char_key("q", keyboard::Modifiers::empty()));
+        assert!(
+            drawn(&mut rig, &p),
+            "ground, Tab, an arrow, a letter: drawn"
+        );
+
+        let closing: [(&str, Closing); 5] = [
+            ("Cancel", |rig, p| click(rig, p.cancel.center())),
+            ("Enter", |rig, _| key(rig, key::Named::Enter)),
+            ("Escape", |rig, _| key(rig, key::Named::Escape)),
+            ("a press outside", |rig, _| {
+                let ground = empty_ground(rig);
+                click(rig, ground);
+            }),
+            ("focus loss", |rig, _| {
+                rig.send_event(Event::Window(window::Event::Unfocused));
+            }),
+        ];
+        for (what, close) in closing {
+            ask(&mut rig);
+            assert!(drawn(&mut rig, &p), "{what}: drawn before");
+            close(&mut rig, &p);
+            assert!(!drawn(&mut rig, &p), "{what}: gone in one frame");
+            assert!(low_there(&temp), "{what}: nothing deleted");
+        }
+        ask(&mut rig);
+        click(&mut rig, p.delete.center());
+        assert!(!drawn(&mut rig, &p), "Delete: gone in one frame");
+        assert!(!low_there(&temp));
+    }
+
+    /// F-5: the wheel is taken anywhere while the block shows — over the plot, a dot, a knob and
+    /// the range button nothing changes (no parameter, no range, no undo state, no host call),
+    /// and the block stays.
+    #[test]
+    fn delete_confirm_takes_the_wheel() {
+        let (_temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let model = crate::panel::Model::of(rig.app.state()).expect("the panel shows");
+        let regions = rig.app.regions();
+        let origin = crate::panel::widget::origin(&model, REFERENCE_SIZE, regions);
+        let knob = crate::panel::KnobId::Gain.centre_on(origin.expect("fits"), regions);
+        let range = crate::menus::range::Place::new(REFERENCE_SIZE, regions)
+            .button
+            .center();
+        let before = (
+            rig.app.state().snapshot.clone(),
+            rig.app.state().undo.past.len(),
+        );
+        for (what, point) in [
+            ("the plot", empty_ground(&rig)),
+            ("a dot", dot(&rig, 0)),
+            ("a knob", knob),
+            ("the range button", range),
+        ] {
+            at(&mut rig, point);
+            for y in [1.0, -1.0, 1.0] {
+                let delta = mouse::ScrollDelta::Lines { x: 0.0, y };
+                rig.send(mouse::Event::WheelScrolled { delta });
+            }
+            let now = (
+                rig.app.state().snapshot.clone(),
+                rig.app.state().undo.past.len(),
+            );
+            assert_eq!(now, before, "{what}: nothing changes");
+            assert!(open(&rig), "{what}: the block stays");
+        }
+        assert_eq!(rig.mock.calls(), [], "no host call");
+    }
+
+    /// F-5: the press that cancels is taken whole, so the display's next press starts a new
+    /// pair. A click on the plot's empty ground, the confirm opened, a press there cancelling,
+    /// then a press there again — all within the double-click time: the display reads that press
+    /// as a single one (`clicks: 1`), not as the second of a pair with the first click.
+    #[test]
+    fn press_after_cancel_is_a_fresh_press() {
+        let (_temp, mut rig) = low_rig();
+        let ground = empty_ground(&rig);
+        let start = Instant::now();
+        click(&mut rig, ground);
+        let made = rig.app.state().used_bands().len();
+        ask(&mut rig);
+        rig.press();
+        assert!(!open(&rig), "the press cancels");
+        rig.release();
+        let n = rig.app.state().used_bands().len();
+        assert_eq!(n, made, "the cancelling press creates nothing");
+        let seen = rig.send_seen(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let took = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(took < DOUBLE_CLICK_MS, "took {took} ms");
+        let clicks: Vec<u8> = (seen.iter())
+            .filter_map(|m| match m {
+                Message::Interaction {
+                    event: InputEvent::Press { clicks, .. },
+                    ..
+                } => Some(*clicks),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clicks, [1], "{seen:?}");
+        rig.release();
+    }
+
+    /// Answers 5: a host restore naming another preset closes the confirm, nothing deleted; one
+    /// naming the asked preset leaves it open.
+    #[test]
+    fn delete_confirm_closes_on_a_host_restore() {
+        let (temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let restore = |rig: &mut Rig, name| {
+            rig.mock.host_replace(rig.mock.snapshot());
+            rig.mock.host_set_preset_name(Some(name));
+            rig.app.update(Message::HostChanged);
+        };
+        restore(&mut rig, LOW);
+        assert!(open(&rig), "the same preset: open");
+        restore(&mut rig, HIGH);
+        assert!(!open(&rig), "another preset: closed");
+        assert_eq!(rig.app.preset_label(), HIGH);
+        assert!(low_there(&temp));
+        let p = parts_for_low();
+        assert!(!drawn(&mut rig, &p), "not drawn");
+    }
+
+    /// Where the block for `Low` lies with no drawer shown (for a frame after the close).
+    fn parts_for_low() -> Parts {
+        let at = crate::bar::confirm::place(&Regions::PRODUCT, REFERENCE_SIZE, LOW, &[]);
+        at.expect("placed")
+    }
+
+    /// Review N7: the confirm closes whenever the loaded name changes, not only on a host
+    /// restore — `Save as Kick` still writing when `Delete` opens on `Low`; its result applied at
+    /// a frame tick makes `Kick` the loaded name: the confirm closes, nothing deleted.
+    #[test]
+    fn delete_confirm_closes_when_the_loaded_name_changes() {
+        let (temp, mut rig) = low_rig();
+        let gate = super::Gate::on(&mut rig.app, false);
+        super::save_as_in_field(&mut rig.app, "Kick");
+        gate.entered();
+        ask(&mut rig);
+        assert_eq!(rig.app.delete_confirm().map(|a| &*a.name), Some(LOW));
+        gate.release();
+        let mut ticks = 0;
+        while rig.app.preset_label() != "Kick" && ticks < 10_000 {
+            std::thread::sleep(Duration::from_millis(1));
+            rig.app.update(Message::Tick(Instant::now()));
+            ticks += 1;
+        }
+        assert_eq!(rig.app.preset_label(), "Kick", "the save applied");
+        assert!(!open(&rig), "closed");
+        assert!(low_there(&temp));
+    }
+
+    /// E-8 (L20 – L22 do not show; the approach's "message, entry and about above it are inert
+    /// while it shows"): with the block open, every input — moves, presses on the ground and on
+    /// `Help`, keys, the wheel — publishes nothing but the confirm's own choices; a press on
+    /// `Help` cancels and opens no menu, so the About view cannot open; no field opens, no message
+    /// shows.
+    #[test]
+    fn layers_above_the_confirm_take_nothing() {
+        let (_temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let p = parts(&rig);
+        let ground = Point::new(p.cancel.x - 3.0, p.cancel.center_y());
+        let moved = |p: Point| Event::Mouse(mouse::Event::CursorMoved { position: p });
+        let left = mouse::Button::Left;
+        let delta = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        let events = [
+            moved(ground),
+            Event::Mouse(mouse::Event::ButtonPressed(left)),
+            Event::Mouse(mouse::Event::ButtonReleased(left)),
+            moved(item(SAVE)),
+            char_key("a", keyboard::Modifiers::empty()),
+            key_event(key::Named::Tab),
+            key_event(key::Named::Delete),
+            Event::Mouse(mouse::Event::WheelScrolled { delta }),
+            moved(item(crate::bar::layout::HELP)),
+            Event::Mouse(mouse::Event::ButtonPressed(left)),
+            Event::Mouse(mouse::Event::ButtonReleased(left)),
+        ];
+        let mut published = Vec::new();
+        for e in events {
+            if let Event::Mouse(mouse::Event::CursorMoved { position }) = e {
+                rig.cursor = mouse::Cursor::Available(position);
+            }
+            published.extend(rig.send_event_seen(e));
+        }
+        let others: Vec<_> = (published.iter())
+            .filter(|m| !matches!(m, Message::Confirm(_)))
+            .collect();
+        assert_eq!(others, Vec::<&Message>::new(), "only the confirm publishes");
+        let chosen: Vec<_> = (published.iter())
+            .filter_map(|m| match m {
+                Message::Confirm(Chosen { choice, .. }) => Some(*choice),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chosen, [Button::Cancel], "the press on Help cancels");
+        assert!(!open(&rig));
+        assert!(rig.app.context_menu().current().is_none(), "no Help menu");
+        assert!(rig.app.about().is_none());
+        assert!(rig.app.entry().is_none() && rig.app.save_field().is_none());
+        assert_eq!(rig.app.failure(), None);
+    }
+
+    /// Review N8: a key held through the confirm stays harmless. `Delete` pressed while the block
+    /// shows (taken), a press outside cancelling, then the held key's X11 auto-repeat — its
+    /// release and press in one batch — and a press iced marks repeated: the two selected bands
+    /// stay. A fresh `Delete` afterwards removes them (the key acts once nothing is open).
+    #[test]
+    fn delete_key_held_through_a_cancel_removes_no_band() {
+        let (_temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let before = bands(&rig);
+        key(&mut rig, key::Named::Delete);
+        let ground = empty_ground(&rig);
+        at(&mut rig, ground);
+        rig.press();
+        assert!(!open(&rig));
+        rig.release();
+        assert_eq!(bands(&rig), before, "the press was consumed");
+        let repeat = [
+            key_released(key::Named::Delete),
+            key_event(key::Named::Delete),
+        ];
+        batch(&mut rig, &repeat);
+        let k = keyboard::Key::Named(key::Named::Delete);
+        rig.send_event(Event::Keyboard(keyboard::Event::KeyPressed {
+            key: k.clone(),
+            modified_key: k,
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: true,
+        }));
+        assert_eq!(bands(&rig), before, "the held key removes no band");
+        rig.send_event(key_released(key::Named::Delete));
+        std::thread::sleep(crate::keys::AUTOREPEAT_PAIR_GAP * 2);
+        key(&mut rig, key::Named::Delete);
+        assert!(
+            rig.app.state().used_bands().is_empty(),
+            "a fresh Delete acts"
+        );
+    }
+
+    /// The list opened by a press on the name and released there.
+    fn open_list(rig: &mut Rig) {
+        at(rig, item(Content::PresetName));
+        rig.press();
+        rig.release();
+        let open = rig.app.context_menu().current();
+        assert!(
+            open.is_some_and(|o| o.target == Target::Presets),
+            "the list"
+        );
+    }
+
+    /// The open list's row `label`, where its layer places it.
+    fn row_rect(rig: &Rig, label: &str) -> Rectangle {
+        let app = &rig.app;
+        let rows = app.listed().rows();
+        let row = rows.iter().position(|r| r.label() == Some(label));
+        let row = row.unwrap_or_else(|| panic!("no row {label}: {rows:?}"));
+        let tagged = Some(app.listed().tagged_row());
+        let laid = context::Laid::presets(&rows, &Regions::PRODUCT, REFERENCE_SIZE, tagged);
+        let place = context::place_in_app(app, &laid, None, REFERENCE_SIZE);
+        place.row_rect(&laid, row).expect("the row is in a column")
+    }
+
+    /// Answers 1: a double-click on the list's `Delete` row never deletes. The second press fed
+    /// in one batch with the choosing release (review N8) reaches the tree in which the list is
+    /// still open: nothing beneath acts, nothing is deleted; fed apart, it lands outside the
+    /// block, cancels and is consumed.
+    #[test]
+    fn a_double_click_on_the_delete_row_deletes_nothing() {
+        let (temp, mut rig) = low_rig();
+        let left = mouse::Button::Left;
+        let before = bands(&rig);
+        open_list(&mut rig);
+        let row = row_rect(&rig, "Delete").center();
+        at(&mut rig, row);
+        rig.press();
+        let pair = [
+            Event::Mouse(mouse::Event::ButtonReleased(left)),
+            Event::Mouse(mouse::Event::ButtonPressed(left)),
+        ];
+        batch(&mut rig, &pair);
+        assert!(
+            open(&rig),
+            "one batch: the row's release opened the confirm"
+        );
+        rig.release();
+        assert!(open(&rig), "one batch: still open after the second release");
+        assert!(low_there(&temp), "one batch: nothing deleted");
+        assert_eq!(bands(&rig), before, "one batch: nothing beneath acts");
+        key(&mut rig, key::Named::Escape);
+        assert!(!open(&rig), "Escape cancels");
+
+        open_list(&mut rig);
+        at(&mut rig, row);
+        rig.press();
+        rig.release();
+        assert!(open(&rig), "the row's release opens the confirm");
+        rig.press();
+        assert!(!open(&rig), "apart: the second press cancels");
+        rig.release();
+        assert!(low_there(&temp), "apart: nothing deleted");
+        assert_eq!(bands(&rig), before, "apart: nothing beneath acts");
+        assert_eq!(rig.mock.calls(), [], "no host call");
+    }
+
+    /// E-9, E-12 through the list and the block: `Delete` chosen on the row, then on the block —
+    /// `Low.json` removed, the name `Low` kept in the modified tone (dimmed), no message, no undo
+    /// state, no host call, the block gone.
+    #[test]
+    fn delete_through_the_confirm_dims_the_name() {
+        let (temp, mut rig) = low_rig();
+        let depth = rig.app.state().undo.past.len();
+        assert!(
+            !rig.app.state().undo.differs_from_preset(),
+            "Low at the normal tone"
+        );
+        open_list(&mut rig);
+        let row = row_rect(&rig, "Delete").center();
+        click(&mut rig, row);
+        assert!(open(&rig));
+        let p = parts(&rig);
+        click(&mut rig, p.delete.center());
+        assert!(!open(&rig));
+        assert_eq!(names(&temp), ["High.json"]);
+        assert_eq!(rig.app.preset_label(), LOW);
+        assert!(rig.app.state().undo.differs_from_preset(), "dimmed");
+        assert_eq!(rig.app.failure(), None, "no message");
+        assert_eq!(rig.app.state().undo.past.len(), depth, "no undo state");
+        assert_eq!(rig.mock.calls(), [], "no host call");
+    }
+
+    /// Review B3 through the block: a save still writing after the wait — `Delete` on the block
+    /// touches nothing and the delete-failed message shows; the block is gone.
+    #[test]
+    fn delete_refused_while_a_save_still_writes_says_so() {
+        let (temp, mut rig) = low_rig();
+        let gate = super::Gate::on(&mut rig.app, false);
+        rig.app.set_save_wait(Duration::from_millis(50));
+        edit(&mut rig.app);
+        rig.app.update(Message::SavePreset);
+        gate.entered();
+        let on_disk = std::fs::read(temp.store.dir().join("Low.json")).expect("reads");
+        ask(&mut rig);
+        let p = parts(&rig);
+        click(&mut rig, p.delete.center());
+        assert!(!open(&rig), "closed");
+        assert_eq!(rig.app.failure(), Some(Failure::DeleteFailed));
+        let now = std::fs::read(temp.store.dir().join("Low.json")).expect("reads");
+        assert_eq!(now, on_disk, "untouched");
+        gate.release();
+        rig.app.set_save_wait(Duration::from_secs(10));
+        rig.app.settle_saves();
+        assert_eq!(names(&temp), ["High.json", "Low.json"]);
+    }
+
+    /// A failure message arriving while the confirm shows closes it, as by `Cancel`: a save of
+    /// `Low` still writing when the confirm opens fails at a later frame tick — in that tick's
+    /// update the confirm closes (the next frame draws no block) and the save-failed message
+    /// shows; nothing is deleted.
+    #[test]
+    fn a_save_failing_while_the_confirm_shows_closes_it() {
+        let (temp, mut rig) = low_rig();
+        let gate = super::Gate::on(&mut rig.app, true);
+        edit(&mut rig.app);
+        rig.app.update(Message::SavePreset);
+        gate.entered();
+        ask(&mut rig);
+        let p = parts(&rig);
+        assert!(drawn(&mut rig, &p), "the block shows");
+        assert_eq!(rig.app.failure(), None, "no message with the confirm open");
+        let calls = rig.mock.calls().len();
+        gate.release();
+        let mut ticks = 0;
+        while rig.app.failure().is_none() && ticks < 10_000 {
+            std::thread::sleep(Duration::from_millis(1));
+            rig.app.update(Message::Tick(Instant::now()));
+            ticks += 1;
+        }
+        assert_eq!(
+            rig.app.failure(),
+            Some(Failure::SaveFailed),
+            "the save failed"
+        );
+        assert!(!open(&rig), "closed in the same update");
+        assert!(!drawn(&mut rig, &p), "no block in that frame");
+        assert!(low_there(&temp), "nothing deleted");
+        assert_eq!(names(&temp), ["High.json", "Low.json"]);
+        assert_eq!(
+            rig.mock.calls().len(),
+            calls,
+            "no host call since the confirm opened"
+        );
+    }
+
+    /// E-12 (with E-2): after a delete through the block, the list opened again holds no `Low`,
+    /// no row checked, and `Rename` and `Delete` greyed with `Set as default`; `Save` and
+    /// `Save as` enabled.
+    #[test]
+    fn the_delete_row_is_greyed_after_a_delete() {
+        let (_temp, mut rig) = low_rig();
+        open_list(&mut rig);
+        let rows = rig.app.listed().rows();
+        let enabled = |rows: &[context::Row], label: &str| {
+            let row = rows.iter().find(|r| r.label() == Some(label));
+            row.map(|r| r.command().is_some())
+        };
+        assert_eq!(enabled(&rows, "Delete"), Some(true), "before: enabled");
+        let row = row_rect(&rig, "Delete").center();
+        click(&mut rig, row);
+        let p = parts(&rig);
+        click(&mut rig, p.delete.center());
+        open_list(&mut rig);
+        let rows = rig.app.listed().rows();
+        assert_eq!(enabled(&rows, LOW), None, "no Low row");
+        let checked = rows
+            .iter()
+            .any(|r| matches!(r, context::Row::Action { checked: true, .. }));
+        assert!(!checked, "no row checked");
+        for (label, want) in [
+            ("Save", true),
+            ("Save as", true),
+            ("Set as default", false),
+            ("Rename", false),
+            ("Delete", false),
+        ] {
+            assert_eq!(enabled(&rows, label), Some(want), "{label}");
+        }
     }
 }

@@ -21,6 +21,10 @@
 //!   changes ([`Event::Input`] with another text) and with the field; moving the caret, changing
 //!   the selection or a press inside the field leaves it. Enter refused again sets it again.
 //!
+//! - **Rename** ([`Open::rename`], slice E-3 – E-5): the same field on the loaded name; Enter
+//!   gives [`Then::Rename`] and its refusals lead with `Not renamed.` ([`Purpose`]). Everything
+//!   else above is unchanged.
+//!
 //! The write itself, its mark and a failed write (the field stays open, selected: P-30) are the
 //! app's (`SauceApp::on_save_field`).
 
@@ -53,12 +57,27 @@ pub fn placeholder(text: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SaveField;
 
+/// What the field is open for (approach §2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Purpose {
+    /// `Save` / `Save as`: Enter saves ([`Then::Save`]).
+    SaveAs,
+    /// The list's `Rename` (slice E-3): Enter renames the preset `old`, the loaded name taken at
+    /// opening ([`Then::Rename`]); its refusals lead with `Not renamed.` (E-4).
+    Rename {
+        /// The name the field renames.
+        old: String,
+    },
+}
+
 /// The open save field: its session (open generation, opening text, typed text).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Open {
     session: EntrySession<SaveField>,
     /// The failure message shown under the field (L-5 – L-7 (a)).
     failure: Option<Failure>,
+    /// What Enter does.
+    purpose: Purpose,
 }
 
 impl Open {
@@ -69,6 +88,33 @@ impl Open {
         Self {
             session: EntrySession::open(SaveField, loaded.unwrap_or_default()),
             failure: None,
+            purpose: Purpose::SaveAs,
+        }
+    }
+
+    /// Rename's field on the loaded preset `old`: opened on `old` wholly selected, as `Save as`
+    /// opens on a loaded name (slice E-3, P-23).
+    #[must_use]
+    pub fn rename(old: &str) -> Self {
+        Self {
+            purpose: Purpose::Rename {
+                old: old.to_owned(),
+            },
+            ..Self::new(Some(old))
+        }
+    }
+
+    /// What the field is open for.
+    #[must_use]
+    pub fn purpose(&self) -> &Purpose {
+        &self.purpose
+    }
+
+    /// The message for the refused text `text`, led by the purpose's verb.
+    fn refusal(&self, text: &str) -> Failure {
+        match self.purpose {
+            Purpose::SaveAs => Failure::refused(text),
+            Purpose::Rename { .. } => Failure::rename_refused(text),
         }
     }
 
@@ -92,8 +138,16 @@ impl Open {
     /// The field refuses its text: its text wholly selected again ([`Self::reselect`]) and the
     /// message of the first P-31 rule it breaks shown ([`Failure::refused`]).
     fn refuse(&mut self) {
-        self.failure = Some(Failure::refused(self.session.text()));
+        self.failure = Some(self.refusal(self.session.text()));
         self.reselect();
+    }
+
+    /// Enter's act on the accepted `name`, by purpose.
+    fn then(&self, name: String) -> Then {
+        match self.purpose {
+            Purpose::SaveAs => Then::Save(name),
+            Purpose::Rename { .. } => Then::Rename(name),
+        }
     }
 
     /// The field stays open on its typed text, wholly selected again (a new open generation): a
@@ -126,6 +180,9 @@ pub enum Then {
     /// Save under this name ([`valid_name`]'s trimmed form); the app writes and closes the
     /// field, or keeps it open selected on a failed write.
     Save(String),
+    /// Rename's field: rename the preset to this name ([`valid_name`]'s trimmed form; the
+    /// unchanged name too — the app tells it apart, approach §2.2).
+    Rename(String),
 }
 
 /// The save field's parse: the name a save takes ([`valid_name`], P-31), trimmed.
@@ -156,10 +213,10 @@ pub fn handle(open: &mut Open, event: &Event) -> Then {
         EntryEvent::Commit(..) => match open.session.handle(event, &[], parse) {
             SessionOutcome::Close {
                 apply: Some(name), ..
-            } => Then::Save(name),
+            } => open.then(name),
             SessionOutcome::Close { apply: None, .. } => {
                 match parse(SaveField, open.session.text()) {
-                    Some(name) => Then::Save(name),
+                    Some(name) => open.then(name),
                     None => {
                         open.refuse();
                         Then::Stay
@@ -168,7 +225,7 @@ pub fn handle(open: &mut Open, event: &Event) -> Then {
             }
             // A refused name: the session took a new generation (the text selected again).
             SessionOutcome::KeepOpen => {
-                open.failure = Some(Failure::refused(open.session.text()));
+                open.failure = Some(open.refusal(open.session.text()));
                 Then::Stay
             }
             SessionOutcome::Ignored | SessionOutcome::Step { .. } => Then::Stay,

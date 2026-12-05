@@ -92,25 +92,51 @@ pub fn labels_with(frame: &mut Frame, layout: &Layout, (scales, gain): (bool, bo
     }
 }
 
-/// What the band layers draw: the 24 slots and the selected set. Plain `Copy` data, so a
-/// redraw can compare it with the last drawn one ([`crate::graph::DisplayState`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// What the band layers draw: the 24 slots, the selected set and Depth. Plain `Copy` data, so a
+/// redraw can compare it with the last drawn one ([`crate::graph::DisplayState`]): a change of
+/// Depth redraws every band layer, as a band change does.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bands {
-    /// Band slots, indexed by `BandId::index`.
+    /// Band slots, indexed by `BandId::index`: the bands' own values, the dots' and the gain
+    /// values' (unscaled).
     pub slots: [BandSlot; MAX_BANDS],
     /// Selected bands: bit `i` is band index `i`.
     pub selected: u32,
+    /// Depth, the band-gain factor (the snapshot's `output.gain_scale`, 1.0 = 100 %): every curve,
+    /// fill, stem end and the preview are drawn on the bands under it ([`Self::drawn`]), as heard;
+    /// the dots stay on [`Self::slots`].
+    pub gain_scale: f64,
+}
+
+impl Default for Bands {
+    /// No band, nothing selected, Depth 100 % (`OutputState`'s default).
+    fn default() -> Self {
+        Bands {
+            slots: [BandSlot::default(); MAX_BANDS],
+            selected: 0,
+            gain_scale: 1.0,
+        }
+    }
 }
 
 impl Bands {
-    /// The bands of `snapshot` with `selection`.
+    /// The bands of `snapshot` with `selection`, under its Depth (`output.gain_scale`).
     #[must_use]
     pub fn new(snapshot: &EqSnapshot, selection: &Selection) -> Self {
         let selected = selection.bands().iter().fold(0, |m, b| m | 1 << b.index());
         Bands {
             slots: snapshot.bands,
             selected,
+            gain_scale: snapshot.output.gain_scale,
         }
+    }
+
+    /// `params` (one of [`Self::slots`]' bands) as its curve is drawn: under [`Self::gain_scale`]
+    /// as the processor gets it ([`geometry::heard`](crate::graph::geometry::heard)), so the curve
+    /// shows what is heard.
+    #[must_use]
+    pub fn drawn(&self, params: &BandParams) -> BandParams {
+        crate::graph::geometry::heard(params, self.gain_scale)
     }
 
     /// Used bands as `(index, params, selected)`, ascending.

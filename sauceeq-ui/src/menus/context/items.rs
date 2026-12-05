@@ -27,6 +27,7 @@ use sauceeq_dsp::units::format::format_slope;
 
 use super::Target;
 use crate::backend::DisplaySwitch;
+use crate::graph::draw::analyzer::AnalyzerStyle;
 use crate::menus::{Item, help, shape, slope, window_size};
 use crate::model::EqState;
 use crate::widgets::menu::{MenuActionId, MenuItem};
@@ -48,7 +49,8 @@ pub const CUT: &str = "Cut";
 pub const COPY: &str = "Copy";
 /// Both menus: paste the clipboard's bands.
 pub const PASTE: &str = "Paste";
-/// Band menu: delete the bands.
+/// Band menu: delete the bands; the preset list: delete the loaded preset's file
+/// (`menus::presets::rows_with`, one word for both).
 pub const DELETE: &str = "Delete";
 /// Background menu: select every band.
 pub const SELECT_ALL: &str = "Select all";
@@ -114,9 +116,18 @@ pub enum Command {
     /// The preset list's `Set as default`: the loaded preset made the default (the app's, no
     /// action here).
     SetDefault,
+    /// The preset list's `Rename`: the loaded preset's file renamed (the app's, no action here).
+    RenamePreset,
+    /// The preset list's `Delete`: the loaded preset's file deleted (the app's, no action here).
+    DeletePreset,
     /// The Help menu's `About SauceEQ`: the about view opens (`crate::about`; the app's, no
     /// action here).
     About,
+    /// The analyzer colours list (the `?` menu's `Analyzer colours ▸`): the spectrum drawn in
+    /// this style in every window, the choice kept on the machine
+    /// (`settings::KeptHolder::set_analyzer_colours`; the app's, no action here). No host
+    /// parameter, no undo state, not in the session or a preset.
+    AnalyzerColours(AnalyzerStyle),
 }
 
 /// One row of a menu.
@@ -187,13 +198,19 @@ impl Row {
     }
 }
 
-/// The rows of the menu for `target` over `eq`, the clipboard holding `clipboard`.
+/// The rows of the menu for `target` over `eq`, the clipboard holding `clipboard`, the spectrum
+/// drawn in `style` (the `?` menu's analyzer colours list checks it).
 #[must_use]
-pub fn rows_for(eq: &EqState, target: Target, clipboard: &[BandParams]) -> Vec<Row> {
+pub fn rows_for(
+    eq: &EqState,
+    target: Target,
+    clipboard: &[BandParams],
+    style: AnalyzerStyle,
+) -> Vec<Row> {
     match target {
         Target::Band(band) => band_rows(eq, band, clipboard),
         Target::Background => background_rows(eq, clipboard),
-        Target::Help(lists) => help::rows(eq.switches, lists.as_ref()),
+        Target::Help(lists) => help::rows_checking(eq.switches, lists.as_ref(), style),
         Target::WindowSize(lists) => window_size::rows(&lists),
         // The listing is the app's, read at the opening: `menus::presets::rows` (as
         // `context::view` builds them).
@@ -201,12 +218,38 @@ pub fn rows_for(eq: &EqState, target: Target, clipboard: &[BandParams]) -> Vec<R
     }
 }
 
-/// [`rows_for`] with an empty clipboard, for tests that only need where the rows are (the
-/// clipboard moves no row: it only enables "Paste").
+/// [`rows_for`] with an empty clipboard and the default style, for tests that only need where the
+/// rows are (the clipboard moves no row: it only enables "Paste"; the style only moves a check).
 #[cfg(test)]
 #[must_use]
 pub fn rows(eq: &EqState, target: Target) -> Vec<Row> {
-    rows_for(eq, target, &[])
+    rows_for(eq, target, &[], AnalyzerStyle::default())
+}
+
+/// A row's text in the analyzer colours list: SauceEQ's own names.
+#[must_use]
+pub const fn style_label(style: AnalyzerStyle) -> &'static str {
+    match style {
+        AnalyzerStyle::Grey => "Grey",
+        AnalyzerStyle::TwoTone => "Two-tone",
+        AnalyzerStyle::Prism => "Prism",
+        AnalyzerStyle::Heat => "Heat",
+    }
+}
+
+/// The analyzer colours list (the `?` menu's `Analyzer colours ▸` submenu): one well, a row per
+/// style in [`AnalyzerStyle::ALL`]'s order (`Grey`, `Two-tone`, `Prism`, `Heat`), each enabled,
+/// `current` checked; a click on a row chooses [`Command::AnalyzerColours`].
+#[must_use]
+pub fn analyzer_colours_rows(current: AnalyzerStyle) -> Vec<Row> {
+    let row = |&style: &AnalyzerStyle| {
+        checked(
+            style_label(style).to_owned(),
+            Command::AnalyzerColours(style),
+            style == current,
+        )
+    };
+    AnalyzerStyle::ALL.iter().map(row).collect()
 }
 
 /// The band menu of `band` (module docs), the clipboard holding `clipboard`.

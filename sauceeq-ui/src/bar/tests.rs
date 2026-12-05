@@ -128,16 +128,21 @@ const _: () = assert!(OUTPUT_GAIN_FLOOR_DB == -100.0);
 // as the panel knobs'), with Shift too (the knob's rule: Ctrl decides, `knob::interaction`). It
 // starts no drag: its moves pass on and step nothing, its release is captured and ends nothing. A
 // drag whose release was lost gives the reset, not its end (the app ends it first). Ctrl on
-// "100%", on Bypass or in the bar band: no reset; a plain press still drags.
-// The texts show the values. INFERRED:
-// the sign on non-zero values and "-INF dB" are unmeasured.
+// Bypass or in the bar band: no reset. Ctrl on "100%" is Depth's reset (P4c, `depth_drag` below).
+// The texts show the values: the gain with one decimal below 10 dB in magnitude, an integer
+// from 10 dB.
 #[test]
 fn output_texts_show_the_values() {
     let gains = [
         (0.0, "0.0 dB"),
         (-3.0, "-3.0 dB"),
         (3.0, "+3.0 dB"),
-        (36.0, "+36.0 dB"),
+        (-9.72, "-9.7 dB"),
+        (9.96, "+10.0 dB"),
+        (10.0, "+10 dB"),
+        (-10.08, "-10 dB"),
+        (-21.6, "-22 dB"),
+        (36.0, "+36 dB"),
         (f64::NEG_INFINITY, "-INF dB"),
         (-100.0, "-INF dB"),
         (-0.04, "0.0 dB"),
@@ -209,8 +214,8 @@ fn fit_name_keeps_what_fits_and_cuts_the_rest_with_an_ellipsis() {
 // Item 3: the analyzer value is a BarButton clicking on the release, as Undo; its message is the
 // analyzer panel's click.
 // Item 3 / review condition 3: the output value's click comes only from an unstarted GainDrag
-// released on the value (the gap and "100%" included) or from a "100%" press, which starts no
-// drag; never from a started drag (DragEnd only), a Ctrl press (Reset only), a press whose
+// released on the value (the gap and "100%" included): an unstarted `GainDrag` on either text;
+// never from a started drag (DragEnd only), a Ctrl press (Reset only), a press whose
 // release was lost, or a release outside the window or after the pointer left it.
 // ---- Every product top-bar item takes presses on its whole block ----------------------------
 
@@ -220,10 +225,10 @@ pub(crate) mod fix_bar_press {
     use iced::{Point, Rectangle, Size};
 
     use super::super::layout::{
-        BarButton, Content, HELP, Icon, Press, Readout, button_at, on_help, on_output_gain,
-        on_output_text, on_preset_name, output_trigger,
+        BarButton, Content, HELP, Icon, Press, Readout, button_at, on_gain_scale, on_help,
+        on_output_gain, on_output_text, on_preset_name, output_trigger,
     };
-    use super::super::{Held, OUTPUT_BUTTON, on_mouse, press_at};
+    use super::super::{Held, OUTPUT_BUTTON, Output, on_mouse, press_at};
     use crate::regions::Regions;
 
     const PRODUCT: &Regions = &Regions::PRODUCT;
@@ -263,8 +268,23 @@ pub(crate) mod fix_bar_press {
     fn clicked(window: Size, p: Point) -> Option<BarButton> {
         let mut held = Held::default();
         let at = Some(p);
-        let _ = on_mouse(&mut held, &ButtonPressed(Left), PRODUCT, window, at, 0.0);
-        on_mouse(&mut held, &ButtonReleased(Left), PRODUCT, window, at, 0.0).click
+        let _ = on_mouse(
+            &mut held,
+            &ButtonPressed(Left),
+            PRODUCT,
+            window,
+            at,
+            Output::default(),
+        );
+        on_mouse(
+            &mut held,
+            &ButtonReleased(Left),
+            PRODUCT,
+            window,
+            at,
+            Output::default(),
+        )
+        .click
     }
 
     /// The button the item showing `content` is, if it is one.
@@ -285,7 +305,7 @@ pub(crate) mod fix_bar_press {
 
     /// Whether a press at `p` lands on the item showing `content`, by every path the bars route a
     /// press through: `button_at` and the click for the buttons, `on_help`, `on_preset_name`,
-    /// `on_output_text` / `on_output_gain` for the two readouts, and `press_at` (the pressed look)
+    /// `on_output_text` / `on_output_gain` / `on_gain_scale` for the two readouts, and `press_at` (the pressed look)
     /// for all.
     fn lands_on(content: Content, window: Size, p: Point) -> bool {
         let routed = match content {
@@ -294,6 +314,7 @@ pub(crate) mod fix_bar_press {
             Content::Readout(r) => {
                 on_output_text(PRODUCT, window, p)
                     && on_output_gain(PRODUCT, window, p) == (r == Readout::OutputGain)
+                    && on_gain_scale(PRODUCT, window, p) == (r == Readout::GainScale)
             }
             c => {
                 let want = button(c);
@@ -461,5 +482,185 @@ fn the_drawn_analyzer_text_follows_the_host_switches() {
             .filter(|t| all.contains(t))
             .collect();
         assert_eq!(shown, [want], "pre {pre} post {post}");
+    }
+}
+
+// ---- #13 P4c: the "100%" text drags Depth (our own rule) ---------------------------------------
+
+/// The Depth drag's pure rule and its routing: one [`super::output::GainDrag`] on either text
+/// (review C22), the parameter named in every message.
+mod depth_drag {
+    use iced::mouse::Button::Left;
+    use iced::mouse::Event::{ButtonPressed, ButtonReleased, CursorMoved};
+    use iced::{Point, Size, mouse};
+
+    use super::super::layout::{Content, Readout};
+    use super::super::output::{
+        Dragged, GAIN_SCALE_RESET, GainDrag, OUTPUT_DRAG_SCALE_PER_PX, Step,
+    };
+    use super::super::{Held, Output, OutputEvent, Routed, on_mouse};
+    use crate::regions::Regions;
+
+    // Call 4's values, pinned: 1 % per px, the reset at 100 %.
+    const _: () = assert!(OUTPUT_DRAG_SCALE_PER_PX == 0.01);
+    const _: () = assert!(GAIN_SCALE_RESET == 1.0);
+
+    const PRODUCT: &Regions = &Regions::PRODUCT;
+    const WINDOW: Size = Size::new(1187.0, 712.0);
+
+    /// The value of a Depth `Start` / `To`, `None` for anything else.
+    fn depth(e: Option<OutputEvent>) -> Option<f64> {
+        match e {
+            Some(OutputEvent::Depth(Step::Start(v) | Step::To(v))) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[track_caller]
+    fn near(got: Option<f64>, want: f64) {
+        let ok = got.is_some_and(|g| (g - want).abs() < 1e-9);
+        assert!(ok, "got {got:?}, want {want}");
+    }
+
+    /// Under 3 px nothing; from 3 px the whole travel at 0.01 per px, up = more (1.03 at the
+    /// threshold, 1.20 at 20 px); Shift re-bases at the previous row and applies 0.001 per px
+    /// to the travel after it, released it re-bases again.
+    #[test]
+    fn depth_drag_follows_the_pointer_at_one_percent_per_px() {
+        let mut drag = GainDrag::press(Dragged::Depth, 100.0, 1.0);
+        assert_eq!(drag.moved(98.0, false), None, "2 px");
+        assert_eq!(drag.moved(102.0, false), None, "2 px down");
+        let start = drag.moved(97.0, false);
+        let started = matches!(start, Some(OutputEvent::Depth(Step::Start(_))));
+        assert!(started, "{start:?}");
+        near(depth(start), 1.03);
+        near(depth(drag.moved(80.0, false)), 1.20);
+        near(depth(drag.moved(70.0, true)), 1.21);
+        near(depth(drag.moved(60.0, false)), 1.31);
+        near(depth(drag.moved(110.0, false)), 0.81);
+    }
+
+    /// Shift held from the press: the whole travel fine, 20 px → 1.02.
+    #[test]
+    fn depth_drag_with_shift_from_the_press_is_fine_throughout() {
+        let mut drag = GainDrag::press(Dragged::Depth, 100.0, 1.0);
+        near(depth(drag.moved(80.0, true)), 1.02);
+    }
+
+    /// Clamped to 0 … 2 only in what is sent: 250 px up is 2.0 (3.5 unclamped), 190 px up still
+    /// 2.0, 90 px up 1.9; 200 px down 0.0, 150 px down 0.0, 50 px down 0.5.
+    #[test]
+    fn depth_drag_clamps_only_what_is_sent() {
+        let mut drag = GainDrag::press(Dragged::Depth, 500.0, 1.0);
+        let cases = [
+            (250.0, 2.0),
+            (310.0, 2.0),
+            (410.0, 1.9),
+            (700.0, 0.0),
+            (650.0, 0.0),
+            (550.0, 0.5),
+        ];
+        for (y, want) in cases {
+            near(depth(drag.moved(y, false)), want);
+        }
+    }
+
+    /// The centre of the hit rect of the product item showing `content`.
+    fn centre(content: Content) -> Point {
+        let item = PRODUCT.bar.items.iter().find(|i| i.content == content);
+        item.expect("an item").hit_rect(WINDOW).center()
+    }
+
+    fn send(held: &mut Held, event: mouse::Event, at: Point, values: Output) -> Routed {
+        on_mouse(held, &event, PRODUCT, WINDOW, Some(at), values)
+    }
+
+    /// A press on "100%" drags Depth from its value (never the gain); one on the output-gain text
+    /// drags the gain (never Depth); each started drag's release is its own end.
+    #[test]
+    fn each_text_drags_its_own_parameter() {
+        let values = Output {
+            gain_db: 3.0,
+            gain_scale: 0.5,
+            ..Output::default()
+        };
+        let mut held = Held::default();
+        let up = |p: Point, px: f32| Point::new(p.x, p.y - px);
+        let moved = |p| CursorMoved { position: p };
+        let scale = centre(Content::Readout(Readout::GainScale));
+        let r = send(&mut held, ButtonPressed(Left), scale, values);
+        assert_eq!(r.output, None, "the press steps nothing");
+        let r = send(&mut held, moved(up(scale, 20.0)), up(scale, 20.0), values);
+        assert!(r.capture, "its moves are captured");
+        near(depth(r.output), 0.7);
+        let r = send(&mut held, ButtonReleased(Left), up(scale, 20.0), values);
+        assert_eq!(r.output, Some(OutputEvent::Depth(Step::End)));
+        assert!(!r.output_click, "a started drag is no click");
+
+        let gain = centre(Content::Readout(Readout::OutputGain));
+        let r = send(&mut held, ButtonPressed(Left), gain, values);
+        assert_eq!(r.output, None, "the press steps nothing");
+        let r = send(&mut held, moved(up(gain, 20.0)), up(gain, 20.0), values);
+        assert_eq!(
+            r.output,
+            Some(OutputEvent::DragStart(5.0)),
+            "3 dB + 20 × 0.1"
+        );
+        let r = send(&mut held, ButtonReleased(Left), up(gain, 20.0), values);
+        assert_eq!(r.output, Some(OutputEvent::DragEnd));
+    }
+
+    /// Ctrl+press on "100%" is Depth's reset and starts no drag (its moves step nothing); on the
+    /// gain text the gain's. A plain click on "100%" (no drag started, also after 2 px) is the
+    /// output value's click; a Ctrl click is not.
+    #[test]
+    fn ctrl_press_on_100_resets_depth_and_a_click_toggles() {
+        let values = Output::default();
+        let scale = centre(Content::Readout(Readout::GainScale));
+        let mut held = Held {
+            command: true,
+            ..Held::default()
+        };
+        let r = send(&mut held, ButtonPressed(Left), scale, values);
+        assert_eq!(r.output, Some(OutputEvent::Depth(Step::Reset)));
+        let off = Point::new(scale.x, scale.y - 30.0);
+        let r = send(&mut held, CursorMoved { position: off }, off, values);
+        assert_eq!(r.output, None, "no drag after the reset");
+        let r = send(&mut held, ButtonReleased(Left), scale, values);
+        assert_eq!((r.output, r.output_click), (None, false));
+        let gain = centre(Content::Readout(Readout::OutputGain));
+        let r = send(&mut held, ButtonPressed(Left), gain, values);
+        assert_eq!(r.output, Some(OutputEvent::Reset));
+        let _ = send(&mut held, ButtonReleased(Left), gain, values);
+
+        held.command = false;
+        let _ = send(&mut held, ButtonPressed(Left), scale, values);
+        let near_by = Point::new(scale.x, scale.y - 2.0);
+        let r = send(
+            &mut held,
+            CursorMoved { position: near_by },
+            near_by,
+            values,
+        );
+        assert_eq!(r.output, None, "under the threshold");
+        let r = send(&mut held, ButtonReleased(Left), near_by, values);
+        assert_eq!((r.output, r.output_click), (None, true));
+    }
+
+    /// A Depth drag whose release was lost is ended by the next left press (its own end, before
+    /// anything that press starts).
+    #[test]
+    fn a_lost_release_on_100_ends_on_the_next_press() {
+        let values = Output::default();
+        let scale = centre(Content::Readout(Readout::GainScale));
+        let up = Point::new(scale.x, scale.y - 10.0);
+        let mut held = Held::default();
+        let _ = send(&mut held, ButtonPressed(Left), scale, values);
+        let r = send(&mut held, CursorMoved { position: up }, up, values);
+        near(depth(r.output), 1.1);
+        let gain = centre(Content::Readout(Readout::OutputGain));
+        let r = send(&mut held, ButtonPressed(Left), gain, values);
+        assert_eq!(r.output, Some(OutputEvent::Depth(Step::End)));
+        assert_eq!(held.drag.map(|d| d.dragged()), Some(Dragged::Gain));
     }
 }

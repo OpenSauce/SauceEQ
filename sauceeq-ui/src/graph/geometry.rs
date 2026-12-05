@@ -118,7 +118,20 @@ impl BandResponse {
     }
 }
 
-/// `band`'s dB at `f` Hz as drawn and hit-tested ([`BandResponse`]).
+/// `band` as the processor gets it under Depth `scale` (the band-gain factor, 1.0 = 100 %):
+/// [`BandParams::with_gain_scale`] (the dB gain × `scale` for shapes with a gain, others
+/// bit-identical), as the plug-in's `sync_bands` hands it over, then [`BandParams::clamp`], as the
+/// processor's `set_band` takes it (a scaled gain beyond ±30 dB is heard at ±30 dB). Every curve is
+/// drawn and hit-tested on this band ([`band_db`] of it); a dot stays on the band itself
+/// ([`node_pos`]). A `scale` that is not finite is taken as 1.0 (100 %), as `sync_bands` does
+/// (the range cannot produce one). Pure, no allocation.
+#[must_use]
+pub fn heard(band: &BandParams, scale: f64) -> BandParams {
+    let scale = if scale.is_finite() { scale } else { 1.0 };
+    band.with_gain_scale(scale).clamp()
+}
+
+/// `band`'s dB at `f` Hz as drawn and hit-tested ([`BandResponse`]): give it [`heard`]'s band.
 #[must_use]
 pub fn band_db(band: &BandParams, f: f64) -> f64 {
     BandResponse::new(band).db(f)
@@ -194,12 +207,13 @@ pub fn drag_range(
 }
 
 /// The overall (composite) curve's dB at window column `x`: the sum of every used band's
-/// [`band_db`] in band order, as drawn; no allocation.
+/// [`band_db`] in band order under Depth (the snapshot's `output.gain_scale`, [`heard`]), as
+/// drawn; no allocation.
 #[must_use]
 pub fn composite_db_at(snapshot: &EqSnapshot, layout: &Layout, x: f64) -> f64 {
-    let f = layout.freq_of_x(x);
+    let (f, scale) = (layout.freq_of_x(x), snapshot.output.gain_scale);
     let used = snapshot.bands.iter().filter(|s| s.used);
-    used.map(|s| band_db(&s.params, f)).sum()
+    used.map(|s| band_db(&heard(&s.params, scale), f)).sum()
 }
 
 /// Whether `p` is on a pixel of `r` (a Layout `(first, count)` rectangle).
@@ -360,6 +374,31 @@ mod tests {
 
     use super::*;
     use crate::backend::DisplayRange;
+
+    /// Review P4d minor (`heard`): a Depth that is not finite is heard as 100 %, as the plug-in's
+    /// `sync_bands` hands it over — a Bell +12 dB stays the band itself (+12.0 dB) under NaN, +∞
+    /// and −∞: not 0 dB through `clamp`'s NaN fallback, not ±30 dB.
+    #[test]
+    fn heard_takes_a_scale_that_is_not_finite_as_100_percent() {
+        let band = BandParams {
+            shape: Shape::Bell,
+            slope: Slope::DbPerOct(12.0),
+            freq_hz: 1000.0,
+            gain_db: 12.0,
+            q: 1.0,
+            enabled: true,
+        };
+        for scale in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let h = heard(&band, scale);
+            assert_eq!(h.gain_db, 12.0, "scale {scale}: {h:?}");
+            assert_eq!(h, band, "scale {scale}: the band itself");
+        }
+        assert_eq!(
+            heard(&band, 0.5).gain_db,
+            6.0,
+            "a finite scale still scales"
+        );
+    }
 
     /// The sum of `band`'s analog prototype sections at `f` (`|H|²` multiplied, then one log):
     /// the curve the display draws, computed apart from [`BandResponse::db`].

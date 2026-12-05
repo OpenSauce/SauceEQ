@@ -887,6 +887,15 @@ pub fn take_closing_press() -> bool {
     CLOSING.with(Cell::take)
 }
 
+/// Arms the display's fresh pair for a press a layer above took whole (the delete confirm's
+/// presses, `bar::confirm`): the display's next press starts a new double-click pair, so it never
+/// pairs with a press made before the taken one. Unlike a shield's bit for the press it lets
+/// through, this one waits for the display's next press, which takes it ([`take_closing_press`]);
+/// a press taken by another layer in between is no reason to pair either.
+pub(crate) fn arm_fresh_pair() {
+    CLOSING.with(|c| c.set(true));
+}
+
 impl<'a> Shield<'a> {
     /// A shield over `eq` on `regions` and the parameter box `shown` that takes each press whose
     /// `passed` its layer set (the right-click menus' layer has one of its own,

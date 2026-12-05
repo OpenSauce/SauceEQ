@@ -1,9 +1,9 @@
 //! The hover panels' layer: one
 //! canvas in `SauceApp::view`'s `Stack` between the bars and the range list, so the lists, the
 //! menus and the entry field stay above it. [`Hover`] is what `SauceApp`
-//! owns: the machine ([`HoverPanels`]) and which panel opened last. The layer publishes nothing:
-//! the panels open and close by the bars' clicks only, so where the pointer is matters
-//! to the layer's capture alone.
+//! owns: the machine ([`HoverPanels`]) and which panel opened last. The panels open and close by
+//! the bars' clicks only; the layer publishes only its controls' [`Input`]s (`Message::Drawer`,
+//! "Controls" below).
 //!
 //! **Phases** ([`Phase`]), for capture and levitation alike:
 //! - `Hidden`: nothing drawn; no capture, no levitation.
@@ -26,7 +26,23 @@
 //! that passed press goes to the band panel, not to the display (as with no hover panel). A
 //! window leave forgets every slot but a passed left press, which the display and the bars hold
 //! through the leave (X11's implicit grab): a captured press's later release then
-//! reaches the layers beneath, which never saw its press, as the bars' do. Moves always pass.
+//! reaches the layers beneath, which never saw its press, as the bars' do. Moves pass, but for a
+//! held control press's.
+//!
+//! **Controls** ([`super::controls`]; the approach note's §2 and the review's C1 – C7). A left
+//! press captured on a control's press area publishes `Input::Press` (with the modifiers, which
+//! the layer tracks without capturing them and keeps through a leave, C3); a captured press off
+//! every control, and any other button's, is inert (an open drawer takes every press, C5).
+//! A held control press captures every move until its release and publishes `Input::Move` (the
+//! pointer is `Idle` for everything beneath meanwhile), and its release publishes
+//! `Input::Release` wherever it lands, also after the drawer closed. A window leave cancels it
+//! (`Input::Cancel`, its slot freed) unless the control keeps its press through a leave (the
+//! knob, Depth: C1). A new left press while it is held cancels it first (C2: `Input::Press`'s
+//! `lost`, or `Input::Cancel` when the new press lands on no control). A wheel turn on the knob
+//! or on Depth publishes `Input::Wheel`. The control under a live, unlevitated cursor (none
+//! while a press passed beneath is held) is the pointed-at one: when it changes on a move the
+//! layer asks for a frame without capturing the move (C7), and it is part of the draw key. Keys
+//! other than the modifiers are not the layer's.
 //!
 //! **Z-order:** on the reference the two rects overlap at every window size (both anchor to the
 //! bottom-right); the panel opened last (gone from nothing drawn to drawn) is drawn on top and
@@ -38,9 +54,15 @@ use std::time::Instant;
 use iced::widget::canvas::{
     self, Action, Canvas, Event as CanvasEvent, Frame, Geometry, LineCap, Path, Stroke,
 };
-use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, border, mouse};
+use iced::{
+    Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector, border, keyboard,
+    mouse,
+};
 
+use super::analyzer::{self, AnalyzerLook};
 use super::constants as k;
+use super::controls::{Control, Input, control_at};
+use super::output::{self, OutputLook};
 use super::{Event, HoverPanels, Phase, Which};
 use crate::app::Message;
 use crate::bar::layout::{
@@ -193,21 +215,37 @@ pub struct Drawn {
     pub(crate) live: bool,
 }
 
-/// What the layer's cache is drawn from: each drawn panel's (which, α), bottom first.
-type Key = [Option<(Which, f32)>; 2];
+/// What the layer's cache is drawn from: each drawn panel's (which, α), bottom first; both
+/// insides' looks; the pointed-at and the pressed control.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Key {
+    panels: [Option<(Which, f32)>; 2],
+    analyzer: AnalyzerLook,
+    output: OutputLook,
+    pointed: Option<Control>,
+    pressed: Option<Control>,
+}
 
 /// The layer's program: the drawn panels, bottom first, on the app's regions (where the bar items
-/// the panels hang from sit).
+/// the panels hang from sit), and what each drawer's inside is drawn from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
     pub(crate) panels: [Option<Drawn>; 2],
     regions: &'static Regions,
+    analyzer: AnalyzerLook,
+    output: OutputLook,
 }
 
 impl Layer {
-    /// What `hover` draws on `regions`: the top panel last.
+    /// What `hover` draws on `regions`, the top panel last, with the analyzer drawer's inside
+    /// drawn from `analyzer` and the output drawer's from `output`.
     #[must_use]
-    pub fn of(hover: &Hover, regions: &'static Regions) -> Self {
+    pub fn of(
+        hover: &Hover,
+        regions: &'static Regions,
+        analyzer: AnalyzerLook,
+        output: OutputLook,
+    ) -> Self {
         let m = &hover.machine;
         let drawn = |which: Which| {
             let live = matches!(m.phase(which), Phase::Appearing | Phase::Shown);
@@ -220,6 +258,8 @@ impl Layer {
         Self {
             panels: [drawn(bottom), drawn(hover.top)],
             regions,
+            analyzer,
+            output,
         }
     }
 
@@ -230,9 +270,21 @@ impl Layer {
             .map(|d| d.which)
     }
 
-    /// What the cache was drawn from.
-    fn key(&self) -> Key {
-        self.panels.map(|d| d.map(|d| (d.which, d.alpha)))
+    /// The control of the live panel under `p` whose press area holds it.
+    pub(crate) fn control_at(&self, window: Size, p: Point) -> Option<Control> {
+        let which = self.panel_at(window, p)?;
+        control_at(which, self.regions, window, p)
+    }
+
+    /// What the cache is drawn from, with `held`'s pointed-at and pressed controls.
+    fn key(&self, held: &Held) -> Key {
+        Key {
+            panels: self.panels.map(|d| d.map(|d| (d.which, d.alpha))),
+            analyzer: self.analyzer.clone(),
+            output: self.output.clone(),
+            pointed: held.pointed,
+            pressed: held.control(),
+        }
     }
 }
 
@@ -242,16 +294,20 @@ enum Press {
     /// Not held (or forgotten: a leave, a new press).
     #[default]
     Free,
-    /// Pressed on a live panel and captured: its release is captured too.
-    Captured,
+    /// Pressed on a live panel and captured: its release is captured too. A left press on a
+    /// control names it (only a left press does, C5).
+    Captured(Option<Control>),
     /// Passed to the layers beneath.
     Passed,
 }
 
-/// The layer's presses, one slot per button (left, right, middle, back, forward, other).
+/// The layer's presses, one slot per button (left, right, middle, back, forward, other), the
+/// modifiers held (C3) and the pointed-at control (C7).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Held {
     presses: [Press; 6],
+    mods: keyboard::Modifiers,
+    pointed: Option<Control>,
 }
 
 const fn slot(button: mouse::Button) -> usize {
@@ -270,49 +326,146 @@ impl Held {
     fn passing(&self) -> bool {
         self.presses.iter().any(|p| matches!(p, Press::Passed))
     }
+
+    /// The control whose left press is held (captured on it).
+    #[must_use]
+    pub fn control(&self) -> Option<Control> {
+        match self.presses[0] {
+            Press::Captured(control) => control,
+            Press::Free | Press::Passed => None,
+        }
+    }
+
+    /// The modifiers last reported (`ModifiersChanged`).
+    #[must_use]
+    pub fn mods(&self) -> keyboard::Modifiers {
+        self.mods
+    }
+
+    /// The pointed-at control (module text, "Controls").
+    #[must_use]
+    pub fn pointed(&self) -> Option<Control> {
+        self.pointed
+    }
 }
 
-/// Whether the layer captures `event` (nothing beneath sees it), the pointer at `at` relative to
-/// a `window`-sized layer (`None`: no position, or levitated; module text, "Presses").
+/// What the layer does with one event ([`route`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Routed {
+    /// Nothing beneath sees the event.
+    pub capture: bool,
+    /// What the layer publishes (`Message::Drawer`).
+    pub input: Option<Input>,
+    /// The layer's look changed (the pointed-at control): it asks for a frame.
+    pub redraw: bool,
+}
+
+/// What the layer does with mouse `event` (its positions the layer's, which fills `window`), the
+/// pointer at `at` (`None`: no position, or levitated) at `now` (module text, "Presses" and
+/// "Controls").
 pub fn route(
     held: &mut Held,
     layer: &Layer,
     event: &mouse::Event,
     window: Size,
     at: Option<Point>,
-) -> bool {
-    use mouse::Event::{ButtonPressed, ButtonReleased, CursorLeft, WheelScrolled};
+    now: Instant,
+) -> Routed {
+    use mouse::Event::{ButtonPressed, ButtonReleased, CursorLeft, CursorMoved, WheelScrolled};
     let inside = at.filter(|p| Rectangle::with_size(window).contains(*p));
     let on_panel = inside.and_then(|p| layer.panel_at(window, p));
+    let under = inside.and_then(|p| layer.control_at(window, p));
+    let mut routed = Routed {
+        capture: false,
+        input: None,
+        redraw: false,
+    };
+    let held_control = held.control();
     match *event {
         ButtonPressed(button) => {
             let i = slot(button);
+            let left = button == mouse::Button::Left;
             // M1 (review of part B): a left press whose release was lost after it passed beneath
             // may still be held there (the bars' output-gain drag, the display's press), and only
             // the next left press ends it: that press passes beneath too.
-            let lost = button == mouse::Button::Left && matches!(held.presses[i], Press::Passed);
+            let lost = left && matches!(held.presses[i], Press::Passed);
+            // C2: a control press still held, its release lost, ends before this left press acts.
+            let lost_control = held_control.filter(|_| left);
             held.presses[i] = Press::Free;
-            held.presses[i] = if on_panel.is_some() && !lost && !held.passing() {
-                Press::Captured
+            routed.capture = on_panel.is_some() && !lost && !held.passing();
+            let control = under.filter(|_| left && routed.capture);
+            held.presses[i] = if routed.capture {
+                Press::Captured(control)
             } else {
                 Press::Passed
             };
-            held.presses[i] == Press::Captured
+            routed.input = match (control, inside) {
+                (Some(control), Some(pos)) => Some(Input::Press {
+                    control,
+                    lost: lost_control,
+                    at: now,
+                    pos,
+                    mods: held.mods,
+                }),
+                _ => lost_control.map(|control| Input::Cancel { control }),
+            };
         }
         ButtonReleased(button) => {
-            std::mem::take(&mut held.presses[slot(button)]) == Press::Captured
+            let was = std::mem::take(&mut held.presses[slot(button)]);
+            routed.capture = matches!(was, Press::Captured(_));
+            routed.input = match was {
+                Press::Captured(Some(control)) => Some(Input::Release {
+                    control,
+                    on: under,
+                    at: now,
+                    pos: inside,
+                }),
+                _ => None,
+            };
+        }
+        CursorMoved { position } => {
+            if let Some(control) = held_control {
+                routed.capture = true;
+                routed.input = Some(Input::Move {
+                    control,
+                    pos: position,
+                    mods: held.mods,
+                });
+            }
         }
         CursorLeft => {
+            let kept = held_control.filter(|c| c.keeps_through_leave());
+            routed.input = match held_control {
+                Some(control) if kept.is_none() => Some(Input::Cancel { control }),
+                _ => None,
+            };
             for (i, p) in held.presses.iter_mut().enumerate() {
-                if !(i == 0 && matches!(p, Press::Passed)) {
+                if !(i == 0 && (matches!(p, Press::Passed) || kept.is_some())) {
                     *p = Press::Free;
                 }
             }
-            false
         }
-        WheelScrolled { .. } => on_panel.is_some() && !held.passing(),
-        _ => false,
+        WheelScrolled { delta } => {
+            routed.capture = on_panel.is_some() && !held.passing();
+            let wheel = under.filter(|c| routed.capture && c.takes_wheel());
+            routed.input = wheel.map(|control| Input::Wheel {
+                control,
+                delta,
+                mods: held.mods,
+            });
+        }
+        _ => {}
     }
+    // C7: the pointed-at control: none while a press passed beneath is held, and while a
+    // control press is held, that control only.
+    let left = matches!(event, CursorLeft);
+    let mine = |c: &Control| held.control().is_none_or(|h| h == *c);
+    let pointed = under.filter(|c| !held.passing() && !left && mine(c));
+    if pointed != held.pointed {
+        held.pointed = pointed;
+        routed.redraw = true;
+    }
+    routed
 }
 
 /// One drawer block as drawn — its fill `--c-drawer`, flat;
@@ -399,7 +552,8 @@ impl canvas::Program<Message> for Layer {
     type State = LayerState;
 
     /// Routes mouse events ([`route`]): captures what it assigns to a live panel and publishes
-    /// nothing. Keyboard and window events pass untouched.
+    /// its controls' [`Input`]s; tracks the modifiers without capturing them (C3). Other
+    /// keyboard and window events pass untouched.
     fn update(
         &self,
         state: &mut LayerState,
@@ -407,15 +561,47 @@ impl canvas::Program<Message> for Layer {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
-        let CanvasEvent::Mouse(event) = event else {
-            return None;
+        let event = match event {
+            CanvasEvent::Mouse(event) => *event,
+            CanvasEvent::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+                state.held.mods = *mods;
+                return None;
+            }
+            _ => return None,
+        };
+        // The layer's own positions: a held control's moves out of the window too.
+        let origin = Vector::new(bounds.x, bounds.y);
+        let event = match event {
+            mouse::Event::CursorMoved { position } => mouse::Event::CursorMoved {
+                position: position - origin,
+            },
+            other => other,
         };
         let at = cursor.position_from(bounds.position());
-        route(&mut state.held, self, event, bounds.size(), at).then(Action::capture)
+        let routed = route(
+            &mut state.held,
+            self,
+            &event,
+            bounds.size(),
+            at,
+            Instant::now(),
+        );
+        let action = match routed.input {
+            Some(input) => Action::publish(Message::Drawer(input)),
+            None if routed.redraw => Action::request_redraw(),
+            None if routed.capture => Action::capture(),
+            None => return None,
+        };
+        Some(if routed.capture {
+            action.and_capture()
+        } else {
+            action
+        })
     }
 
-    /// `Idle` over a live panel while no press passed beneath is held, so the layers beneath get
-    /// a levitated cursor there; `None` elsewhere, keeping the cursor live beneath.
+    /// `Idle` over the whole window while a control press is held, and over a live panel while
+    /// no press passed beneath is held, so the layers beneath get a levitated cursor there;
+    /// `None` elsewhere, keeping the cursor live beneath.
     fn mouse_interaction(
         &self,
         state: &LayerState,
@@ -424,15 +610,18 @@ impl canvas::Program<Message> for Layer {
     ) -> mouse::Interaction {
         let at = cursor.position_in(bounds);
         let over = at.and_then(|p| self.panel_at(bounds.size(), p));
-        if over.is_some() && !state.held.passing() {
+        let held = state.held.control().is_some();
+        if held || (over.is_some() && !state.held.passing()) {
             mouse::Interaction::Idle
         } else {
             mouse::Interaction::None
         }
     }
 
-    /// The drawn panels, bottom first: one [`Block`] each at its α, nothing inside. The cache
-    /// regenerates only when a panel's (which, α), the palette (the mode) or the size changed.
+    /// The drawn panels, bottom first: one [`Block`] each at its α, its inside over it
+    /// ([`analyzer::draw`], [`output::draw`]) with the pointed-at and pressed controls of a live
+    /// drawer. The cache regenerates only when the key ([`Key`]), the palette (the mode) or the
+    /// size changed.
     fn draw(
         &self,
         state: &LayerState,
@@ -441,32 +630,51 @@ impl canvas::Program<Message> for Layer {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let key = self.key();
+        let key = self.key(&state.held);
+        let empty = key.panels == [None, None];
         {
             // The palette in effect is part of what the cache holds.
             let filled = (key, theme::palette());
             let mut drawn = state.drawn.borrow_mut();
-            if *drawn != Some(filled) {
+            if drawn.as_ref() != Some(&filled) {
                 *drawn = Some(filled);
                 state.cache.clear();
             }
         }
-        if key == [None, None] {
+        if empty {
             return Vec::new();
         }
         let size = bounds.size();
+        let held = state.held;
         vec![state.cache.draw(renderer, size, |frame| {
             for d in self.panels.iter().flatten() {
-                Block::at(panel_rect(d.which, self.regions, size), d.alpha).draw(frame);
+                let rect = panel_rect(d.which, self.regions, size);
+                Block::at(rect, d.alpha).draw(frame);
+                let mine = |c: Option<Control>| c.filter(|c| d.live && c.drawer() == d.which);
+                let (pointed, pressed) = (mine(held.pointed), mine(held.control()));
+                match d.which {
+                    Which::Analyzer => {
+                        analyzer::draw(frame, rect, &self.analyzer, d.alpha, pointed, pressed);
+                    }
+                    Which::Output => {
+                        output::draw(frame, rect, &self.output, d.alpha, pointed, pressed);
+                    }
+                }
             }
         })]
     }
 }
 
-/// The layer showing `hover`'s panels on `regions`, filling the window.
+/// The layer showing `hover`'s panels on `regions`, filling the window, each drawer's inside
+/// drawn from its look (`app::analyzer_panel::look`, `app::output_panel::look`).
 #[must_use]
-pub fn view(hover: &Hover, regions: &'static Regions) -> Element<'static, Message> {
-    Canvas::new(Layer::of(hover, regions))
+pub fn view(
+    hover: &Hover,
+    regions: &'static Regions,
+    analyzer: AnalyzerLook,
+    output: OutputLook,
+) -> Element<'static, Message> {
+    Canvas::new(Layer::of(hover, regions, analyzer, output))
         .width(Length::Fill)
         .height(Length::Fill)
         .into()

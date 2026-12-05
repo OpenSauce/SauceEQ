@@ -579,7 +579,14 @@ pub fn node(
 // stem running down to it.
 #[must_use]
 pub fn stem_rect(band: &BandParams, layout: &Layout) -> Option<Rectangle> {
-    let curve = stem_end(band, layout)?;
+    stem_rect_at(band, layout, 1.0)
+}
+
+/// [`stem_rect`] under Depth `scale`: the node on `band`'s own gain, the end on its curve as
+/// drawn ([`heard`](crate::graph::geometry::heard), as the curves: `draw::Bands::drawn`).
+#[must_use]
+pub fn stem_rect_at(band: &BandParams, layout: &Layout, scale: f64) -> Option<Rectangle> {
+    let curve = stem_end(&crate::graph::geometry::heard(band, scale), layout)?;
     let centre = centre(band, layout);
     let (plot_top, bottom) = (layout.plot_top(), layout.plot_bottom());
     // `max` then `min`, not `clamp`: a canvas shorter than the bottom strip has bottom < top − 1.
@@ -612,9 +619,14 @@ fn stem_end(band: &BandParams, layout: &Layout) -> Option<f64> {
 /// ([`theme::DASH_BYPASSED_PX`], counted from the node's centre along the stem, each with its
 /// round caps — half the width beyond each end of its "on" length, as a stroke's) that fall
 /// inside those rows. [`stem`] draws each with round ends.
+/// `scale`: Depth ([`stem_rect_at`]).
 #[must_use]
-pub fn stem_pieces(band: &BandParams, layout: &Layout, dashed: bool) -> Vec<Rectangle> {
-    let Some(r) = stem_rect(band, layout) else {
+pub fn stem_pieces(
+    band: &BandParams,
+    layout: &Layout,
+    (dashed, scale): (bool, f64),
+) -> Vec<Rectangle> {
+    let Some(r) = stem_rect_at(band, layout, scale) else {
         return Vec::new();
     };
     let x = r.x + STEM_WIDTH - STEM_PX;
@@ -656,12 +668,13 @@ pub fn stem_pieces(band: &BandParams, layout: &Layout, dashed: bool) -> Vec<Rect
 /// or held alike; bypassed at `--op-dim`, dashed `--dash-bypassed`; `dimmed` by another band's
 /// solo at `--op-dim`, solid. Under the whole plug-in's bypass the stem keeps these
 /// and its α takes `k`, the global bypass's factor (1, or [`theme::DIM`] while bypassed: the bypass group
-/// per item, each member of L5 – L9 at its own α × 0.38).
+/// per item, each member of L5 – L9 at its own α × 0.38). `scale`: Depth, which moves the stem's
+/// end on the band's curve and not its node ([`stem_rect_at`]).
 pub fn stem(
     frame: &mut Frame,
     p: &theme::Palette,
     layout: &Layout,
-    (band, index): (&BandParams, usize),
+    (band, index, scale): (&BandParams, usize, f64),
     (dimmed, k): (bool, f32),
 ) {
     let alpha = if !band.enabled || dimmed {
@@ -669,7 +682,7 @@ pub fn stem(
     } else {
         p.node_stem_alpha
     } * k;
-    let pieces = stem_pieces(band, layout, !band.enabled);
+    let pieces = stem_pieces(band, layout, (!band.enabled, scale));
     if pieces.is_empty() {
         return;
     }
@@ -720,11 +733,13 @@ pub fn draw_with(
 /// The stems of [`draw_with`] alone (L9), in palette `p`, each one's α × `k` (the global bypass's
 /// factor, [`stem`]): while the whole plug-in is bypassed they are members of the bypass group's L5 – L9
 /// and the dots take their own dimmed form ([`dots_in`]), so the product draws the overlay in
-/// these two parts. [`draw_with`] passes 1 (its stems as with bypass off).
+/// these two parts. [`draw_with`] passes 1 (its stems as with bypass off). Each stem ends on its
+/// band's curve under the bands' Depth ([`stem`]).
 pub fn stems_with(frame: &mut Frame, p: &theme::Palette, layout: &Layout, bands: &Bands, k: f32) {
     let dim = Dim::of(Solo::of(bands).as_ref());
     for (index, band, _) in bands.used() {
-        stem(frame, p, layout, (band, index), (dim.dims(index), k));
+        let scale = bands.gain_scale;
+        stem(frame, p, layout, (band, index, scale), (dim.dims(index), k));
     }
 }
 

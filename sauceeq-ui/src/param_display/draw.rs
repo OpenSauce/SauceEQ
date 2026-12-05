@@ -11,8 +11,8 @@
 //! drag and wheel; Shift from the modifier events, never captured).
 //!
 //! **The menus' rule**: a box over the band controls
-//! (`BoxLayer::OverBandControls`) lies above the range drop-down's and the right-click menus'
-//! shields, so it keeps their rule for a press on it itself, on the cells their shields read
+//! (`BoxLayer::OverBandControls`) lies above the range drop-down's, the right-click menus' and
+//! the analyzer lists' shields, so it keeps their rule for a press on it itself, on the cells their shields read
 //! ([`super::MenuCells`]): a press on the box at full strength that a menu layer above marked as
 //! closing its menu publishes only the box's own `Over` (its band stays hovered), captured with
 //! its release. The layers mark every press they see, so a press after the menu closed (Escape,
@@ -171,7 +171,9 @@ impl Shield {
         match *event {
             mouse::Event::ButtonPressed(b) => {
                 self.owed &= !button_bit(b);
-                let closing = menus.is_some_and(|(range, context)| range.get() || context.get());
+                let closing = menus.is_some_and(|(range, context, list)| {
+                    range.get() || context.get() || list.get()
+                });
                 match on {
                     Some(band) if closing => {
                         self.owed |= button_bit(b);

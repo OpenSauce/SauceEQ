@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::graph::draw::analyzer::AnalyzerStyle;
 use crate::settings::Settings;
 
 /// A fresh folder under the system temp dir (`<root>/sauceeq`, created only by a write or
@@ -203,14 +204,26 @@ fn every_registered_waker_is_called_once_per_change() {
 /// A private holder reads and writes nothing and shares with nothing.
 #[test]
 fn a_private_holder_keeps_nothing() {
-    let a = KeptHolder::private(Kept { mode: Mode::Light });
+    let a = KeptHolder::private(Kept {
+        mode: Mode::Light,
+        ..Kept::DEFAULT
+    });
     assert_eq!(a.open().mode, Mode::Light);
     a.set_mode(Mode::Dark).expect("no file");
     assert_eq!(a.mode(), Mode::Dark);
     assert!(a.shares(&a.clone()));
-    assert!(!a.shares(&KeptHolder::private(Kept { mode: Mode::Dark })));
+    assert!(!a.shares(&KeptHolder::private(Kept {
+        mode: Mode::Dark,
+        ..Kept::DEFAULT
+    })));
     assert_eq!(DEFAULT_MODE, Mode::Dark, "dark by default");
-    assert_eq!(Kept::DEFAULT, Kept { mode: Mode::Dark });
+    assert_eq!(
+        Kept::DEFAULT,
+        Kept {
+            mode: Mode::Dark,
+            analyzer_colours: AnalyzerStyle::TwoTone,
+        }
+    );
 }
 
 /// One process: a mode change and a window-size default written at the same
@@ -277,4 +290,255 @@ fn fix_kept_lock_a_mode_change_and_a_size_default_both_survive() {
     flipper.join().expect("flipper");
     sizer.join().expect("sizer");
     assert_eq!(lost, Vec::<u32>::new(), "rounds that lost a field");
+}
+
+// ---- The analyzer's colour style: the holder's second field ------------------------------------
+
+/// The file with `style` written in place of the style's field, as another process writes it.
+fn keep_style(t: &TempFolder, style: Option<AnalyzerStyle>) {
+    t.file()
+        .update(|s| s.analyzer_colours = style)
+        .expect("write");
+}
+
+/// The field: `"grey"`, `"two-tone"`, `"prism"`, `"heat"` in the file under
+/// `"analyzer_colours"`, fields in name order; a missing field or any other value (`"band-light"`
+/// included) reads as none kept; none kept writes no field.
+#[test]
+fn analyzer_colours_field_reads_writes_and_ignores_other_values() {
+    let names = [
+        (AnalyzerStyle::Grey, "grey"),
+        (AnalyzerStyle::TwoTone, "two-tone"),
+        (AnalyzerStyle::Prism, "prism"),
+        (AnalyzerStyle::Heat, "heat"),
+    ];
+    for (style, name) in names {
+        let settings = Settings {
+            analyzer_colours: Some(style),
+            ..Settings::default()
+        };
+        let text = settings.to_text();
+        let want = format!(
+            "{{\n  \"analyzer_colours\": \"{name}\",\n  \"format\": 1,\n  \"window\": {{}}\n}}\n"
+        );
+        assert_eq!(text, want);
+        assert_eq!(Settings::parse(&text), settings, "{name} round-trips");
+    }
+    for other in [
+        "\"band-light\"",
+        "\"Prism\"",
+        "\"two tone\"",
+        "\"twotone\"",
+        "\"\"",
+        "1",
+        "true",
+        "null",
+        "[\"heat\"]",
+    ] {
+        let text = format!("{{\"format\": 1, \"analyzer_colours\": {other}}}");
+        assert_eq!(Settings::parse(&text).analyzer_colours, None, "{other}");
+    }
+    assert_eq!(Settings::parse("{\"format\": 1}").analyzer_colours, None);
+    let both = Settings {
+        mode: Some(Mode::Light),
+        analyzer_colours: Some(AnalyzerStyle::Heat),
+        ..Settings::default()
+    };
+    assert_eq!(
+        both.to_text(),
+        "{\n  \"analyzer_colours\": \"heat\",\n  \"format\": 1,\n  \"mode\": \"light\",\n  \
+         \"window\": {}\n}\n"
+    );
+}
+
+/// An empty settings folder, a damaged file and an unknown value all open in Two-tone; nothing
+/// is shown, nothing panics.
+#[test]
+fn analyzer_colours_default_two_tone() {
+    assert_eq!(DEFAULT_ANALYZER_COLOURS, AnalyzerStyle::TwoTone);
+    let t = TempFolder::new("style-default");
+    let holder = t.holder();
+    assert_eq!(
+        holder.analyzer_colours(),
+        AnalyzerStyle::TwoTone,
+        "unopened"
+    );
+    let opened = holder.open().analyzer_colours;
+    assert_eq!(opened, AnalyzerStyle::TwoTone, "an empty folder");
+    std::fs::create_dir_all(&t.dir).expect("folder");
+    let path = t.dir.join(crate::settings::FILE_NAME);
+    for text in [
+        "{ \"analyzer_colours\": \"prism\"",
+        "\u{0}\u{1}garbage",
+        "{\"format\": 1, \"analyzer_colours\": \"band-light\"}",
+        "{\"format\": 1, \"analyzer_colours\": \"purple\"}",
+        "{\"format\": 1, \"analyzer_colours\": 3}",
+    ] {
+        std::fs::write(&path, text).expect("write");
+        let opened = t.holder().open().analyzer_colours;
+        assert_eq!(opened, AnalyzerStyle::TwoTone, "{text:?}");
+    }
+}
+
+/// Choose Prism; a fresh holder on the same folder (the next process's window) opens in Prism,
+/// and the file says `"prism"`.
+#[test]
+fn analyzer_colours_kept_for_the_next_window() {
+    let t = TempFolder::new("style-kept");
+    let holder = t.holder();
+    holder.open();
+    holder
+        .set_analyzer_colours(AnalyzerStyle::Prism)
+        .expect("write");
+    assert_eq!(holder.analyzer_colours(), AnalyzerStyle::Prism);
+    let text = std::fs::read_to_string(t.file().path()).expect("read");
+    assert!(text.contains("\"analyzer_colours\": \"prism\""), "{text}");
+    assert_eq!(t.holder().open().analyzer_colours, AnalyzerStyle::Prism);
+}
+
+/// One holder: choose Heat, open again → Heat; a second holder on the same folder writes Grey,
+/// the first holder's next opening → Grey; the kept value lost keeps the process's value.
+#[test]
+fn analyzer_colours_a_later_opening_takes_only_another_processs_change() {
+    let t = TempFolder::new("style-later");
+    let first = t.holder();
+    assert_eq!(first.open().analyzer_colours, AnalyzerStyle::TwoTone);
+    first
+        .set_analyzer_colours(AnalyzerStyle::Heat)
+        .expect("write");
+    assert_eq!(first.open().analyzer_colours, AnalyzerStyle::Heat);
+    let second = t.holder();
+    assert_eq!(second.open().analyzer_colours, AnalyzerStyle::Heat);
+    second
+        .set_analyzer_colours(AnalyzerStyle::Grey)
+        .expect("write");
+    assert_eq!(first.open().analyzer_colours, AnalyzerStyle::Grey);
+    // The kept value lost (the file removed): the process's value stays.
+    first
+        .set_analyzer_colours(AnalyzerStyle::Prism)
+        .expect("write");
+    std::fs::remove_file(t.file().path()).expect("remove");
+    assert_eq!(first.open().analyzer_colours, AnalyzerStyle::Prism);
+    // Another process writes Two-tone: followed.
+    keep_style(&t, Some(AnalyzerStyle::TwoTone));
+    assert_eq!(first.open().analyzer_colours, AnalyzerStyle::TwoTone);
+    // A mode written by another process does not move this holder's style.
+    first
+        .set_analyzer_colours(AnalyzerStyle::Heat)
+        .expect("write");
+    t.keep(Some(Mode::Light));
+    let opened = first.open();
+    assert_eq!(
+        (opened.mode, opened.analyzer_colours),
+        (Mode::Light, AnalyzerStyle::Heat)
+    );
+}
+
+/// A write that fails — the folder's path held by a regular file while the folder stands aside,
+/// so no folder can be made there and the write fails for every user, root too: the holder
+/// (every window) takes the choice and wakes; the folder put back, the file is byte-equal, a later
+/// opening on the same holder keeps the choice and a fresh holder opens in the file's older value.
+#[test]
+fn analyzer_colours_a_failed_write() {
+    let t = TempFolder::new("style-failed");
+    let holder = t.holder();
+    holder.open();
+    holder
+        .set_analyzer_colours(AnalyzerStyle::Grey)
+        .expect("write");
+    let path = t.file().path();
+    let before = std::fs::read(&path).expect("read");
+    // Inside the test's root, so the folder's drop removes it whatever happens.
+    let aside = t.dir.with_file_name("sauceeq-aside");
+    std::fs::rename(&t.dir, &aside).expect("the folder aside");
+    std::fs::write(&t.dir, b"a regular file").expect("a file at the folder's path");
+    let woken = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&woken);
+    let _guard = holder.on_change(move || {
+        w.fetch_add(1, Ordering::Relaxed);
+    });
+    let wrote = holder.set_analyzer_colours(AnalyzerStyle::Heat);
+    assert!(wrote.is_err(), "the write fails");
+    assert_eq!(woken.load(Ordering::Relaxed), 1, "the windows are woken");
+    assert_eq!(holder.analyzer_colours(), AnalyzerStyle::Heat, "kept here");
+    assert_eq!(std::fs::read(&t.dir).expect("read"), b"a regular file");
+    std::fs::remove_file(&t.dir).expect("the file away");
+    std::fs::rename(&aside, &t.dir).expect("the folder back");
+    assert_eq!(std::fs::read(&path).expect("read"), before, "byte-equal");
+    assert_eq!(holder.open().analyzer_colours, AnalyzerStyle::Heat);
+    assert_eq!(t.holder().open().analyzer_colours, AnalyzerStyle::Grey);
+}
+
+/// A style write keeps the kept mode and the window defaults; a mode write keeps the style (as
+/// `a_mode_write_keeps_the_window_and_a_window_write_keeps_the_mode`).
+#[test]
+fn analyzer_colours_and_mode_together() {
+    let t = TempFolder::new("style-mode");
+    let file = t.file();
+    let window = Settings::parse(
+        "{\"format\": 1, \"window\": {\"100\": {\"height\": 800.0, \"scaling\": 150, \"width\": 1400.0}}}",
+    )
+    .window;
+    file.update(|s| s.window = window.clone()).expect("write");
+    let holder = t.holder();
+    holder.open();
+    holder.set_mode(Mode::Light).expect("write");
+    holder
+        .set_analyzer_colours(AnalyzerStyle::Prism)
+        .expect("write");
+    let read = file.read();
+    assert_eq!(
+        (read.mode, read.analyzer_colours, &read.window),
+        (Some(Mode::Light), Some(AnalyzerStyle::Prism), &window)
+    );
+    holder.set_mode(Mode::Dark).expect("write");
+    let read = file.read();
+    assert_eq!(
+        (read.mode, read.analyzer_colours),
+        (Some(Mode::Dark), Some(AnalyzerStyle::Prism))
+    );
+    // A style another process kept is kept by this process's first mode write.
+    let u = TempFolder::new("style-mode-other");
+    keep_style(&u, Some(AnalyzerStyle::Heat));
+    let fresh = u.holder();
+    fresh.open();
+    fresh.set_mode(Mode::Light).expect("write");
+    assert_eq!(u.file().read().analyzer_colours, Some(AnalyzerStyle::Heat));
+}
+
+/// Review M-1 (session 57): a change writes only its own field — a style change in one process
+/// does not put back an older mode that another process wrote since, nor a mode change an older
+/// style.
+#[test]
+fn a_change_writes_only_its_own_field() {
+    let t = TempFolder::new("own-field");
+    let a = t.holder();
+    a.open();
+    // Another process keeps light and Heat after `a` opened.
+    let b = t.holder();
+    b.open();
+    b.set_mode(Mode::Light).expect("b writes the mode");
+    b.set_analyzer_colours(AnalyzerStyle::Heat)
+        .expect("b writes the style");
+    // `a` (still dark, Two-tone) changes only the style, then only the mode.
+    a.set_analyzer_colours(AnalyzerStyle::Prism)
+        .expect("a writes the style");
+    let read = t.file().read();
+    assert_eq!(
+        read.mode,
+        Some(Mode::Light),
+        "a's style change kept b's mode"
+    );
+    assert_eq!(read.analyzer_colours, Some(AnalyzerStyle::Prism));
+    b.set_analyzer_colours(AnalyzerStyle::Grey)
+        .expect("b writes the style again");
+    // `a` still holds dark: switching to light is a change of the mode alone.
+    a.set_mode(Mode::Light).expect("a writes the mode");
+    let read = t.file().read();
+    assert_eq!(read.mode, Some(Mode::Light));
+    assert_eq!(
+        read.analyzer_colours,
+        Some(AnalyzerStyle::Grey),
+        "a's mode change kept b's style"
+    );
 }

@@ -94,9 +94,9 @@ fn mode_test_c_the_test_palette_does_not_outlive_its_scope() {
     );
 }
 
-/// `Palette { display_bg_stops: …, band_hues: …, band_pops: …, <each opacity>: the light one's,
-/// <each other field>: MAGENTA }`, no `..`: a field added to the palette fails to compile until
-/// it is listed. The fifteen opacities (b2, b3, g2) are not
+/// `Palette { display_bg_stops: …, band_hues: …, band_pops: …, the analyzer's stops: …,
+/// <each opacity>: the light one's, <each other field>: MAGENTA }`, no `..`: a field added to
+/// the palette fails to compile until it is listed. The fifteen opacities (b2, b3, g2) are not
 /// colours: they keep `LIGHT`'s.
 macro_rules! all_magenta {
     ($($field:ident),* $(,)?) => {
@@ -104,6 +104,12 @@ macro_rules! all_magenta {
             display_bg_stops: magenta(LIGHT.display_bg_stops),
             band_hues: [MAGENTA; 8],
             band_pops: [MAGENTA; 8],
+            analyzer_prism_fill: [MAGENTA; 7],
+            analyzer_prism_line: [MAGENTA; 7],
+            analyzer_prism_pre: [MAGENTA; 7],
+            analyzer_heat_fill: [MAGENTA; 7],
+            analyzer_heat_line: [MAGENTA; 7],
+            analyzer_heat_pre: [MAGENTA; 7],
             band_curve_alpha: LIGHT.band_curve_alpha,
             node_stem_alpha: LIGHT.node_stem_alpha,
             fill_selected: LIGHT.fill_selected,

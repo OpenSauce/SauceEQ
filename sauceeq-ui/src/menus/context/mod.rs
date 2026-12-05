@@ -543,11 +543,15 @@ fn told_by_commands(rows: &[Row]) -> Option<ListKind> {
             Command::Switch(_) | Command::About => ListKind::Help,
             Command::WindowSize(_) => ListKind::Size,
             Command::Scaling(_) => ListKind::Scaling,
+            Command::AnalyzerColours(_) => ListKind::Choice,
             // The preset list hangs from the bar as `?`'s menu does; its width is its own
             // (`menus::presets::anchor`, [`Laid::presets`]), never a token's.
-            Command::Preset(_) | Command::SavePreset | Command::SaveAs | Command::SetDefault => {
-                ListKind::Help
-            }
+            Command::Preset(_)
+            | Command::SavePreset
+            | Command::SaveAs
+            | Command::SetDefault
+            | Command::RenamePreset
+            | Command::DeletePreset => ListKind::Help,
         });
     }
     None
@@ -1578,8 +1582,11 @@ pub struct ContextLayer {
 /// `display_held`: whether the display's machine holds a left press (rule 8); `regions`: the
 /// app's layout, which the shield's hit test and the menus' measure read; `presets`: what the
 /// preset list shows (the listing and default the app read when it opened, the loaded preset's
-/// name and whether it is dimmed), which that list's rows and tag read (`menus::presets::Listed`).
+/// name and whether it is dimmed), which that list's rows and tag read (`menus::presets::Listed`);
+/// `style`: the spectrum's colour style in force, which the `?` menu's analyzer colours list
+/// checks.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // One input per thing the layer shows; a bundle would only rename them.
 pub fn view<'a>(
     menu: ContextMenu,
     eq: &'a EqState,
@@ -1588,6 +1595,7 @@ pub fn view<'a>(
     display_held: bool,
     presets: super::presets::Listed<'_>,
     shown: Option<crate::param_display::Model>,
+    style: crate::graph::draw::analyzer::AnalyzerStyle,
 ) -> (Element<'static, Message>, Element<'a, Message>, Passed) {
     let passed = Rc::new(Cell::new(false));
     let look = Passed::new(&passed);
@@ -1599,7 +1607,7 @@ pub fn view<'a>(
         },
         target => Model {
             open,
-            rows: items::rows_for(eq, target, &clipboard.bands()),
+            rows: items::rows_for(eq, target, &clipboard.bands(), style),
             tagged: None,
         },
     });

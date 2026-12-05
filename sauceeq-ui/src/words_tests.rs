@@ -246,6 +246,28 @@ fn words_about_texts() {
     assert_eq!(command_of(last), Some(Command::About));
 }
 
+// The `?` menu's `Analyzer colours ▸` row (its ▸ the submenu row's mark) and its list's four
+// rows, letter for letter, in order; the row a submenu row of the third well, after `Window size`.
+#[test]
+fn words_analyzer_colours_texts() {
+    use crate::graph::draw::analyzer::AnalyzerStyle;
+    assert_eq!(help::ANALYZER_COLOURS, "Analyzer colours");
+    let rows = help::rows(DisplaySwitches::default(), Some(&Lists::fresh()));
+    let at = rows
+        .iter()
+        .position(|r| r.label() == Some("Analyzer colours"))
+        .expect("the row");
+    assert_eq!(rows[at - 1].label(), Some("Window size"));
+    let list = rows[at].submenu().expect("a submenu row");
+    let labels: Vec<_> = list.iter().filter_map(Row::label).collect();
+    assert_eq!(labels, ["Grey", "Two-tone", "Prism", "Heat"]);
+    let names: Vec<_> = AnalyzerStyle::ALL
+        .iter()
+        .map(|&s| items::style_label(s))
+        .collect();
+    assert_eq!(names, labels);
+}
+
 // Every new text fits its place's room whole. The test pins the inequalities and the
 // menus' rooms on the product (re-stated by the list form); the measured values are printed.
 #[test]
@@ -536,5 +558,101 @@ fn ds_v02_l8_words() {
                 "{text:?}"
             );
         }
+    }
+}
+
+/// The preset-edit design's E-11 (the first table and its two bullets): `Rename` and
+/// `Delete` (the rows' constants: the action well's and the band menu's one word), the
+/// question and `Cancel`, letter for letter; the quotes `“` U+201C and `”` U+201D by code
+/// point; the question's fixed words ≤ 24 characters, no ellipsis but the cut; a long name cut at
+/// 150 px with the ellipsis inside the quotes; the widths of the table at 13 / 750 (49, 40), and
+/// at 12 / 750 the build's shaping, which binds (`Delete` 37, `Cancel` 38, the question 118 + the
+/// name; the table's 39, 39, 120 + name, each within 2); the widest block fits E-7's place at
+/// 920 × 384 with and without the analyzer drawer.
+#[test]
+fn ds_v03_e11_words() {
+    use crate::bar::confirm::{self, CANCEL, DELETE, QUESTION, question};
+    use crate::bar::message::text_width;
+    use crate::hoverpanel::Which;
+    use crate::menus::presets::RENAME;
+    theme::load_fonts();
+    assert_eq!(RENAME, "Rename", "the Rename row");
+    assert_eq!(items::DELETE, "Delete", "the Delete row");
+    // `confirm::DELETE` is `items::DELETE` re-exported (`pub use`): one constant, one id.
+    assert_eq!(DELETE, items::DELETE);
+    assert_eq!(QUESTION, "Delete the preset “{name}”?", "the question");
+    assert_eq!(CANCEL, "Cancel", "the cancel button");
+    let quotes: Vec<u32> = QUESTION
+        .chars()
+        .filter(|c| !c.is_ascii())
+        .map(u32::from)
+        .collect();
+    assert_eq!(
+        quotes,
+        [0x201C, 0x201D],
+        "the two quotes, nothing else outside ASCII"
+    );
+    let fixed = QUESTION.replace("{name}", "");
+    assert_eq!(fixed.chars().count(), 21, "21 + name");
+    assert!(fixed.chars().count() <= 24);
+    for word in [RENAME, DELETE, CANCEL, QUESTION] {
+        assert!(
+            !word.contains('\u{2026}') && !word.contains("..."),
+            "{word}: no ellipsis"
+        );
+        assert!(
+            word.starts_with(char::is_uppercase),
+            "{word}: sentence case"
+        );
+    }
+    assert_eq!(question("Drum bus"), "Delete the preset “Drum bus”?");
+    assert_eq!(question("Mix. Final"), "Delete the preset “Mix. Final”?");
+
+    // The long name: cut at 150 px, the ellipsis inside the quotes.
+    let long = "Lead vocal air and breath bus 2";
+    let asked = question(long);
+    let name = asked
+        .strip_prefix("Delete the preset \u{201C}")
+        .and_then(|s| s.strip_suffix("\u{201D}?"))
+        .expect("the frame around the name");
+    assert!(name.ends_with('\u{2026}'), "{asked}");
+    assert!(
+        long.starts_with(name.trim_end_matches('\u{2026}')),
+        "{asked}"
+    );
+    let face = crate::bar::draw::TEXT_FACE;
+    assert!(
+        advance(name, face, text_size(TEXT_ROWS)) <= 150.0,
+        "{asked}"
+    );
+
+    // The table's widths: the rows at 13 / 750, the buttons and the question at 12 / 750.
+    assert_eq!(label_width(RENAME).round(), 49.0, "the Rename row");
+    assert_eq!(label_width(DELETE).round(), 40.0, "the Delete row (13)");
+    for (text, build, table) in [
+        (DELETE, 37.0, 39.0),
+        (CANCEL, 38.0, 39.0),
+        (&fixed, 118.0, 120.0),
+    ] {
+        let w = text_width(text);
+        assert_eq!(w, build, "{text}: the build's shaping");
+        assert!(
+            (w - table).abs() <= 2.0,
+            "{text}: {w} vs the table's {table}"
+        );
+    }
+
+    // The widest block in E-7's place at 920 × 384, with and without the analyzer drawer.
+    let small = Size::new(920.0, 384.0);
+    let regions = &Regions::PRODUCT;
+    let drawer = crate::hoverpanel::layer::panel_rect(Which::Analyzer, regions, small);
+    for drawers in [&[][..], &[drawer][..]] {
+        let b = confirm::place(regions, small, long, drawers)
+            .expect("the name")
+            .block;
+        assert!(b.width <= 407.0, "{b:?}");
+        assert!(b.x >= 4.0 && b.x + b.width <= small.width - 4.0, "{b:?}");
+        assert!(b.y > 22.0);
+        assert!(drawers.iter().all(|d| b.x + b.width <= d.x - 4.0), "{b:?}");
     }
 }
