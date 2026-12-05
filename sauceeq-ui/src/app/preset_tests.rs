@@ -2383,13 +2383,14 @@ mod list {
         };
         let mut want = vec![s("Flat"), None];
         want.extend_from_slice(names);
-        // `Rename` after the three actions since part 3 (the list shows Rename once its act exists).
+        // `Rename` and `Delete` after the three actions (E-1: each shown once its act exists).
         want.extend([
             None,
             s("Save"),
             s("Save as"),
             s("Set as default"),
             s("Rename"),
+            s("Delete"),
         ]);
         assert_eq!(labels, want, "case-blind file system: {case_blind}");
     }
@@ -2419,9 +2420,9 @@ mod list {
         assert_eq!(rig.app.preset_label(), long);
     }
 
-    /// P-5, the list's column rule with four action rows (Rename shown, Delete not yet): past 26 saved presets at
+    /// P-5, the list's column rule with five action rows (E-2): past 25 saved presets at
     /// 1187 × 712 further columns of 32 open right of the first, 2 px apart, from y 23; a row
-    /// there is picked as any other. At 920 × 384 the first column holds 10, a further column 16,
+    /// there is picked as any other. At 920 × 384 the first column holds 9, a further column 16,
     /// at x 362, then 502.
     #[test]
     fn p5_further_columns_at_712_and_384() {
@@ -2437,24 +2438,25 @@ mod list {
         assert_eq!(
             laid.size(),
             size(180.0, 679.0),
-            "26 in the first: y 23 … 702"
+            "25 in the first (E-2): y 23 … 702"
         );
         let column = |x, height| Rectangle::new(Point::new(x, 23.0), size(180.0, height));
         assert_eq!(
             laid.further_columns(),
-            [column(576.0, 684.0), column(758.0, 75.0)]
+            [column(576.0, 684.0), column(758.0, 96.0)]
         );
         let y = |label| row_rect(&rig.app, label).y;
-        assert_eq!(y("p25"), 37.0 + 21.0 * 26.0, "the first column's last");
-        assert_eq!(y("Save"), 66.0 + 21.0 * 26.0);
-        assert_eq!(y("Set as default"), 108.0 + 21.0 * 26.0);
-        assert_eq!(y("Rename"), 129.0 + 21.0 * 26.0);
-        let p26 = Rectangle::new(Point::new(582.0, 29.0), size(168.0, 21.0));
-        assert_eq!(row_rect(&rig.app, "p26"), p26);
+        assert_eq!(y("p24"), 37.0 + 21.0 * 25.0, "the first column's last");
+        assert_eq!(y("Save"), 66.0 + 21.0 * 25.0);
+        assert_eq!(y("Set as default"), 108.0 + 21.0 * 25.0);
+        assert_eq!(y("Rename"), 129.0 + 21.0 * 25.0);
+        assert_eq!(y("Delete"), 150.0 + 21.0 * 25.0);
+        let p25 = Rectangle::new(Point::new(582.0, 29.0), size(168.0, 21.0));
+        assert_eq!(row_rect(&rig.app, "p25"), p25);
         click_row(&mut rig, "p60");
         assert_eq!(rig.app.preset_label(), "p60", "a further column's row");
         assert!(!is_open(&rig.app));
-        // At 920 × 384: 10 + 16 + 3 presets.
+        // At 920 × 384: 9 + 16 + 4 presets.
         let entries: Vec<_> = (0..29)
             .map(|i| crate::preset::store::Entry {
                 name: format!("p{i:02}"),
@@ -2467,7 +2469,7 @@ mod list {
         let column = |x, height| Rectangle::new(Point::new(x, 23.0), size(138.0, height));
         assert_eq!(
             small.further_columns(),
-            [column(362.0, 348.0), column(502.0, 75.0)]
+            [column(362.0, 348.0), column(502.0, 96.0)]
         );
     }
 
@@ -2624,8 +2626,18 @@ mod list {
             .map(|r| r.label().map(str::to_owned))
             .collect();
         let s = |l: &str| Some(l.to_owned());
-        // And `Rename`: greyed with `Flat` loaded (E-2; shown since part 3).
-        assert_eq!(greyed, [s("Broken"), s("Future"), s("Huge"), s("Rename")]);
+        // And `Rename` and `Delete`: greyed with `Flat` loaded (E-2).
+        let edits = [s("Rename"), s("Delete")];
+        assert_eq!(
+            greyed,
+            [
+                s("Broken"),
+                s("Future"),
+                s("Huge"),
+                edits[0].clone(),
+                edits[1].clone()
+            ]
+        );
         assert_eq!(row_index(&rig.app, "Broken"), 2, "in its place");
         click_row(&mut rig, "Future");
         assert!(is_open(&rig.app), "nothing chosen");
@@ -4006,5 +4018,785 @@ mod delete {
             std::fs::read(marker(&temp)).expect("marker"),
         );
         assert_eq!(after, high);
+    }
+
+    /// The act's review (its non-blocking note): the marker naming `low`, a case variant of
+    /// `Low` whose own file `low.json` is there, names that file, not `Low`'s; deleting `Low`
+    /// removes `Low.json` only and leaves the marker byte-identical (the store's `marker_names`
+    /// rule, through the act). Linux only (a case-blind file system cannot hold both spellings).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delete_keeps_a_marker_naming_a_case_variant() {
+        let (temp, _mock, mut app) = super::rig();
+        let dir = temp.store.dir();
+        std::fs::copy(dir.join("High.json"), dir.join("low.json")).expect("the variant");
+        app.load_named("low");
+        assert_eq!(app.set_default_preset(), Defaulted::Set);
+        let marked = std::fs::read(marker(&temp)).expect("marker");
+        assert_eq!(String::from_utf8_lossy(&marked).lines().next(), Some("low"));
+        app.load_named(LOW);
+        assert_eq!(app.preset_label(), LOW);
+        assert_eq!(app.delete_preset(LOW), Deleted::Done { gone_before: false });
+        assert_eq!(names(&temp), ["High.json", "low.json"]);
+        assert_eq!(std::fs::read(marker(&temp)).expect("marker"), marked);
+        assert_eq!(temp.store.default_name().as_deref(), Some("low"));
+    }
+}
+
+/// The delete confirm through the full shell (`smoke_tests::Rig`: the product layout at
+/// 1187 × 712, one pass per event, every message to `SauceApp::update`): the slice's E-8, E-9 and
+/// E-12 tests, the approach review's N6 – N8, answers 1 and 5.
+mod confirm {
+    use std::time::{Duration, Instant};
+
+    use iced::advanced::clipboard;
+    use iced::keyboard::{self, key};
+    use iced::{Event, Point, Rectangle, mouse, window};
+    use iced_test::runtime::UserInterface;
+
+    use super::rename::names;
+    use super::*;
+    use crate::bar::confirm::{Button, Chosen, Parts};
+    use crate::bar::layout::{Content, ITEMS, SAVE};
+    use crate::bar::message::Failure;
+    use crate::graph::interaction::InputEvent;
+    use crate::menus::context::{self, Command, Target};
+    use crate::regions::Regions;
+    use crate::scenes::REFERENCE_SIZE;
+    use crate::smoke_tests::typed_entry::char_key;
+    use crate::smoke_tests::{Rig, key_event, rgb};
+    use crate::theme;
+    use crate::widgets::pairing::DOUBLE_CLICK_MS;
+
+    /// `Low` as this module stores it: band 1 a Bell at 200 Hz, −3 dB, band 2 one at 2 kHz, +4 dB.
+    fn low_bands() -> EqSnapshot {
+        let mut s = with_bell(200.0, -3.0);
+        s.bands[1] = BandSlot {
+            used: true,
+            params: BandParams {
+                freq_hz: 2000.0,
+                gain_db: 4.0,
+                q: 1.0,
+                ..BandParams::default_for(Shape::Bell)
+            },
+            solo: false,
+        };
+        s
+    }
+
+    /// The product rig on a store holding `Low` ([`low_bands`]) and `High`, `Low` loaded, both
+    /// its bands selected, the call log cleared.
+    fn low_rig() -> (TempStore, Rig) {
+        let temp = TempStore::new("delete-confirm");
+        let save = |name, s: EqSnapshot| temp.store.save(name, &Preset::of(&s)).expect("save");
+        save(LOW, low_bands());
+        save(HIGH, with_bell(5000.0, 2.0));
+        let mut rig = Rig::with_regions(start(), &Regions::PRODUCT);
+        let backend: Arc<dyn ParamBackend> = Arc::new(rig.mock.clone());
+        let app = SauceApp::with_regions(backend, &Regions::PRODUCT);
+        rig.app = app.with_presets(temp.store.clone());
+        rig.app.update(Message::Resized(REFERENCE_SIZE));
+        rig.app.load_named(LOW);
+        let state = rig.app.state_mut();
+        let ids = state.used_bands();
+        assert_eq!(ids.len(), 2, "Low's two bands");
+        state.select_only(ids[0]);
+        state.toggle_select(ids[1]);
+        rig.mock.clear_calls();
+        (temp, rig)
+    }
+
+    /// Whether `Low.json` is in the folder.
+    fn low_there(temp: &TempStore) -> bool {
+        names(temp).iter().any(|n| n == "Low.json")
+    }
+
+    /// The bands and the selection: what no input reaching the display may change.
+    fn bands(rig: &Rig) -> (Vec<BandId>, String) {
+        let state = rig.app.state();
+        (state.used_bands(), format!("{:?}", state.selection))
+    }
+
+    /// Through `update`: the list opened and its `Delete` chosen, as the list's layer publishes the
+    /// choice; then a frame. The confirm is open.
+    fn ask(rig: &mut Rig) {
+        rig.app.update(Message::OpenPresets);
+        let open = rig.app.context_menu().current().expect("the list");
+        let choose = context::Event::Choose(open.serial, Command::DeletePreset);
+        rig.app.update(Message::ContextMenu(choose));
+        assert!(rig.app.delete_confirm().is_some(), "the confirm opens");
+        let _ = rig.frame();
+    }
+
+    /// The block's parts as its layer places them.
+    fn parts(rig: &Rig) -> Parts {
+        let layer = rig.app.confirm_layer();
+        layer.parts(REFERENCE_SIZE).expect("the block is placed")
+    }
+
+    /// The message of `Cancel` chosen in the last opening.
+    fn cancelled(rig: &Rig) -> Message {
+        let serial = rig.app.confirm_serial;
+        Message::Confirm(Chosen {
+            serial,
+            choice: Button::Cancel,
+        })
+    }
+
+    /// Whether the confirm is open.
+    fn open(rig: &Rig) -> bool {
+        rig.app.delete_confirm().is_some()
+    }
+
+    fn at(rig: &mut Rig, p: Point) {
+        rig.move_to(p.x, p.y);
+    }
+
+    /// A left press and its release at `p`.
+    fn click(rig: &mut Rig, p: Point) {
+        at(rig, p);
+        rig.press();
+        rig.release();
+    }
+
+    fn key(rig: &mut Rig, k: key::Named) {
+        rig.send_event(key_event(k));
+    }
+
+    fn key_released(k: key::Named) -> Event {
+        let k = keyboard::Key::Named(k);
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: k.clone(),
+            modified_key: k,
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        })
+    }
+
+    /// One shell pass for `events` as one batch; the messages, each through `update`.
+    fn batch(rig: &mut Rig, events: &[Event]) -> Vec<Message> {
+        let cache = std::mem::take(&mut rig.cache);
+        let mut ui = UserInterface::build(rig.app.view(), REFERENCE_SIZE, cache, &mut rig.renderer);
+        let mut messages = Vec::new();
+        let r = &mut rig.renderer;
+        let _ = ui.update(events, rig.cursor, r, &mut clipboard::Null, &mut messages);
+        rig.cache = ui.into_cache();
+        for m in messages.clone() {
+            rig.app.update(m);
+        }
+        messages
+    }
+
+    /// The centre of the product bar item showing `content` (`bar::layout::ITEMS`).
+    fn item(content: Content) -> Point {
+        let item = ITEMS.iter().find(|i| i.content == content).expect("item");
+        item.block_rect(REFERENCE_SIZE).center()
+    }
+
+    /// A point on the plot's empty ground: 60 Hz at +8 dB, off both bands' dots and curves and
+    /// off the band controls (the rig's layout).
+    fn empty_ground(rig: &Rig) -> Point {
+        let l = rig.layout();
+        let (x, y) = (l.pointer_x_of_freq(60.0), l.y_of_db(8.0));
+        Point::new(x.round() as f32, y.round() as f32)
+    }
+
+    /// The centre of band `i`'s dot (in band order).
+    fn dot(rig: &Rig, i: usize) -> Point {
+        let state = rig.app.state();
+        let band = state.snapshot.band(state.used_bands()[i]).params;
+        let (x, y) = rig.centre(&band);
+        Point::new(x as f32, y as f32)
+    }
+
+    /// `c` as the frame's whole-channel triple.
+    fn rgb_of(c: iced::Color) -> [i32; 3] {
+        [c.r, c.g, c.b].map(|v| (v * 255.0).round() as i32)
+    }
+
+    /// Whether `a` and `b` are within one step a channel.
+    fn near(a: [i32; 3], b: [i32; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1)
+    }
+
+    fn px(p: Point) -> (u32, u32) {
+        (p.x as u32, p.y as u32)
+    }
+
+    /// Whether the block is drawn in `img`: its fill 4 px in from its left edge on its middle row,
+    /// and the `Delete` button's fill 2 px in from its left edge (`--c-fail`, or `--mn-hover`
+    /// pointed at).
+    fn drawn_in(img: &[u8], parts: &Parts) -> bool {
+        let p = theme::palette();
+        let mid = parts.block.center_y();
+        let fill = rgb(img, px(Point::new(parts.block.x + 4.0, mid)));
+        let button = rgb(img, px(Point::new(parts.delete.x + 2.0, mid)));
+        let lit = near(button, rgb_of(p.fail())) || near(button, rgb_of(p.menu_highlight));
+        near(fill, rgb_of(p.menu_bg)) && lit
+    }
+
+    /// Whether the next frame draws the block where it was placed as `parts`.
+    fn drawn(rig: &mut Rig, parts: &Parts) -> bool {
+        let img = rig.frame();
+        drawn_in(&img, parts)
+    }
+
+    /// The pixels outside `block` that differ between `a` and `b`.
+    fn differ_outside(a: &[u8], b: &[u8], block: Rectangle) -> usize {
+        let w = REFERENCE_SIZE.width as usize;
+        (a.chunks(4).zip(b.chunks(4)).enumerate())
+            .filter(|&(i, (pa, pb))| {
+                let p = Point::new((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                pa != pb && !block.contains(p)
+            })
+            .count()
+    }
+
+    /// E-8's `ds_v03_e8_confirm_input`: Enter and Escape cancel; a press and release on `Delete`
+    /// deletes; a press on `Delete` released on `Cancel` and a press on the ground do nothing;
+    /// with two bands selected the `Delete` key and Backspace remove none; a letter does nothing;
+    /// Tab and the arrows move nothing and Enter after them still cancels; a press on the plot's
+    /// empty ground cancels and creates, selects or deselects nothing; a press on the bar's A/B
+    /// cancels and switches nothing. No host call.
+    #[test]
+    fn delete_confirm_takes_every_input() {
+        let (temp, mut rig) = low_rig();
+        for k in [key::Named::Enter, key::Named::Escape] {
+            ask(&mut rig);
+            key(&mut rig, k);
+            assert!(!open(&rig), "{k:?} cancels");
+            assert!(low_there(&temp), "{k:?}: no file removed");
+        }
+
+        ask(&mut rig);
+        let p = parts(&rig);
+        at(&mut rig, p.delete.center());
+        rig.press();
+        at(&mut rig, p.cancel.center());
+        rig.release();
+        assert!(open(&rig), "a press on Delete released on Cancel: open");
+        // The ground between the question and `Cancel`.
+        click(&mut rig, Point::new(p.cancel.x - 3.0, p.cancel.center_y()));
+        assert!(open(&rig), "a press on the ground: open");
+
+        let before = bands(&rig);
+        key(&mut rig, key::Named::Delete);
+        key(&mut rig, key::Named::Backspace);
+        assert_eq!(
+            bands(&rig),
+            before,
+            "the Delete key and Backspace remove no band"
+        );
+        rig.send_event(char_key("a", keyboard::Modifiers::empty()));
+        assert!(open(&rig), "Delete, Backspace, a: open");
+        for k in [
+            key::Named::Tab,
+            key::Named::ArrowUp,
+            key::Named::ArrowDown,
+            key::Named::ArrowLeft,
+            key::Named::ArrowRight,
+        ] {
+            key(&mut rig, k);
+            assert!(open(&rig), "{k:?}: open");
+        }
+        key(&mut rig, key::Named::Enter);
+        assert!(!open(&rig), "Enter after Tab and the arrows: Cancel");
+        assert!(low_there(&temp));
+
+        ask(&mut rig);
+        let before = bands(&rig);
+        let ground = empty_ground(&rig);
+        at(&mut rig, ground);
+        let seen = rig.send_seen(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert_eq!(seen, [cancelled(&rig)], "the press on the plot is consumed");
+        assert!(!open(&rig), "a press on the plot cancels");
+        rig.release();
+        assert_eq!(
+            bands(&rig),
+            before,
+            "no band created, selected or deselected"
+        );
+        assert!(low_there(&temp));
+
+        ask(&mut rig);
+        let ab = rig.app.state().ab.clone();
+        at(&mut rig, item(Content::AB));
+        let seen = rig.send_seen(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert_eq!(seen, [cancelled(&rig)], "the press on A/B is consumed");
+        rig.release();
+        assert!(!open(&rig), "a press on A/B cancels");
+        assert_eq!(rig.app.state().ab, ab, "A/B unchanged");
+
+        ask(&mut rig);
+        let p = parts(&rig);
+        click(&mut rig, p.delete.center());
+        assert!(!open(&rig), "Delete chosen: closed");
+        assert!(!low_there(&temp), "the file removed");
+        assert_eq!(names(&temp), ["High.json"]);
+        assert_eq!(rig.mock.calls(), [], "no host call");
+    }
+
+    /// E-8's `ds_v03_e8_confirm_hover` (the help hint and the value tooltip are not built: no
+    /// hint to show or close): a band dot hovered before the opening — its box goes in the
+    /// opening's update; with the block open, the pointer resting on `Save`, on the name and on a
+    /// band dot draws nothing outside the block that the pointer on the block's ground does not
+    /// (no hover box, no pointed-at bar item or dot) and sets no hover; over `Cancel` its
+    /// `--mn-hover` fill.
+    #[test]
+    fn delete_confirm_hides_hover() {
+        let (_temp, mut rig) = low_rig();
+        let dot0 = dot(&rig, 0);
+        at(&mut rig, dot0);
+        assert!(rig.app.param_display().is_some(), "the dot's box shows");
+        ask(&mut rig);
+        assert!(
+            rig.app.param_display().is_none(),
+            "the box goes at the opening"
+        );
+        let p = parts(&rig);
+        at(&mut rig, Point::new(p.cancel.x - 3.0, p.cancel.center_y()));
+        let ground = rig.frame();
+        assert!(drawn_in(&ground, &p));
+        for (what, point) in [
+            ("Save", item(SAVE)),
+            ("the name", item(Content::PresetName)),
+            ("a dot", dot(&rig, 1)),
+        ] {
+            at(&mut rig, point);
+            let img = rig.frame();
+            assert_eq!(rig.app.state().hover, None, "{what}: no hover");
+            assert!(rig.app.param_display().is_none(), "{what}: no box");
+            let n = differ_outside(&ground, &img, p.block);
+            assert_eq!(n, 0, "{what}: {n} px outside the block differ");
+        }
+        at(&mut rig, p.cancel.center());
+        let img = rig.frame();
+        let lit = rgb(&img, px(Point::new(p.cancel.x + 2.0, p.cancel.center_y())));
+        assert!(
+            near(lit, rgb_of(theme::palette().menu_highlight)),
+            "{lit:?}"
+        );
+        assert!(open(&rig));
+    }
+
+    /// An input that closes the block, given its parts.
+    type Closing = fn(&mut Rig, &Parts);
+
+    /// E-9's `ds_v03_e9_confirm_life`: drawn in the frame after `Delete` is chosen, the list
+    /// closed; still drawn after any number of frames and ticks with no input; a press on its
+    /// ground, Tab, an arrow key or a letter leave it drawn; each closing input — a release on
+    /// `Cancel`, Enter, Escape, a press outside, the window losing the focus, a release on
+    /// `Delete` — removes it in one frame.
+    #[test]
+    fn delete_confirm_life() {
+        let (temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let p = parts(&rig);
+        assert!(
+            rig.app.context_menu().current().is_none(),
+            "the list closed"
+        );
+        assert!(drawn(&mut rig, &p), "drawn in the frame after the choice");
+        let t0 = Instant::now();
+        for i in 1..=20 {
+            rig.app
+                .update(Message::Tick(t0 + Duration::from_millis(100 * i)));
+            assert!(drawn(&mut rig, &p), "frame {i}");
+        }
+        click(&mut rig, Point::new(p.cancel.x - 3.0, p.cancel.center_y()));
+        key(&mut rig, key::Named::Tab);
+        key(&mut rig, key::Named::ArrowDown);
+        rig.send_event(char_key("q", keyboard::Modifiers::empty()));
+        assert!(
+            drawn(&mut rig, &p),
+            "ground, Tab, an arrow, a letter: drawn"
+        );
+
+        let closing: [(&str, Closing); 5] = [
+            ("Cancel", |rig, p| click(rig, p.cancel.center())),
+            ("Enter", |rig, _| key(rig, key::Named::Enter)),
+            ("Escape", |rig, _| key(rig, key::Named::Escape)),
+            ("a press outside", |rig, _| {
+                let ground = empty_ground(rig);
+                click(rig, ground);
+            }),
+            ("focus loss", |rig, _| {
+                rig.send_event(Event::Window(window::Event::Unfocused));
+            }),
+        ];
+        for (what, close) in closing {
+            ask(&mut rig);
+            assert!(drawn(&mut rig, &p), "{what}: drawn before");
+            close(&mut rig, &p);
+            assert!(!drawn(&mut rig, &p), "{what}: gone in one frame");
+            assert!(low_there(&temp), "{what}: nothing deleted");
+        }
+        ask(&mut rig);
+        click(&mut rig, p.delete.center());
+        assert!(!drawn(&mut rig, &p), "Delete: gone in one frame");
+        assert!(!low_there(&temp));
+    }
+
+    /// F-5: the wheel is taken anywhere while the block shows — over the plot, a dot, a knob and
+    /// the range button nothing changes (no parameter, no range, no undo state, no host call),
+    /// and the block stays.
+    #[test]
+    fn delete_confirm_takes_the_wheel() {
+        let (_temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let model = crate::panel::Model::of(rig.app.state()).expect("the panel shows");
+        let regions = rig.app.regions();
+        let origin = crate::panel::widget::origin(&model, REFERENCE_SIZE, regions);
+        let knob = crate::panel::KnobId::Gain.centre_on(origin.expect("fits"), regions);
+        let range = crate::menus::range::Place::new(REFERENCE_SIZE, regions)
+            .button
+            .center();
+        let before = (
+            rig.app.state().snapshot.clone(),
+            rig.app.state().undo.past.len(),
+        );
+        for (what, point) in [
+            ("the plot", empty_ground(&rig)),
+            ("a dot", dot(&rig, 0)),
+            ("a knob", knob),
+            ("the range button", range),
+        ] {
+            at(&mut rig, point);
+            for y in [1.0, -1.0, 1.0] {
+                let delta = mouse::ScrollDelta::Lines { x: 0.0, y };
+                rig.send(mouse::Event::WheelScrolled { delta });
+            }
+            let now = (
+                rig.app.state().snapshot.clone(),
+                rig.app.state().undo.past.len(),
+            );
+            assert_eq!(now, before, "{what}: nothing changes");
+            assert!(open(&rig), "{what}: the block stays");
+        }
+        assert_eq!(rig.mock.calls(), [], "no host call");
+    }
+
+    /// F-5: the press that cancels is taken whole, so the display's next press starts a new
+    /// pair. A click on the plot's empty ground, the confirm opened, a press there cancelling,
+    /// then a press there again — all within the double-click time: the display reads that press
+    /// as a single one (`clicks: 1`), not as the second of a pair with the first click.
+    #[test]
+    fn press_after_cancel_is_a_fresh_press() {
+        let (_temp, mut rig) = low_rig();
+        let ground = empty_ground(&rig);
+        let start = Instant::now();
+        click(&mut rig, ground);
+        let made = rig.app.state().used_bands().len();
+        ask(&mut rig);
+        rig.press();
+        assert!(!open(&rig), "the press cancels");
+        rig.release();
+        let n = rig.app.state().used_bands().len();
+        assert_eq!(n, made, "the cancelling press creates nothing");
+        let seen = rig.send_seen(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let took = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(took < DOUBLE_CLICK_MS, "took {took} ms");
+        let clicks: Vec<u8> = (seen.iter())
+            .filter_map(|m| match m {
+                Message::Interaction {
+                    event: InputEvent::Press { clicks, .. },
+                    ..
+                } => Some(*clicks),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clicks, [1], "{seen:?}");
+        rig.release();
+    }
+
+    /// Answers 5: a host restore naming another preset closes the confirm, nothing deleted; one
+    /// naming the asked preset leaves it open.
+    #[test]
+    fn delete_confirm_closes_on_a_host_restore() {
+        let (temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let restore = |rig: &mut Rig, name| {
+            rig.mock.host_replace(rig.mock.snapshot());
+            rig.mock.host_set_preset_name(Some(name));
+            rig.app.update(Message::HostChanged);
+        };
+        restore(&mut rig, LOW);
+        assert!(open(&rig), "the same preset: open");
+        restore(&mut rig, HIGH);
+        assert!(!open(&rig), "another preset: closed");
+        assert_eq!(rig.app.preset_label(), HIGH);
+        assert!(low_there(&temp));
+        let p = parts_for_low();
+        assert!(!drawn(&mut rig, &p), "not drawn");
+    }
+
+    /// Where the block for `Low` lies with no drawer shown (for a frame after the close).
+    fn parts_for_low() -> Parts {
+        let at = crate::bar::confirm::place(&Regions::PRODUCT, REFERENCE_SIZE, LOW, &[]);
+        at.expect("placed")
+    }
+
+    /// Review N7: the confirm closes whenever the loaded name changes, not only on a host
+    /// restore — `Save as Kick` still writing when `Delete` opens on `Low`; its result applied at
+    /// a frame tick makes `Kick` the loaded name: the confirm closes, nothing deleted.
+    #[test]
+    fn delete_confirm_closes_when_the_loaded_name_changes() {
+        let (temp, mut rig) = low_rig();
+        let gate = super::Gate::on(&mut rig.app, false);
+        super::save_as_in_field(&mut rig.app, "Kick");
+        gate.entered();
+        ask(&mut rig);
+        assert_eq!(rig.app.delete_confirm().map(|a| &*a.name), Some(LOW));
+        gate.release();
+        let mut ticks = 0;
+        while rig.app.preset_label() != "Kick" && ticks < 10_000 {
+            std::thread::sleep(Duration::from_millis(1));
+            rig.app.update(Message::Tick(Instant::now()));
+            ticks += 1;
+        }
+        assert_eq!(rig.app.preset_label(), "Kick", "the save applied");
+        assert!(!open(&rig), "closed");
+        assert!(low_there(&temp));
+    }
+
+    /// E-8 (L20 – L22 do not show; the approach's "message, entry and about above it are inert
+    /// while it shows"): with the block open, every input — moves, presses on the ground and on
+    /// `Help`, keys, the wheel — publishes nothing but the confirm's own choices; a press on
+    /// `Help` cancels and opens no menu, so the About view cannot open; no field opens, no message
+    /// shows.
+    #[test]
+    fn layers_above_the_confirm_take_nothing() {
+        let (_temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let p = parts(&rig);
+        let ground = Point::new(p.cancel.x - 3.0, p.cancel.center_y());
+        let moved = |p: Point| Event::Mouse(mouse::Event::CursorMoved { position: p });
+        let left = mouse::Button::Left;
+        let delta = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        let events = [
+            moved(ground),
+            Event::Mouse(mouse::Event::ButtonPressed(left)),
+            Event::Mouse(mouse::Event::ButtonReleased(left)),
+            moved(item(SAVE)),
+            char_key("a", keyboard::Modifiers::empty()),
+            key_event(key::Named::Tab),
+            key_event(key::Named::Delete),
+            Event::Mouse(mouse::Event::WheelScrolled { delta }),
+            moved(item(crate::bar::layout::HELP)),
+            Event::Mouse(mouse::Event::ButtonPressed(left)),
+            Event::Mouse(mouse::Event::ButtonReleased(left)),
+        ];
+        let mut published = Vec::new();
+        for e in events {
+            if let Event::Mouse(mouse::Event::CursorMoved { position }) = e {
+                rig.cursor = mouse::Cursor::Available(position);
+            }
+            published.extend(rig.send_event_seen(e));
+        }
+        let others: Vec<_> = (published.iter())
+            .filter(|m| !matches!(m, Message::Confirm(_)))
+            .collect();
+        assert_eq!(others, Vec::<&Message>::new(), "only the confirm publishes");
+        let chosen: Vec<_> = (published.iter())
+            .filter_map(|m| match m {
+                Message::Confirm(Chosen { choice, .. }) => Some(*choice),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chosen, [Button::Cancel], "the press on Help cancels");
+        assert!(!open(&rig));
+        assert!(rig.app.context_menu().current().is_none(), "no Help menu");
+        assert!(rig.app.about().is_none());
+        assert!(rig.app.entry().is_none() && rig.app.save_field().is_none());
+        assert_eq!(rig.app.failure(), None);
+    }
+
+    /// Review N8: a key held through the confirm stays harmless. `Delete` pressed while the block
+    /// shows (taken), a press outside cancelling, then the held key's X11 auto-repeat — its
+    /// release and press in one batch — and a press iced marks repeated: the two selected bands
+    /// stay. A fresh `Delete` afterwards removes them (the key acts once nothing is open).
+    #[test]
+    fn delete_key_held_through_a_cancel_removes_no_band() {
+        let (_temp, mut rig) = low_rig();
+        ask(&mut rig);
+        let before = bands(&rig);
+        key(&mut rig, key::Named::Delete);
+        let ground = empty_ground(&rig);
+        at(&mut rig, ground);
+        rig.press();
+        assert!(!open(&rig));
+        rig.release();
+        assert_eq!(bands(&rig), before, "the press was consumed");
+        let repeat = [
+            key_released(key::Named::Delete),
+            key_event(key::Named::Delete),
+        ];
+        batch(&mut rig, &repeat);
+        let k = keyboard::Key::Named(key::Named::Delete);
+        rig.send_event(Event::Keyboard(keyboard::Event::KeyPressed {
+            key: k.clone(),
+            modified_key: k,
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: true,
+        }));
+        assert_eq!(bands(&rig), before, "the held key removes no band");
+        rig.send_event(key_released(key::Named::Delete));
+        std::thread::sleep(crate::keys::AUTOREPEAT_PAIR_GAP * 2);
+        key(&mut rig, key::Named::Delete);
+        assert!(
+            rig.app.state().used_bands().is_empty(),
+            "a fresh Delete acts"
+        );
+    }
+
+    /// The list opened by a press on the name and released there.
+    fn open_list(rig: &mut Rig) {
+        at(rig, item(Content::PresetName));
+        rig.press();
+        rig.release();
+        let open = rig.app.context_menu().current();
+        assert!(
+            open.is_some_and(|o| o.target == Target::Presets),
+            "the list"
+        );
+    }
+
+    /// The open list's row `label`, where its layer places it.
+    fn row_rect(rig: &Rig, label: &str) -> Rectangle {
+        let app = &rig.app;
+        let rows = app.listed().rows();
+        let row = rows.iter().position(|r| r.label() == Some(label));
+        let row = row.unwrap_or_else(|| panic!("no row {label}: {rows:?}"));
+        let tagged = Some(app.listed().tagged_row());
+        let laid = context::Laid::presets(&rows, &Regions::PRODUCT, REFERENCE_SIZE, tagged);
+        let place = context::place_in_app(app, &laid, None, REFERENCE_SIZE);
+        place.row_rect(&laid, row).expect("the row is in a column")
+    }
+
+    /// Answers 1: a double-click on the list's `Delete` row never deletes. The second press fed
+    /// in one batch with the choosing release (review N8) reaches the tree in which the list is
+    /// still open: nothing beneath acts, nothing is deleted; fed apart, it lands outside the
+    /// block, cancels and is consumed.
+    #[test]
+    fn a_double_click_on_the_delete_row_deletes_nothing() {
+        let (temp, mut rig) = low_rig();
+        let left = mouse::Button::Left;
+        let before = bands(&rig);
+        open_list(&mut rig);
+        let row = row_rect(&rig, "Delete").center();
+        at(&mut rig, row);
+        rig.press();
+        let pair = [
+            Event::Mouse(mouse::Event::ButtonReleased(left)),
+            Event::Mouse(mouse::Event::ButtonPressed(left)),
+        ];
+        batch(&mut rig, &pair);
+        rig.release();
+        assert!(low_there(&temp), "one batch: nothing deleted");
+        assert_eq!(bands(&rig), before, "one batch: nothing beneath acts");
+        if open(&rig) {
+            key(&mut rig, key::Named::Escape);
+        }
+
+        open_list(&mut rig);
+        at(&mut rig, row);
+        rig.press();
+        rig.release();
+        assert!(open(&rig), "the row's release opens the confirm");
+        rig.press();
+        assert!(!open(&rig), "apart: the second press cancels");
+        rig.release();
+        assert!(low_there(&temp), "apart: nothing deleted");
+        assert_eq!(bands(&rig), before, "apart: nothing beneath acts");
+        assert_eq!(rig.mock.calls(), [], "no host call");
+    }
+
+    /// E-9, E-12 through the list and the block: `Delete` chosen on the row, then on the block —
+    /// `Low.json` removed, the name `Low` kept in the modified tone (dimmed), no message, no undo
+    /// state, no host call, the block gone.
+    #[test]
+    fn delete_through_the_confirm_dims_the_name() {
+        let (temp, mut rig) = low_rig();
+        let depth = rig.app.state().undo.past.len();
+        assert!(
+            !rig.app.state().undo.differs_from_preset(),
+            "Low at the normal tone"
+        );
+        open_list(&mut rig);
+        let row = row_rect(&rig, "Delete").center();
+        click(&mut rig, row);
+        assert!(open(&rig));
+        let p = parts(&rig);
+        click(&mut rig, p.delete.center());
+        assert!(!open(&rig));
+        assert_eq!(names(&temp), ["High.json"]);
+        assert_eq!(rig.app.preset_label(), LOW);
+        assert!(rig.app.state().undo.differs_from_preset(), "dimmed");
+        assert_eq!(rig.app.failure(), None, "no message");
+        assert_eq!(rig.app.state().undo.past.len(), depth, "no undo state");
+        assert_eq!(rig.mock.calls(), [], "no host call");
+    }
+
+    /// Review B3 through the block: a save still writing after the wait — `Delete` on the block
+    /// touches nothing and the delete-failed message shows; the block is gone.
+    #[test]
+    fn delete_refused_while_a_save_still_writes_says_so() {
+        let (temp, mut rig) = low_rig();
+        let gate = super::Gate::on(&mut rig.app, false);
+        rig.app.set_save_wait(Duration::from_millis(50));
+        edit(&mut rig.app);
+        rig.app.update(Message::SavePreset);
+        gate.entered();
+        let on_disk = std::fs::read(temp.store.dir().join("Low.json")).expect("reads");
+        ask(&mut rig);
+        let p = parts(&rig);
+        click(&mut rig, p.delete.center());
+        assert!(!open(&rig), "closed");
+        assert_eq!(rig.app.failure(), Some(Failure::DeleteFailed));
+        let now = std::fs::read(temp.store.dir().join("Low.json")).expect("reads");
+        assert_eq!(now, on_disk, "untouched");
+        gate.release();
+        rig.app.set_save_wait(Duration::from_secs(10));
+        rig.app.settle_saves();
+        assert_eq!(names(&temp), ["High.json", "Low.json"]);
+    }
+
+    /// E-12 (with E-2): after a delete through the block, the list opened again holds no `Low`,
+    /// no row checked, and `Rename` and `Delete` greyed with `Set as default`; `Save` and
+    /// `Save as` enabled.
+    #[test]
+    fn the_delete_row_is_greyed_after_a_delete() {
+        let (_temp, mut rig) = low_rig();
+        open_list(&mut rig);
+        let rows = rig.app.listed().rows();
+        let enabled = |rows: &[context::Row], label: &str| {
+            let row = rows.iter().find(|r| r.label() == Some(label));
+            row.map(|r| r.command().is_some())
+        };
+        assert_eq!(enabled(&rows, "Delete"), Some(true), "before: enabled");
+        let row = row_rect(&rig, "Delete").center();
+        click(&mut rig, row);
+        let p = parts(&rig);
+        click(&mut rig, p.delete.center());
+        open_list(&mut rig);
+        let rows = rig.app.listed().rows();
+        assert_eq!(enabled(&rows, LOW), None, "no Low row");
+        let checked = rows
+            .iter()
+            .any(|r| matches!(r, context::Row::Action { checked: true, .. }));
+        assert!(!checked, "no row checked");
+        for (label, want) in [
+            ("Save", true),
+            ("Save as", true),
+            ("Set as default", false),
+            ("Rename", false),
+            ("Delete", false),
+        ] {
+            assert_eq!(enabled(&rows, label), Some(want), "{label}");
+        }
     }
 }

@@ -1,6 +1,6 @@
-//! The delete confirm's look (the preset-edit design's E-6, E-7, E-11): one block that asks
-//! `Delete the preset “{name}”?` with `Cancel` and `Delete` — built and measured here, opened by
-//! nothing yet (issue #10, part 4 of 6; part 5 wires it in).
+//! The delete confirm (the preset-edit design's E-6 – E-9, E-11): one block that asks
+//! `Delete the preset “{name}”?` with `Cancel` and `Delete`, opened by the preset list's `Delete`
+//! (issue #10).
 //!
 //! - **The block** (E-6): the help hint's block — `--mn-block`, `--r-hint`, the `--mn-edge` at
 //!   `--sw-mn-edge` inside the outline (the neutral edge: a question, not a failure), no badge —
@@ -18,20 +18,27 @@
 //! - **What each input does** (E-8, E-9; the approach's §2.5 "Pure core", review N6, N8):
 //!   [`Core::on`] reads one event and where the pointer is ([`Spot::at`] from [`Parts`]) and says
 //!   what it chooses and whether it is taken ([`Outcome`], [`Capture`]). It decides; it does not
-//!   act, and nothing opens it yet (part 5's second half: the layer and the wiring).
-//!
-//! No layer and no wiring here.
+//!   act.
+//! - **The layer** ([`Layer`], [`view`]; the approach's §2.5 "Layer", review N6): always in the
+//!   app's stack directly above the menus, inert while closed but for the releases the core still
+//!   owes. While the app asks ([`Asked`]) it feeds the core every event, publishes a choice as
+//!   [`Chosen`] (the app acts), takes what the core takes, arms the display's fresh pair for every
+//!   press it takes (`menus::range::arm_fresh_pair`, F-5) and reports a pointer look over the
+//!   whole window, so every layer beneath is drawn with no pointer (R-1).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use iced::keyboard::{self, key};
-use iced::widget::canvas::{Frame, Path, Stroke, Text};
+use iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::text::Alignment;
-use iced::{Color, Event, Point, Rectangle, Size, mouse};
+use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
 
 use super::draw::{BLOCK_RADIUS, TEXT_FACE, TEXT_PX, advance};
 use super::layout::{BLOCK_ROWS, fit_name};
 use super::message::{text_of, text_width, under_name};
+use crate::app::Message;
+use crate::hoverpanel::Which;
 use crate::regions::Regions;
 use crate::theme;
 
@@ -408,4 +415,161 @@ fn on_key(event: &keyboard::Event) -> (Option<Button>, Capture) {
             (None, Capture::Passed)
         }
     }
+}
+
+/// The confirm the app has open: the serial of its opening and the preset it asks about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    /// Counts the app's openings: a choice names the opening it was made in.
+    pub serial: u64,
+    /// The preset to delete: the loaded name when `Delete` was chosen.
+    pub name: Arc<str>,
+}
+
+/// A choice the layer publishes ([`Message::Confirm`]): the opening's serial and the button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    /// The [`Asked::serial`] of the opening it was made in.
+    pub serial: u64,
+    /// [`Button::Cancel`] or [`Button::Delete`].
+    pub choice: Button,
+}
+
+/// The confirm's layer: the block while the app asks, nothing while it does not.
+#[derive(Clone, Copy, Debug)]
+pub struct Layer<'a> {
+    regions: &'static Regions,
+    asked: Option<&'a Asked>,
+    drawers: [bool; 2],
+}
+
+impl<'a> Layer<'a> {
+    /// The layer on `regions`, asking `asked` (none: closed), beside the analyzer and output
+    /// drawers shown as `drawers` says (E-7: the message's anchor keeps clear of them).
+    #[must_use]
+    pub fn new(regions: &'static Regions, asked: Option<&'a Asked>, drawers: [bool; 2]) -> Self {
+        Self {
+            regions,
+            asked,
+            drawers,
+        }
+    }
+
+    /// The block's parts in `window` while the app asks; `None` while closed or on a layout
+    /// without the name.
+    #[must_use]
+    pub fn parts(&self, window: Size) -> Option<Parts> {
+        let asked = self.asked?;
+        let which = [Which::Analyzer, Which::Output];
+        let drawers: Vec<Rectangle> = (which.into_iter().zip(self.drawers))
+            .filter(|&(_, shown)| shown)
+            .map(|(w, _)| crate::hoverpanel::layer::panel_rect(w, self.regions, window))
+            .collect();
+        place(self.regions, window, &asked.name, &drawers)
+    }
+}
+
+/// [`Layer`]'s widget state: the core, which outlives every close (review N6), and the opening
+/// it was last opened for.
+#[derive(Debug, Default)]
+pub struct State {
+    core: Core,
+    serial: Option<u64>,
+}
+
+impl canvas::Program<Message> for Layer<'_> {
+    type State = State;
+
+    /// Follows the app (a new opening opens the core with the pointer where it is; the app's
+    /// close closes it), then hands `event` to the core: a choice is published, a taken event
+    /// captured, a taken press arms the display's fresh pair, a change of the lit button redraws.
+    fn update(
+        &self,
+        state: &mut State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        let parts = self.parts(bounds.size());
+        let at = cursor.position_in(bounds);
+        let spot = parts
+            .zip(at)
+            .map_or(Spot::Outside, |(parts, p)| Spot::at(&parts, p));
+        match self.asked {
+            Some(asked) if state.serial != Some(asked.serial) => {
+                state.serial = Some(asked.serial);
+                state.core.open(spot);
+            }
+            None if state.core.is_open() => state.core.close(),
+            _ => {}
+        }
+        let lit = state.core.lit();
+        let (outcome, capture) = state.core.on(event, spot);
+        let taken = capture == Capture::Taken;
+        if taken && matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
+            crate::menus::range::arm_fresh_pair();
+        }
+        let chosen = outcome
+            .choice
+            .zip(self.asked)
+            .map(|(choice, asked)| Chosen {
+                serial: asked.serial,
+                choice,
+            });
+        let action = match chosen {
+            Some(chosen) => Action::publish(Message::Confirm(chosen)),
+            None if outcome.lit != lit => Action::request_redraw(),
+            None if taken => Action::capture(),
+            None => return None,
+        };
+        Some(if taken { action.and_capture() } else { action })
+    }
+
+    /// While the app asks: a pointer look over the whole window, so the stack draws every layer
+    /// beneath with no pointer and levitates the pointer for them (R-1); else none.
+    fn mouse_interaction(
+        &self,
+        state: &State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if self.asked.is_some() || state.core.is_open() {
+            mouse::Interaction::Idle
+        } else {
+            mouse::Interaction::None
+        }
+    }
+
+    /// The block while the app asks, its lit button the core's (before the core has seen the
+    /// opening, the button under the pointer).
+    fn draw(
+        &self,
+        state: &State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let (Some(asked), Some(parts)) = (self.asked, self.parts(bounds.size())) else {
+            return Vec::new();
+        };
+        let lit = if state.serial == Some(asked.serial) {
+            state.core.lit()
+        } else {
+            let at = cursor.position_in(bounds);
+            at.and_then(|p| Spot::at(&parts, p).button())
+        };
+        let mut frame = Frame::new(renderer, bounds.size());
+        draw(&mut frame, parts.block, &asked.name, lit);
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The layer filling the window.
+#[must_use]
+pub fn view(layer: Layer<'_>) -> Element<'_, Message> {
+    Canvas::new(layer)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }

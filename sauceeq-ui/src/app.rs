@@ -461,14 +461,13 @@ pub(crate) enum Defaulted {
 /// What the delete act did ([`SauceApp::delete_preset`]): what the confirm's wiring reads to
 /// decide what it shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub(crate) enum Deleted {
     /// A save still wrote after the wait (review B3): nothing touched, no message.
     Busy,
     /// The name is no longer the loaded one (or is `Flat`): nothing done.
     NotLoaded,
     /// The file removed, or already gone (`gone_before`: no failure, E-12 / F-4).
-    // Read by the tests until the confirm's wiring (PE-5b) reads it.
-    #[cfg_attr(not(test), allow(dead_code))]
     Done {
         /// The file was gone before the act.
         gone_before: bool,
@@ -597,6 +596,8 @@ pub enum Message {
     /// The about view's layer (`crate::about`): Escape, focus loss or a press closed it, or a
     /// click on its link opens the project's page and closes it.
     About(crate::about::Event),
+    /// The delete confirm's layer (`bar::confirm`): `Cancel` or `Delete` chosen in an opening.
+    Confirm(crate::bar::confirm::Chosen),
 }
 
 /// Where undo states are recorded:
@@ -1411,6 +1412,12 @@ pub struct SauceApp {
     /// `About SauceEQ`, closed by Escape, focus loss or any press. Not a host parameter, not
     /// undoable, not saved: a new instance opens without it.
     about: Option<crate::about::Shown>,
+    /// The delete confirm while it shows (`bar::confirm`): opened by the preset list's `Delete`
+    /// on the loaded name, closed by its choice, by anything that closes the lists and whenever
+    /// the loaded name changes (review N7). No undo state, no host parameter.
+    delete_confirm: Option<crate::bar::confirm::Asked>,
+    /// The last opening's [`crate::bar::confirm::Asked::serial`].
+    confirm_serial: u64,
     /// What opens the about view's link ([`crate::about::SystemOpener`] unless
     /// [`SauceApp::with_opener`]: tests record, scenes open nothing).
     opener: Arc<dyn crate::about::UrlOpener>,
@@ -1516,6 +1523,8 @@ impl SauceApp {
             scale: 1.0,
             regions,
             about: None,
+            delete_confirm: None,
+            confirm_serial: 0,
             opener: Arc::new(crate::about::SystemOpener),
         };
         app.adopt_preset();
@@ -2033,7 +2042,7 @@ impl SauceApp {
                 // still reaches the display while it is open (the release of a button held from
                 // before it opened, `menus::range`; the pointer leaving) ends that press there,
                 // and the hover waits for the first move after the menu closes.
-                if self.range_menu.is_open() {
+                if self.range_menu.is_open() || self.delete_confirm.is_some() {
                     self.state.hover = None;
                 }
             }
@@ -2267,6 +2276,7 @@ impl SauceApp {
                 }
                 self.about = None;
             }
+            Message::Confirm(chosen) => self.take_confirm_choice(chosen),
         }
         // A knob gesture left open by a panel that hid mid-turn is closed, and so is a menu whose
         // panel hid or moved to another band. A held ⏻ press is taken back once the panel no
@@ -2285,6 +2295,12 @@ impl SauceApp {
         // The save field closes untouched where the layout has no preset name to put it on.
         if entry::save::rect(self.regions, self.window).is_none() {
             self.save_field = None;
+            self.delete_confirm = None;
+        }
+        // The confirm closes whenever the loaded name changes (review N7): a host restore naming
+        // another preset (answers 5), a save in flight landing under another spelling, a load.
+        if (self.delete_confirm.as_ref()).is_some_and(|asked| *asked.name != *self.preset_label) {
+            self.delete_confirm = None;
         }
         // The parameter display follows the hover any message may have changed.
         let used = |b| self.state.snapshot.band(b).used;
@@ -2447,6 +2463,7 @@ impl SauceApp {
                 self.set_default_preset();
             }
             context::Command::RenamePreset => self.open_rename_field(),
+            context::Command::DeletePreset => self.open_delete_confirm(),
             _ => {}
         }
     }
@@ -2566,6 +2583,7 @@ impl SauceApp {
         self.menus.close();
         self.entry = None;
         self.save_field = None;
+        self.delete_confirm = None;
         self.end_open_presses();
         self.undo.close(&mut self.state, self.backend.as_ref());
     }
@@ -2755,6 +2773,7 @@ impl SauceApp {
             || self.entry.is_some()
             || self.save_field.is_some()
             || self.about.is_some()
+            || self.delete_confirm.is_some()
     }
 
     /// A shortcut, each the button it mirrors: Undo / Redo the
@@ -3160,13 +3179,16 @@ impl SauceApp {
         // The analyzer drawer's choice list just above the drawers; its shield among the menus'.
         let (analyzer_list, analyzer_shield) = analyzer_panel::list_view(self, shown_box);
         let message = crate::bar::message::view(self.message_layer());
+        // The delete confirm (L19, directly above the menus), always in the stack (review N6).
+        let confirm = crate::bar::confirm::view(self.confirm_layer());
         // The about view (L22) above every other layer, the help hint included; its
         // shield beside the menus' two, under the band controls (`crate::about`).
         let (about, about_passed) =
             crate::about::view(self.about, &self.state, regions, shown_box, self.scale);
         let about_shield = menus::help::about_shield(&self.state, regions, shown_box, about_passed);
         // The draw order, bottom first: … the bars, the open panel (the
-        // drawers), the lists and menus (L19), the failure message (L19b), the typed field, then
+        // drawers), the lists and menus (L19), the delete confirm (L19, above them: it takes
+        // every input while it shows), the failure message (L19b), the typed field, then
         // the about view (L22). The value tooltip (L20) and the help hint (L21) are not in this
         // stack yet; each goes above the failure message and under the about view.
         let mut layers = vec![
@@ -3180,6 +3202,7 @@ impl SauceApp {
             range,
             context,
             menus,
+            confirm,
             message,
             entry,
             about,
@@ -3221,6 +3244,14 @@ impl SauceApp {
         let drawers = [Which::Analyzer, Which::Output].map(|w| panels.shown(w).is_some());
         let list = self.context.current().map(|open| (open, self.listed()));
         Layer::new(self.regions, named, drawers, list)
+    }
+
+    /// The delete confirm's layer (`bar::confirm`): the confirm asked, the shown drawers.
+    pub(crate) fn confirm_layer(&self) -> crate::bar::confirm::Layer<'_> {
+        use crate::hoverpanel::Which;
+        let panels = self.hover.panels();
+        let drawers = [Which::Analyzer, Which::Output].map(|w| panels.shown(w).is_some());
+        crate::bar::confirm::Layer::new(self.regions, self.delete_confirm.as_ref(), drawers)
     }
 
     /// The failure message under the preset name for an act outside the save field.
@@ -3385,7 +3416,8 @@ impl SauceApp {
             // The layers that consume a press outside them.
             covered: self.menus.open().is_some()
                 || self.entry.is_some()
-                || self.save_field.is_some(),
+                || self.save_field.is_some()
+                || self.delete_confirm.is_some(),
             // `Save as`'s field and the button's only: `Save` at rest beside Rename's (E-3).
             save_open: self
                 .save_field
@@ -3774,6 +3806,51 @@ impl SauceApp {
         self.failure = None;
         self.save_field = Some(entry::save::Open::rename(&self.preset_label));
         self.save_field_job = None;
+    }
+
+    /// The list's `Delete` (slice E-8, E-9, approach §2.5 "State"): with a saved preset loaded
+    /// (the row is greyed otherwise, E-2; with `Flat` loaded nothing opens), everything open
+    /// closes ([`Self::close_for_command`]: the list, the save and value fields), the message
+    /// goes, and no hover stays beneath (the display's hover, the parameter box at once, R-1);
+    /// then the confirm opens on the loaded name.
+    fn open_delete_confirm(&mut self) {
+        let no_name = entry::save::rect(self.regions, self.window).is_none();
+        if *self.preset_label == *preset::BUILT_IN || no_name {
+            return;
+        }
+        self.close_for_command();
+        self.failure = None;
+        self.state.hover = None;
+        self.param_display = param_display::Visibility::default();
+        self.confirm_serial += 1;
+        self.delete_confirm = Some(crate::bar::confirm::Asked {
+            serial: self.confirm_serial,
+            name: Arc::clone(&self.preset_label),
+        });
+    }
+
+    /// The confirm's choice `chosen` (E-9): the confirm closes either way; on `Delete` the act
+    /// on the asked name ([`Self::delete_preset`]). What shows after (decided with the task):
+    /// done → no message (E-12, F-4); failed → the act's delete-failed message; a save still
+    /// writing → the delete-failed message (review B3, as Rename shows its own); the name no
+    /// longer loaded → nothing. A choice of another opening, or after a close, does nothing.
+    fn take_confirm_choice(&mut self, chosen: crate::bar::confirm::Chosen) {
+        let Some(asked) = self.delete_confirm.take_if(|a| a.serial == chosen.serial) else {
+            return;
+        };
+        if chosen.choice != crate::bar::confirm::Button::Delete {
+            return;
+        }
+        match self.delete_preset(&asked.name) {
+            Deleted::Busy => self.failure = Some(crate::bar::message::Failure::DeleteFailed),
+            Deleted::Done { gone_before: _ } | Deleted::Failed | Deleted::NotLoaded => {}
+        }
+    }
+
+    /// The delete confirm while it shows.
+    #[must_use]
+    pub fn delete_confirm(&self) -> Option<&crate::bar::confirm::Asked> {
+        self.delete_confirm.as_ref()
     }
 
     /// Rename's Enter on the accepted name `new` (approach §2.2, slice E-3 – E-5), on the UI

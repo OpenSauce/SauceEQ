@@ -165,9 +165,9 @@ impl Edits {
 }
 
 /// The edit rows the shown list ([`rows`], [`Listed::rows`]) carries: each only once the act it
-/// starts has landed (issue #10's review, B5 (a)); the one place that turns them on. `Rename`
-/// since part 3 (four action rows until `Delete`'s act lands: a row is shown once it acts).
-pub const SHOWN: Edits = Edits::RENAME;
+/// starts has landed (issue #10's review, B5 (a)); the one place that turns them on. Both since
+/// the delete confirm's wiring (`Rename` since part 3): five action rows.
+pub const SHOWN: Edits = Edits::BOTH;
 
 /// The list's rows for the listing `entries` (the store's, read at the opening) with `loaded` the
 /// loaded preset's name: [`rows_with`] carrying the [`SHOWN`] edit rows.
@@ -427,8 +427,8 @@ mod tests {
 
     /// P-2 / P-6 / P-8 / P-35: `Flat`, a separator, the entries in their order (a greyed one in
     /// its place, not pickable), a separator, `Save`, `Save as`, `Set as default` (greyed: the
-    /// loaded preset's file is greyed, P-35 rev. 1), `Rename` (enabled on a greyed file, F-2;
-    /// a row is shown once it acts); the loaded preset checked also when greyed; with no entry no second well.
+    /// loaded preset's file is greyed, P-35 rev. 1), `Rename` and `Delete` (enabled on a greyed
+    /// file, F-2); the loaded preset checked also when greyed; with no entry no second well.
     #[test]
     fn p2_p6_p8_rows_are_flat_the_entries_and_four_actions() {
         let entries = [
@@ -456,6 +456,7 @@ mod tests {
                 // `bad`, the loaded one, is greyed: no file to point at (P-35, rev. 1).
                 (s("Set as default"), None),
                 (s("Rename"), Some(Command::RenamePreset)),
+                (s("Delete"), Some(Command::DeletePreset)),
             ]
         );
         let checked: Vec<bool> = rows
@@ -465,11 +466,11 @@ mod tests {
         assert_eq!(
             checked,
             [
-                false, false, false, true, false, false, false, false, false, false
+                false, false, false, true, false, false, false, false, false, false, false
             ]
         );
         let none = super::rows(&[], "Flat", false);
-        assert_eq!(none.len(), 6, "Flat, a separator, four actions: {none:?}");
+        assert_eq!(none.len(), 7, "Flat, a separator, five actions: {none:?}");
         assert!(matches!(none[0], Row::Action { checked: true, .. }));
         assert_eq!(entry_of(&entries, 0), None);
         assert_eq!(entry_of(&entries, 3).map(|e| e.name.as_str()), Some("Zed"));
@@ -490,39 +491,39 @@ mod tests {
         rows(&entries, "Flat", false)
     }
 
-    /// P-5, the list's column rule with four action rows (Rename shown, Delete not yet): the first column holds 26
-    /// saved presets at H 712 (its bottom at 702 ≤ H − 4) and 10 at H 384; a further column 32
-    /// and 16; past them a preset is in no column.
+    /// P-5, the list's column rule with five action rows (E-2): the first column holds 25 saved
+    /// presets at H 712 (its bottom at 702 ≤ H − 4) and 9 at H 384; a further column 32 and 16;
+    /// past them a preset is in no column.
     #[test]
-    fn p5_columns_hold_26_then_32_at_712_and_10_then_16_at_384() {
+    fn p5_columns_hold_25_then_32_at_712_and_9_then_16_at_384() {
         let form = product_form();
         let at = |rows: &[Row], h: f32, room| split(rows, form, 23.0, Size::new(1187.0, h), room);
-        let s = at(&saved(26), 712.0, 5);
-        assert_eq!(s.first.len(), 26 + 7);
+        let s = at(&saved(25), 712.0, 5);
+        assert_eq!(s.first.len(), 25 + 8);
         assert!(s.further.is_empty());
-        let s = at(&saved(27), 712.0, 5);
-        assert_eq!(s.first.len(), 26 + 7);
-        assert_eq!((s.further.len(), &s.further[0]), (1, &(28..29)));
+        let s = at(&saved(26), 712.0, 5);
+        assert_eq!(s.first.len(), 25 + 8);
+        assert_eq!((s.further.len(), &s.further[0]), (1, &(27..28)));
         let s = at(&saved(100), 712.0, 5);
-        assert_eq!(s.further, [28..60, 60..92, 92..102]);
-        let s = at(&saved(11), 384.0, 4);
-        assert_eq!(s.first.len(), 10 + 7);
-        assert_eq!((s.further.len(), &s.further[0]), (1, &(12..13)));
-        let s = at(&saved(10 + 16 * 5), 384.0, 4);
+        assert_eq!(s.further, [27..59, 59..91, 91..102]);
+        let s = at(&saved(10), 384.0, 4);
+        assert_eq!(s.first.len(), 9 + 8);
+        assert_eq!((s.further.len(), &s.further[0]), (1, &(11..12)));
+        let s = at(&saved(9 + 16 * 5), 384.0, 4);
         assert_eq!(s.further.len(), 4, "four further columns at most at 920");
-        assert_eq!(s.further[0], 12..28);
-        // The first column's height: 21 × rows + 28 (three wells), 21 × 5 + 20 = 125 with none
-        // (four action rows): 21 s + 133 with s saved presets.
+        assert_eq!(s.further[0], 11..27);
+        // The first column's height: 21 × rows + 28 (three wells), 21 × 6 + 20 = 146 with none
+        // (five action rows): 21 s + 154 with s saved presets (E-2).
         let height = |rows: &[Row], s: &Split| {
             let items: Vec<MenuItem> = s.first.iter().map(|&i| item_of(&rows[i])).collect();
             light::menu_height_on(form, &items)
         };
-        let full = saved(26);
+        let full = saved(25);
         assert_eq!(height(&full, &at(&full, 712.0, 5)), 679.0, "23 … 702");
         let none = saved(0);
-        assert_eq!(height(&none, &at(&none, 712.0, 5)), 125.0);
+        assert_eq!(height(&none, &at(&none, 712.0, 5)), 146.0);
         let three = saved(3);
-        assert_eq!(height(&three, &at(&three, 712.0, 5)), 196.0);
+        assert_eq!(height(&three, &at(&three, 712.0, 5)), 217.0);
     }
 
     /// L-10 / P-37: the tag on the marker's preset while it is listed and reads; on `Flat` with
@@ -639,15 +640,15 @@ mod tests {
     }
 
     /// The defence behind P-5: no column holds a row the context layer cannot number. With a
-    /// cap of 50 the first column keeps rows 0 … 28 (its actions, rows 102 … 105, dropped) and
-    /// one further column rows 29 … 49; with the real cap (`MENU_ROWS`, 65 535) in a window tall
+    /// cap of 50 the first column keeps rows 0 … 26 (its actions, rows 103 … 107, dropped) and
+    /// one further column rows 27 … 49; with the real cap (`MENU_ROWS`, 65 535) in a window tall
     /// enough for all 70 000 presets the last placed row is 65 534.
     #[test]
     fn p5_no_row_past_the_routable_rows_is_placed() {
         let form = product_form();
         let s = split_within(&saved(100), form, 23.0, Size::new(1187.0, 712.0), 5, 50);
-        assert_eq!(s.first, (0..28).collect::<Vec<_>>());
-        assert_eq!((s.further.len(), &s.further[0]), (1, &(28..50)));
+        assert_eq!(s.first, (0..27).collect::<Vec<_>>());
+        assert_eq!((s.further.len(), &s.further[0]), (1, &(27..50)));
         let tall = Size::new(1187.0, 2_000_000.0);
         let s = split(&saved(70_000), form, 23.0, tall, 5);
         let last = s.further.iter().map(|r| r.end - 1).chain(s.first.clone());
@@ -822,16 +823,17 @@ mod tests {
     }
 
     /// B5 (a): the shown list carries an edit row only once its act lands — [`rows`] and
-    /// [`Listed::rows`] are [`rows_with`] at [`SHOWN`], and that is [`Edits::RENAME`] since part
-    /// 3 (`Rename`'s act; `Delete` waits for part 5).
+    /// [`Listed::rows`] are [`rows_with`] at [`SHOWN`], and that is [`Edits::BOTH`] since the
+    /// delete confirm's wiring: `Rename`, then `Delete`, the list's last two rows, enabled
+    /// together (E-1, E-2).
     #[test]
     fn rows_shown_today_are_unchanged() {
-        assert_eq!(SHOWN, Edits::RENAME);
+        assert_eq!(SHOWN, Edits::BOTH);
         let entries = [entry("Low", true), entry("Broken", false)];
         for loaded in ["Flat", "Low", "Broken", "Gone"] {
             for dimmed in [false, true] {
                 let shown = rows(&entries, loaded, dimmed);
-                assert_eq!(shown, rows_with(&entries, loaded, dimmed, Edits::RENAME));
+                assert_eq!(shown, rows_with(&entries, loaded, dimmed, Edits::BOTH));
                 let listed = Listed {
                     entries: &entries,
                     loaded,
@@ -841,10 +843,17 @@ mod tests {
                 assert_eq!(listed.rows(), shown);
                 let renames = shown.iter().filter(|r| r.label() == Some(RENAME));
                 assert_eq!(renames.count(), 1, "{loaded}");
-                assert_eq!(shown.last().and_then(Row::label), Some(RENAME));
-                assert!(shown.iter().all(|r| r.label() != Some(DELETE)));
+                let deletes = shown.iter().filter(|r| r.label() == Some(DELETE));
+                assert_eq!(deletes.count(), 1, "{loaded}");
+                let last_two: Vec<_> = shown[shown.len() - 2..].iter().collect();
+                assert_eq!(last_two[0].label(), Some(RENAME));
+                assert_eq!(last_two[1].label(), Some(DELETE));
+                // Greyed together: enabled with a listed preset loaded, a greyed one too (F-2).
+                let listed = ["Low", "Broken"].contains(&loaded);
+                let mut enabled = last_two.iter().map(|r| r.command().is_some());
+                assert!(enabled.all(|e| e == listed), "{loaded}");
             }
         }
-        assert_eq!(RENAME, "Rename");
+        assert_eq!((RENAME, DELETE), ("Rename", "Delete"));
     }
 }

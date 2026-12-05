@@ -137,6 +137,9 @@ pub enum Step {
     SaveFieldEnter(&'static str),
     /// The open preset list's `Rename` chosen: Rename's field opens on the loaded name (E-3).
     ChooseRename,
+    /// The open preset list's `Delete` chosen: the list closes and the delete confirm asks about
+    /// the loaded name under it (E-8).
+    ChooseDelete,
     /// With Rename's field open, this text typed over its text and its Enter refused with this
     /// failure, as the act refuses it (`SauceApp::refuse_rename`; the scenes have no store to
     /// clash with).
@@ -600,6 +603,14 @@ impl Scene {
                     }
                     continue;
                 }
+                Step::ChooseDelete => {
+                    use crate::menus::context::{Command, Event};
+                    if let Some(open) = app.context_menu().current() {
+                        let choose = Event::Choose(open.serial, Command::DeletePreset);
+                        app.update(Message::ContextMenu(choose));
+                    }
+                    continue;
+                }
                 Step::RenameRefused(text, failure) => {
                     use crate::entry::save::Event;
                     app.update(Message::SaveField(Event::Input(text.to_owned())));
@@ -612,7 +623,8 @@ impl Scene {
                     app.update(Message::ContextMenu(Event::Dismiss(open.serial)));
                     let name = app.preset_label().to_owned();
                     let Step::Deleted { files, default } = step else {
-                        app.delete_preset(&name);
+                        // Without a store the act fails: the scene shows its message.
+                        let _failed = app.delete_preset(&name);
                         continue;
                     };
                     app.preset_deleted(&name, crate::preset::store::Follow::NotDefault);
@@ -2176,6 +2188,9 @@ pub fn all() -> Vec<Scene> {
         preset_rename_refused(),
         preset_after_delete(),
         preset_delete_failed(),
+        preset_delete_confirm(),
+        preset_list_edit_rows(),
+        preset_list_edit_greyed(),
         about_view(),
         about_view_small(),
         output_panel_open(),
@@ -2481,6 +2496,54 @@ pub fn preset_delete_failed() -> Scene {
         default: Some("Lead vocal air"),
     };
     preset_scene("preset-delete-failed", vec![list, Step::Delete])
+}
+
+/// Scene `preset-delete-confirm` (board `e3-confirm`, E-6 – E-8): `Drum bus` loaded, the preset
+/// list's `Delete` chosen: the list closed, the block asking `Delete the preset “Drum bus”?`
+/// under the name at (488, 26), `Cancel` engaged, neither button pointed at. The mouse outside.
+#[must_use]
+pub fn preset_delete_confirm() -> Scene {
+    let list = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: Some("Lead vocal air"),
+    };
+    preset_scene("preset-delete-confirm", vec![list, Step::ChooseDelete])
+}
+
+/// The preset list's row index of `Delete` over [`PRESET_TAG_FILES`]: `Flat`, a separator, the
+/// eight saved presets, a separator, `Save`, `Save as`, `Set as default`, `Rename`, `Delete`.
+const TAG_FILES_DELETE_ROW: usize = 2 + PRESET_TAG_FILES.len() + 1 + 4;
+
+/// Scene `preset-list-edit-rows` (board `e1-rows`, E-1): `Drum bus` loaded, the marker naming
+/// `Lead vocal air`, the list open with `Rename` and `Delete` enabled, the pointer on `Delete`
+/// (pointed at).
+#[must_use]
+pub fn preset_list_edit_rows() -> Scene {
+    let step = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: Some("Lead vocal air"),
+    };
+    let mut scene = preset_list_scene("preset-list-edit-rows", step);
+    scene.state.cursor = Some(preset_row_centre(&PRESET_TAG_FILES, TAG_FILES_DELETE_ROW));
+    scene
+}
+
+/// Scene `preset-list-edit-greyed` (board `e1-rows-greyed`, E-2): `Flat` loaded (checked), the
+/// marker naming `Lead vocal air`, the list open with `Rename` and `Delete` greyed, the pointer
+/// on the greyed `Rename` (no fill).
+#[must_use]
+pub fn preset_list_edit_greyed() -> Scene {
+    let step = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: crate::preset::BUILT_IN,
+        default: Some("Lead vocal air"),
+    };
+    let mut scene = preset_list_scene("preset-list-edit-greyed", step);
+    let rename = TAG_FILES_DELETE_ROW - 1;
+    scene.state.cursor = Some(preset_row_centre(&PRESET_TAG_FILES, rename));
+    scene
 }
 
 /// Where `ld-button-pressed` holds its press: the light / dark button's centre column, row 12
