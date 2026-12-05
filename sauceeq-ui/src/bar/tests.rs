@@ -129,15 +129,20 @@ const _: () = assert!(OUTPUT_GAIN_FLOOR_DB == -100.0);
 // starts no drag: its moves pass on and step nothing, its release is captured and ends nothing. A
 // drag whose release was lost gives the reset, not its end (the app ends it first). Ctrl on
 // Bypass or in the bar band: no reset. Ctrl on "100%" is Depth's reset (P4c, `depth_drag` below).
-// The texts show the values. INFERRED:
-// the sign on non-zero values and "-INF dB" are unmeasured.
+// The texts show the values: the gain with one decimal below 10 dB in magnitude, an integer
+// from 10 dB.
 #[test]
 fn output_texts_show_the_values() {
     let gains = [
         (0.0, "0.0 dB"),
         (-3.0, "-3.0 dB"),
         (3.0, "+3.0 dB"),
-        (36.0, "+36.0 dB"),
+        (-9.72, "-9.7 dB"),
+        (9.96, "+10.0 dB"),
+        (10.0, "+10 dB"),
+        (-10.08, "-10 dB"),
+        (-21.6, "-22 dB"),
+        (36.0, "+36 dB"),
         (f64::NEG_INFINITY, "-INF dB"),
         (-100.0, "-INF dB"),
         (-0.04, "0.0 dB"),

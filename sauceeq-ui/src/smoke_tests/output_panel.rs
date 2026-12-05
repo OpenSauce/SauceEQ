@@ -1156,6 +1156,9 @@ fn output_knob_label_and_value_texts() {
         (0.0, "0.0 dB"),
         (-0.04, "0.0 dB"),
         (-9.72, "-9.7 dB"),
+        (-10.08, "-10 dB"),
+        (-21.6, "-22 dB"),
+        (36.0, "+36 dB"),
         (f64::NEG_INFINITY, "-INF dB"),
         (-100.0, "-INF dB"),
     ] {

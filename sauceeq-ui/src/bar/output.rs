@@ -200,13 +200,17 @@ pub fn gain_scale_text(scale: f64) -> String {
     format!("{}%", (scale * 100.0).round())
 }
 
-/// "0.0 dB": the output gain with one decimal, a sign on non-zero values ("+3.0 dB",
-/// "-3.0 dB") and "-INF dB" at −∞ (at or below [`OUTPUT_GAIN_FLOOR_DB`]).
-// INFERRED: the sign on non-zero values and the "-INF dB" text are unmeasured.
+/// "0.0 dB": the output gain, signed on non-zero values, with one decimal while its magnitude
+/// is below 10 dB ("+3.0 dB", "-9.7 dB") and as an integer from 10 dB ("-10 dB", "+36 dB");
+/// "-INF dB" at −∞ (at or below [`OUTPUT_GAIN_FLOOR_DB`]). The bar and the output knob's
+/// value line share it.
 #[must_use]
 pub fn output_gain_text(db: f64) -> String {
     if db <= OUTPUT_GAIN_FLOOR_DB {
         return "-INF dB".to_owned();
+    }
+    if db.abs() >= 10.0 {
+        return format!("{:+} dB", db.round());
     }
     let tenths = (db * 10.0).round();
     if tenths == 0.0 {
