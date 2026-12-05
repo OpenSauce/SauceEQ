@@ -457,6 +457,17 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Whether `a` and `b` hold the same bytes; `false` when either cannot be read. Where std has
+/// no file identity (not Unix) it stands for "`old` is still the file `new` names" in the
+/// move's rollback: removing `new` then loses nothing, whichever file `old` is by now.
+#[cfg(any(not(unix), test))]
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// What stands at `to`, looked up after a failed `hard_link(from, to)`.
 fn target_of(from: &Path, to: &Path, same_preset: bool) -> Target {
     match std::fs::symlink_metadata(to) {
@@ -533,7 +544,7 @@ pub(super) fn move_no_replace_with(
     #[cfg(unix)]
     let still_there = || same_file(from, to);
     #[cfg(not(unix))]
-    let still_there = || std::fs::symlink_metadata(from).is_ok();
+    let still_there = || same_bytes(from, to);
     match after_link(&removed, still_there) {
         AfterLink::Moved => Ok(()),
         AfterLink::RollBack => {
@@ -1134,8 +1145,24 @@ mod name_rule_tests {
 mod move_tests {
     //! [`move_no_replace_with`]'s rollback guard (PE-1 review C1).
 
-    use super::{PresetError, RenameError, move_no_replace_with};
+    use super::{PresetError, RenameError, move_no_replace_with, same_bytes};
     use crate::preset::tests::TempStore;
+
+    /// The rollback's guard where there is no file identity: equal bytes only, and never when
+    /// a file cannot be read.
+    #[test]
+    fn same_bytes_is_true_only_for_two_readable_files_with_equal_bytes() {
+        let t = TempStore::new("move-same-bytes");
+        let a = t.put("a.json", "drum bytes");
+        let b = t.put("b.json", "drum bytes");
+        let c = t.put("c.json", "other bytes");
+        let missing = t.store.dir().join("missing.json");
+        assert!(same_bytes(&a, &b));
+        assert!(same_bytes(&a, &a));
+        assert!(!same_bytes(&a, &c));
+        assert!(!same_bytes(&a, &missing));
+        assert!(!same_bytes(&missing, &missing));
+    }
 
     /// The remove step replaces `old` with another file and then fails: `old` is no longer the
     /// file `new` names, so the rollback must not run — `new` keeps the original bytes, `old`
