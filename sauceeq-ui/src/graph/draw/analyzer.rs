@@ -24,21 +24,55 @@
 //!   shoulder; under the window on the product. Only columns at or below the
 //!   canvas bottom split the curve into runs. Measured at the 90 dB range; the same rule at 60
 //!   and 120 dB is **UNVERIFIED** (scenes `analyzer-range-60/120`).
-//! - **Look** (with the Two-tone style): the pre
+//! - **Look** (in the Two-tone style, the default): the pre
 //!   line [`theme::ANALYZER_PRE_LINE_PX`] wide, the post line [`theme::ANALYZER_POST_LINE_PX`]
 //!   over it, round joins, opaque, no fade; S1 as three flat opaque layers under the grid — the
 //!   pre area (cut fill), the post area (post fill), the added region (added fill, post > pre) —
 //!   so what the EQ took away reads amber and what it added a brighter blue ([`build`]). The
 //!   areas close at the plot's bottom edge and every shape is built inside the plot rectangle by
 //!   geometry ([`Part`] gives the two backdrop layers).
+//! - **Styles** ([`AnalyzerStyle`]): Grey draws the post area, the pre line through it and the
+//!   post line, flat, no pre area; Prism and Heat draw the same shapes, each in one linear gradient
+//!   of seven stops ([`gradient`]); Two-tone the three regions above.
 
-use iced::widget::canvas::{Frame, LineCap, LineJoin, Path, Stroke, Style};
+use iced::widget::canvas::{Fill, Frame, LineCap, LineJoin, Path, Stroke, Style};
 use iced::{Color, Point, Rectangle};
 use sauceeq_dsp::analyzer::DB_FLOOR;
 
 use crate::graph::draw::scales;
 use crate::graph::layout::{Layout, PIXEL_CENTRE};
 use crate::theme::{self, Palette};
+
+#[path = "analyzer/gradient.rs"]
+pub(crate) mod gradient;
+pub use gradient::Paints;
+
+/// The spectrum's colour style: what the traces and their areas are drawn in. Every style
+/// keeps the spectrum's form, extent and layer places; nothing sets it but a scene's settings
+/// until the style's selector is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnalyzerStyle {
+    /// A grey post area and post line, a grey pre line, no pre area.
+    Grey,
+    /// Pre amber, post blue, and each region its own flat fill (the default).
+    #[default]
+    TwoTone,
+    /// Coloured by frequency: seven stops along x on the frequency map.
+    Prism,
+    /// Coloured by level: seven stops along y on the analyzer's map at the chosen range.
+    Heat,
+}
+
+impl AnalyzerStyle {
+    /// Every style, in the selector's order.
+    pub const ALL: [Self; 4] = [Self::Grey, Self::TwoTone, Self::Prism, Self::Heat];
+
+    /// Whether the style draws the three regions (pre area, post area, added region); the others
+    /// draw the post area alone, read by their lines.
+    fn regions(self) -> bool {
+        self == Self::TwoTone
+    }
+}
 
 /// Tilt offset in dB at `hz`: `tilt · log2(hz / 1 kHz)` (0 at the 1 kHz pivot).
 #[must_use]
@@ -228,6 +262,22 @@ pub(crate) enum Shape {
 }
 
 impl Shape {
+    /// Number of shapes.
+    pub(crate) const COUNT: usize = 5;
+    /// Every shape, in drawing order ([`Self::index`]'s order).
+    pub(crate) const ALL: [Self; Self::COUNT] = [
+        Self::PreArea,
+        Self::PostArea,
+        Self::Added,
+        Self::PreLine,
+        Self::PostLine,
+    ];
+
+    /// The shape's place in [`Self::ALL`].
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+
     /// The shape's colour in `p` (Two-tone's tokens).
     pub(crate) fn colour(self, p: &Palette) -> Color {
         match self {
@@ -441,7 +491,19 @@ fn knock_out(
     flush(buf);
 }
 
-/// Builds every shape of `part` (Two-tone) and hands each to `emit`
+/// [`build_in`] in Two-tone, the default style (the tests' shapes).
+#[cfg(test)]
+pub(crate) fn build(
+    layout: &Layout,
+    spectra: &Spectra<'_>,
+    columns: &mut Columns,
+    part: Part,
+    emit: &mut dyn FnMut(Shape, &[Point]),
+) {
+    build_in(AnalyzerStyle::TwoTone, layout, spectra, columns, part, emit);
+}
+
+/// Builds every shape of `part` in `style` and hands each to `emit`
 /// in drawing order: a closed polygon for an area, an open polyline for a line, each inside the
 /// plot rectangle. `columns` is the layer's scratch; the bins go through [`Columns::fill`] and
 /// [`Columns::tilt`] (the function's levels), and a column is drawn when it lies above the
@@ -450,18 +512,21 @@ fn knock_out(
 /// - [`Part::Areas`] — S1 as three opaque layers: [`Shape::PreArea`] over each pre run,
 ///   [`Shape::PostArea`] over each post run, then [`Shape::Added`] over each run of columns
 ///   where post > pre ([`added`]). Form Pre draws the pre area, Post the post area, Pre+Post
-///   all three.
+///   all three. The styles but Two-tone draw [`Shape::PostArea`] alone (no pre area, no added
+///   region).
 /// - [`Part::Lines`] — [`Shape::PreLine`], then [`Shape::PostLine`] over it; each run's line is
 ///   cut to y top + w/2 … H − w/2 (w its stroke width), so the stroke stays inside the plot,
 ///   and broken at each shown frequency label's knock-out box ([`knock_out`]).
 ///   S1 is drawn inside the boxes as elsewhere.
-pub(crate) fn build(
+pub(crate) fn build_in(
+    style: AnalyzerStyle,
     layout: &Layout,
     spectra: &Spectra<'_>,
     columns: &mut Columns,
     part: Part,
     emit: &mut dyn FnMut(Shape, &[Point]),
 ) {
+    let regions = style.regions();
     let bottom_db = layout.analyzer_bottom_db() as f32;
     let bounds = Bounds::of(layout);
     let band = (bounds.top, bounds.bottom);
@@ -473,7 +538,7 @@ pub(crate) fn build(
     match part {
         Part::Areas => {
             columns.pre.clear();
-            if let Some(pre) = spectra.pre {
+            if let Some(pre) = spectra.pre.filter(|_| regions) {
                 prepare(columns, pre);
                 std::mem::swap(&mut columns.db, &mut columns.pre);
             }
@@ -497,7 +562,7 @@ pub(crate) fn build(
             };
             area(Shape::PreArea, &columns.pre);
             area(Shape::PostArea, &columns.db);
-            if spectra.pre.is_some() && spectra.post.is_some() {
+            if regions && spectra.pre.is_some() && spectra.post.is_some() {
                 added(
                     layout,
                     bounds,
@@ -587,30 +652,32 @@ fn added(
     }
 }
 
-/// Draws `part` of `spectra` into `frame` ([`build`]): each area filled flat in its Two-tone
-/// colour, each line stroked at its width with round joins, all opaque, no fade.
-/// Each part is a layer whose cache is cleared only when the spectra change, so its paths are
-/// built once per spectrum update. `bypassed`: the plug-in is bypassed while the spectrum is still
-/// drawn through the analyzer's stages (what is drawn and when stays the function's) — the bypassed
-/// look: S1 as **one** area at `--op-dim` ([`theme::DIM`], both modes) over the ground
-/// ([`one_area`]), and each line, S2 and S3, at its own α × `--op-dim` over what lies under it.
+/// Draws `part` of `spectra` into `frame` in `style` ([`build_in`]): each area filled in its
+/// paint, each line stroked at its width with round joins, all opaque, no fade — flat colours in
+/// Grey and Two-tone, one gradient per shape in Prism and Heat, kept in `paints` across updates
+/// ([`Paints::sync`]). Each part is a layer whose cache is cleared only when the spectra or the
+/// style change, so its paths are built once per spectrum update. `bypassed`: the plug-in is
+/// bypassed while the spectrum is still drawn through the analyzer's stages (what is drawn and
+/// when stays the function's) — the bypassed look: S1 as **one** area at `--op-dim`
+/// ([`theme::DIM`], both modes) over the ground ([`one_area`], per gradient stop too), and each
+/// line, S2 and S3, at its own α × `--op-dim` over what lies under it.
 pub fn draw(
     frame: &mut Frame,
     layout: &Layout,
     spectra: &Spectra<'_>,
-    columns: &mut Columns,
-    (part, bypassed): (Part, bool),
+    (columns, paints): (&mut Columns, &mut Paints),
+    (part, style, bypassed): (Part, AnalyzerStyle, bool),
 ) {
     paint(
         frame,
         theme::palette(),
         layout,
-        (spectra, columns),
-        (part, bypassed),
+        (spectra, columns, paints),
+        (part, style, bypassed),
     );
 }
 
-/// [`draw`] in the colours of `p`, the plug-in not bypassed (the tests' palettes).
+/// [`draw`] in the colours of `p`, in Two-tone, the plug-in not bypassed (the tests' palettes).
 #[cfg(all(test, feature = "render"))]
 pub(crate) fn draw_with(
     frame: &mut Frame,
@@ -620,7 +687,15 @@ pub(crate) fn draw_with(
     columns: &mut Columns,
     part: Part,
 ) {
-    paint(frame, p, layout, (spectra, columns), (part, false));
+    let mut paints = Paints::default();
+    let style = AnalyzerStyle::TwoTone;
+    paint(
+        frame,
+        p,
+        layout,
+        (spectra, columns, &mut paints),
+        (part, style, false),
+    );
 }
 
 /// The colour an S1 shape of colour `c` is filled in while the plug-in is bypassed (S1
@@ -633,7 +708,9 @@ pub(crate) fn draw_with(
 /// ground fixed, so S1's three overlapping shapes drawn in their mapped colours, in the same
 /// order, give at every pixel — inside one shape, where they overlap, at their antialiased
 /// edges — `DIM · (S1 over the ground) + (1 − DIM) · ground`: S1 composited as one area. Both
-/// renderers blend sRGB-coded channels (`web-colors`), the space of this mix.
+/// renderers blend sRGB-coded channels (`web-colors`), the space of this mix. A gradient's
+/// stops go through it one by one: the renderers mix stops in the same space, and the map is
+/// affine, so the mapped stops' ramp is the mapped ramp.
 fn one_area(c: Color, ground: Color) -> Color {
     let mix = |v: f32, g: f32| theme::DIM * v + (1.0 - theme::DIM) * g;
     Color {
@@ -644,53 +721,52 @@ fn one_area(c: Color, ground: Color) -> Color {
     }
 }
 
-/// [`draw_with`]; while `bypassed`, S1's shapes in [`one_area`]'s colours and each line at its α
-/// × [`theme::DIM`] (not bypassed: every colour as `p` gives it, bit for bit).
+/// [`draw`] in `p`: each shape in its paint of `style` ([`gradient::Set::of`]; while
+/// `bypassed`, S1's in [`one_area`]'s colours and each line at its α × [`theme::DIM`] — not
+/// bypassed, every colour as `p` gives it, bit for bit).
 fn paint(
     frame: &mut Frame,
     p: &Palette,
     layout: &Layout,
-    (spectra, columns): (&Spectra<'_>, &mut Columns),
-    (part, bypassed): (Part, bool),
+    (spectra, columns, paints): (&Spectra<'_>, &mut Columns, &mut Paints),
+    (part, style, bypassed): (Part, AnalyzerStyle, bool),
 ) {
-    let colour = |shape: Shape| {
-        let c = shape.colour(p);
-        match (bypassed, shape.width()) {
-            (false, _) => c,
-            (true, None) => one_area(c, p.display_bg_mid),
-            (true, Some(_)) => Color {
-                a: c.a * theme::DIM,
-                ..c
-            },
-        }
-    };
-    build(layout, spectra, columns, part, &mut |shape, points| {
-        let width = shape.width();
-        let path = Path::new(|b| {
-            b.move_to(points[0]);
-            for &p in &points[1..] {
-                b.line_to(p);
-            }
+    let set = paints.sync(style, p, layout);
+    build_in(
+        style,
+        layout,
+        spectra,
+        columns,
+        part,
+        &mut |shape, points| {
+            let width = shape.width();
+            let path = Path::new(|b| {
+                b.move_to(points[0]);
+                for &p in &points[1..] {
+                    b.line_to(p);
+                }
+                if width.is_none() {
+                    b.close();
+                }
+            });
+            let style = set.of(shape, bypassed);
             if width.is_none() {
-                b.close();
+                let fill = Fill {
+                    style,
+                    ..Fill::default()
+                };
+                frame.fill(&path, fill);
+            } else {
+                frame.stroke(&path, stroke_of(shape, style));
             }
-        });
-        if width.is_none() {
-            frame.fill(&path, colour(shape));
-        } else {
-            let stroke = Stroke {
-                style: Style::Solid(colour(shape)),
-                ..stroke_of(shape, p)
-            };
-            frame.stroke(&path, stroke);
-        }
-    });
+        },
+    );
 }
 
-/// A line's stroke in `p`: its colour and width, butt caps, round joins.
-pub(crate) fn stroke_of(shape: Shape, p: &Palette) -> Stroke<'static> {
+/// A line's stroke in `style`: its width, butt caps, round joins.
+pub(crate) fn stroke_of(shape: Shape, style: Style) -> Stroke<'static> {
     Stroke {
-        style: Style::Solid(shape.colour(p)),
+        style,
         width: shape.width().unwrap_or(0.0),
         line_cap: LineCap::Butt,
         line_join: LineJoin::Round,
@@ -711,3 +787,7 @@ mod product_tests;
 #[cfg(all(test, feature = "render"))]
 #[path = "analyzer/bypass_tests.rs"]
 mod one_area_tests;
+
+#[cfg(test)]
+#[path = "analyzer/style_tests.rs"]
+mod style_tests;

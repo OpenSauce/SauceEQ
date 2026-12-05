@@ -183,31 +183,70 @@ pub fn on_key<K>(key: EntryKey, shift: bool, field: K, text: &str) -> Option<Ent
     }
 }
 
+/// The modifiers held with a key press, as [`drops_chord`] reads them. The caller reads
+/// the four flags from iced's `Modifiers`, so this module stays platform-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Chord {
+    /// Ctrl, on every platform.
+    pub control: bool,
+    /// The platform's command modifier (iced's `Modifiers::command`: Ctrl, or Cmd on macOS).
+    pub command: bool,
+    /// Alt (Option on macOS).
+    pub alt: bool,
+    /// Super (Cmd on macOS).
+    pub logo: bool,
+}
+
 /// Whether the open field drops a key press that carries a character while
 /// Ctrl (`control`, on every platform), the platform's command modifier
-/// (`command`: Ctrl, or Cmd on macOS; iced's `Modifiers::command`), Alt or
-/// Super (`logo`) is held: it types nothing and goes nowhere else. `latin` is
-/// the key's Latin letter (iced's `Key::to_latin`). iced's `text_input` acts
-/// on command+A (select all), command+C, command+X and command+V (paste, not
-/// with Alt) itself, so those go to it; every other chord would insert its
-/// character, because baseview gives a key press its character as text even
-/// with Ctrl held (`iced_baseview` `shell/conversion.rs`): Ctrl+Z would type
-/// "z". On macOS Ctrl is not the command modifier, so every Ctrl chord there
-/// is dropped, Ctrl+A too (`text_input` would type its "a"). Shift alone is no
-/// chord ("#" and "%" need it on some layouts).
+/// (`command`), Alt or Super (`logo`) is held ([`Chord`]): it types nothing and
+/// goes nowhere else. `latin` is the key's Latin letter (iced's
+/// `Key::to_latin`), `text` the press's text, `macos` whether the plug-in runs
+/// on macOS (the caller passes `cfg!(target_os = "macos")`). iced's
+/// `text_input` acts on command+A (select all), command+C, command+X and
+/// command+V (paste, not with Alt) itself, so those go to it; every other chord
+/// would insert its character, because baseview gives a key press its character
+/// as text even with Ctrl held (`iced_baseview` `shell/conversion.rs`): Ctrl+Z
+/// would type "z". On macOS Ctrl is not the command modifier, so every Ctrl
+/// chord there is dropped, Ctrl+A too (`text_input` would type its "a"). Shift
+/// alone is no chord ("#" and "%" need it on some layouts).
+///
+/// On macOS, Option without Ctrl and without Cmd is no chord either: Option is
+/// the layer that types characters there ("@" is Option+L and "€" Option+E on a
+/// German layout, issue #15), as in any macOS text field; Shift does not matter
+/// (Option+Shift+7 types a backslash there). One exception stays dropped: a text
+/// of exactly one ASCII letter, baseview's fallback for an Option dead key (see
+/// the body). On Linux and Windows Alt+letter stays dropped.
 // INFERRED: a field with Ctrl+Z, Ctrl+Y or an Alt chord is unmeasured; it types
 // nothing here and undoes nothing (the app's shortcuts are off while a field is open,
 // `SauceApp::keyboard_taken`). Ctrl+Z with "555" typed in the trial's FREQ field would show it.
+// INFERRED: the macOS Option rule is read from baseview's source (the character of an
+// Option press comes as text), not run on a Mac; Option+L / Option+E typing "@" / "€" on a
+// German layout in a Mac hands-on would confirm it (issue #15).
 #[must_use]
-pub fn drops_chord(
-    control: bool,
-    command: bool,
-    alt: bool,
-    logo: bool,
-    latin: Option<char>,
-) -> bool {
+pub fn drops_chord(chord: Chord, latin: Option<char>, text: &str, macos: bool) -> bool {
+    let Chord {
+        control,
+        command,
+        alt,
+        logo,
+    } = chord;
     if !(control || command || alt || logo) {
         return false;
+    }
+    if macos && alt && !control && !command && !logo {
+        // UNVERIFIED (Apple's `NSEvent` docs and baseview's `macos/keyboard.rs`, not run
+        // on a Mac): for an Option dead key (US Option+E / I / U / N, German Option+N / U)
+        // `characters` is empty and baseview falls back to `charactersIgnoringModifiers`,
+        // so the press arrives as its bare letter ("e"). No known Option layer types a
+        // bare ASCII letter, so that text is dropped. Read from `text`, never `latin`: "€"
+        // has the latin 'e' of its key. A Mac hands-on would confirm it: Option+N, then N
+        // types nothing, then "n" (or "ñ").
+        let mut chars = text.chars();
+        return matches!(
+            (chars.next(), chars.next()),
+            (Some(c), None) if c.is_ascii_alphabetic()
+        );
     }
     let text_input_acts = command
         && match latin {
@@ -958,37 +997,83 @@ mod tests {
     /// The chord rule: with Ctrl, the command modifier, Alt or Super a character goes to
     /// `text_input` only where it acts on it itself (command+A / C / X, command+V without
     /// Alt); Shift alone or no modifier types. Ctrl that is not the command modifier (macOS)
-    /// passes nothing, Ctrl+A included.
+    /// passes nothing, Ctrl+A included. On macOS, Option without Ctrl / Cmd types its
+    /// character (issue #15: German Option+L "@", Option+E "€") unless the text is one
+    /// ASCII letter (baseview's dead-key fallback). `latin` is what iced's `to_latin`
+    /// returns for the press: the character itself below U+0370, else the letter of
+    /// its physical key ("€" on KeyE: 'e'; "√" on KeyV: 'v').
     #[test]
     fn chords_the_field_drops() {
+        const MAC: bool = true;
+        const OTHER: bool = false;
+        // Option+Space on macOS: a no-break space.
+        const NBSP: char = '\u{a0}';
         let table = [
-            // (control, command, alt, logo, latin, dropped)
-            (false, false, false, false, Some('z'), false),
-            (true, true, false, false, Some('z'), true),
-            (true, true, false, false, Some('y'), true),
-            (true, true, false, false, Some('a'), false),
-            (true, true, false, false, Some('c'), false),
-            (true, true, false, false, Some('x'), false),
-            (true, true, false, false, Some('v'), false),
-            (true, true, true, false, Some('v'), true),
-            (true, true, true, false, Some('a'), false),
-            (false, false, true, false, Some('a'), true),
-            (false, false, false, true, Some('a'), true),
-            (true, true, false, false, None, true),
-            (false, false, true, false, None, true),
-            // macOS: Ctrl alone is not the command modifier; Cmd (Super) is.
-            (true, false, false, false, Some('z'), true),
-            (true, false, false, false, Some('a'), true),
-            (true, false, false, false, Some('v'), true),
-            (false, true, false, true, Some('z'), true),
-            (false, true, false, true, Some('a'), false),
-            (false, true, false, true, Some('v'), false),
+            // (control, command, alt, logo, latin, text, macos, dropped)
+            (false, false, false, false, Some('z'), "z", OTHER, false),
+            (true, true, false, false, Some('z'), "z", OTHER, true),
+            (true, true, false, false, Some('y'), "y", OTHER, true),
+            (true, true, false, false, Some('a'), "a", OTHER, false),
+            (true, true, false, false, Some('c'), "c", OTHER, false),
+            (true, true, false, false, Some('x'), "x", OTHER, false),
+            (true, true, false, false, Some('v'), "v", OTHER, false),
+            (true, true, true, false, Some('v'), "v", OTHER, true),
+            (true, true, true, false, Some('a'), "a", OTHER, false),
+            (false, false, true, false, Some('a'), "a", OTHER, true),
+            (false, false, false, true, Some('a'), "a", OTHER, true),
+            (true, true, false, false, None, "ж", OTHER, true),
+            (false, false, true, false, None, "ж", OTHER, true),
+            // macOS modifiers: Ctrl alone is not the command modifier; Cmd (Super) is.
+            (true, false, false, false, Some('z'), "z", OTHER, true),
+            (true, false, false, false, Some('a'), "a", OTHER, true),
+            (true, false, false, false, Some('v'), "v", OTHER, true),
+            (false, true, false, true, Some('z'), "z", OTHER, true),
+            (false, true, false, true, Some('a'), "a", OTHER, false),
+            (false, true, false, true, Some('v'), "v", OTHER, false),
+            // macOS, Option alone types (German Option+L, Option+E, Option+5,
+            // Option+Shift+7; US Option+G; Option+Space).
+            (false, false, true, false, Some('@'), "@", MAC, false),
+            (false, false, true, false, Some('e'), "€", MAC, false),
+            (false, false, true, false, Some('['), "[", MAC, false),
+            (false, false, true, false, Some('\\'), "\\", MAC, false),
+            (false, false, true, false, Some('©'), "©", MAC, false),
+            (false, false, true, false, Some(NBSP), "\u{a0}", MAC, false),
+            // A one-letter text outside ASCII types (US Option+A "å"): the guard is ASCII only.
+            (false, false, true, false, Some('å'), "å", MAC, false),
+            // macOS, dropped: the dead-key fallback ("e", with Shift "E"), Cmd+Option+V,
+            // Ctrl+Option+L, Ctrl+A.
+            (false, false, true, false, Some('e'), "e", MAC, true),
+            (false, false, true, false, Some('E'), "E", MAC, true),
+            (false, true, true, true, Some('v'), "√", MAC, true),
+            (true, false, true, false, Some('@'), "@", MAC, true),
+            (true, false, false, false, Some('a'), "a", MAC, true),
+            // macOS, to `text_input`: Cmd+A / C / X / V.
+            (false, true, false, true, Some('a'), "a", MAC, false),
+            (false, true, false, true, Some('c'), "c", MAC, false),
+            (false, true, false, true, Some('x'), "x", MAC, false),
+            (false, true, false, true, Some('v'), "v", MAC, false),
+            // The Option rows on Linux / Windows (Alt): dropped, as before.
+            (false, false, true, false, Some('@'), "@", OTHER, true),
+            (false, false, true, false, Some('e'), "€", OTHER, true),
+            (false, false, true, false, Some('['), "[", OTHER, true),
+            (false, false, true, false, Some('\\'), "\\", OTHER, true),
+            (false, false, true, false, Some('©'), "©", OTHER, true),
+            (false, false, true, false, Some(NBSP), "\u{a0}", OTHER, true),
+            (false, false, true, false, Some('e'), "e", OTHER, true),
+            (false, false, true, false, Some('E'), "E", OTHER, true),
+            (false, false, true, false, Some('å'), "å", OTHER, true),
         ];
-        for (control, command, alt, logo, latin, want) in table {
+        for (control, command, alt, logo, latin, text, macos, want) in table {
+            let chord = Chord {
+                control,
+                command,
+                alt,
+                logo,
+            };
             assert_eq!(
-                drops_chord(control, command, alt, logo, latin),
+                drops_chord(chord, latin, text, macos),
                 want,
-                "{control} {command} {alt} {logo} {latin:?}"
+                "{chord:?} {latin:?} {text:?} macos={macos}"
             );
         }
     }

@@ -591,6 +591,35 @@ impl UndoStack {
         }
     }
 
+    /// The preset `old` was renamed `new` (no undo state; answers 2, review N4): every name the
+    /// history keeps equal to `old` ignoring case ([`same_preset`]) — a load's name before and
+    /// loaded name, in the undo and the redo history and in the redo history a retraction would
+    /// bring back (`cleared`) — becomes `new`, so no Undo, Redo or retraction shows the old name
+    /// (whose file is gone, and which a `Save` would re-create). The marks are positions and
+    /// stay: a dimmed name stays dimmed.
+    pub fn renamed(&mut self, old: &str, new: &str) {
+        let cleared = self.cleared.iter_mut().flat_map(|c| c.future.iter_mut());
+        let entries = self.past.iter_mut().chain(&mut self.future).chain(cleared);
+        for change in entries.filter_map(|e| e.name.as_mut()) {
+            if same_preset(&change.after, old) {
+                new.clone_into(&mut change.after);
+            }
+            if let Some(before) = change.before.as_mut().filter(|b| same_preset(b, old)) {
+                new.clone_into(before);
+            }
+        }
+    }
+
+    /// The preset `name`'s file was deleted (no undo state; answers 2, approach §2.2 "Delete"):
+    /// no state the history holds is its file any more — the preset's position and every mark
+    /// the history keeps for `name` (equal ignoring case, [`same_preset`]) become none
+    /// ([`UndoStack::mark_file`]), so the name dims now and an Undo / Redo bringing it back
+    /// shows it dimmed. Marks of other names stay; the names themselves stay (a `Save` writes
+    /// the file back, P-21).
+    pub fn deleted(&mut self, name: &str) {
+        self.mark_file(name, None);
+    }
+
     /// A session restored by the host: every mark the history keeps is forgotten (the state is
     /// no longer one the history built, so no position is known to hold any preset's file).
     /// Undo or Redo of a load then shows its name dimmed. The stack's own position is the
@@ -1624,5 +1653,30 @@ mod tests {
             app.update(step);
             assert_eq!(tone(&app), (label.to_owned(), dimmed, holds), "step {n}");
         }
+    }
+
+    /// Review N4: a rename rewrites the names in the redo history a retraction brings back
+    /// (`Cleared::future`), case-blind, and in the undo history; marks stay. Load `Drum bus`,
+    /// load `Kick` (its name before spelled `DRUM BUS`), Undo, a change (it clears the redo
+    /// branch), rename `Drum bus` → `Drum room`, the change taken back: the `Kick` load's name
+    /// before and the first load's name are `Drum room`.
+    #[test]
+    fn retract_after_rename_shows_the_new_name() {
+        let mut u = UndoStack::default();
+        u.push(entry((false, 0.0), (false, 3.0)));
+        u.mark_load(None, "Drum bus");
+        u.push(entry((false, 3.0), (false, 5.0)));
+        u.mark_load(Some("DRUM BUS".to_owned()), "Kick");
+        assert!(u.undo().is_some());
+        u.push(entry((false, 3.0), (true, 3.0)));
+        assert!(!u.can_redo(), "the push cleared the `Kick` load");
+        u.renamed("Drum bus", "Drum room");
+        assert!(u.retract_last(), "taken back");
+        let kick = u.future.last().and_then(|e| e.name.clone()).expect("Kick");
+        assert_eq!(kick.before.as_deref(), Some("Drum room"));
+        assert_eq!((kick.after.as_str(), kick.mark_before), ("Kick", Some(1)));
+        let first = u.past.last().and_then(|e| e.name.clone()).expect("load");
+        assert_eq!((first.before, first.after.as_str()), (None, "Drum room"));
+        assert_eq!(first.mark_after, Some(1), "marks are positions: kept");
     }
 }

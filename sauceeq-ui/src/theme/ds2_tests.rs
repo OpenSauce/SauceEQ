@@ -659,13 +659,35 @@ fn dot_rows_over_the_areas() {
     );
 }
 
-/// The token map's Two-tone rows: its five tokens → their palette fields, both modes,
-/// bit for bit (the analyzer styles' "Tokens"), and the dark palette's constants (the `pin_table!`
-/// rows) hold the dark column.
+/// The token map's style rows: Two-tone's five tokens and Grey's three → their palette fields,
+/// both modes, bit for bit (the analyzer styles' "Tokens"), and the dark palette's constants (the
+/// `pin_table!` rows) hold the dark column; Prism's and Heat's 21 colours each, stop by stop, and
+/// their frequencies and levels ([`tokens_gradient_style_constants`]).
 #[test]
 fn tokens_style_constants() {
     type Field = fn(&Palette) -> Color;
-    let rows: [(&str, Field, Color, u32, u32); 5] = [
+    let rows: [(&str, Field, Color, u32, u32); 8] = [
+        (
+            "--c-anlz-pre-line",
+            |p| p.analyzer_pre_line,
+            ANALYZER_PRE_LINE,
+            0x686868,
+            0x8B819C,
+        ),
+        (
+            "--c-anlz-post-line",
+            |p| p.analyzer_post_line,
+            ANALYZER_POST_LINE,
+            0x949494,
+            0x6F6482,
+        ),
+        (
+            "--c-anlz-post-fill",
+            |p| p.analyzer_fill,
+            ANALYZER_FILL,
+            0x131313,
+            0xF3F0F7,
+        ),
         (
             "--c-anlz-twotone-pre-line",
             |p| p.analyzer_twotone_pre_line,
@@ -707,6 +729,115 @@ fn tokens_style_constants() {
         assert_eq!(bits(field(&LIGHT)), bits(hex(light)), "{token} light");
         assert_eq!(bits(constant), bits(hex(dark)), "{token}'s constant");
     }
+    tokens_gradient_style_constants();
+}
+
+/// Prism's and Heat's rows of the token map (part of [`tokens_style_constants`]): each role's
+/// seven stops (`-1` … `-7`, low → high frequency, 0 dB → −90 dB) → its palette field, both modes,
+/// the dark palette's constant holding the dark column; `--f-anlz-prism-*` and `--db-anlz-heat-*`
+/// → their constants.
+fn tokens_gradient_style_constants() {
+    type Field = fn(&Palette) -> [Color; 7];
+    // (token, field, constant, dark column, light column).
+    type Row = (&'static str, Field, [Color; 7], [u32; 7], [u32; 7]);
+    let rows: [Row; 6] = [
+        (
+            "--c-anlz-prism-fill",
+            |p| p.analyzer_prism_fill,
+            ANALYZER_PRISM_FILL,
+            [
+                0x451E1E, 0x412308, 0x322A00, 0x0C3119, 0x003033, 0x112B46, 0x302445,
+            ],
+            [
+                0xFFF0F0, 0xFFF0E6, 0xFAF4D6, 0xDFFBE5, 0xD5FBFD, 0xEBF4FF, 0xF6F2FF,
+            ],
+        ),
+        (
+            "--c-anlz-prism-line",
+            |p| p.analyzer_prism_line,
+            ANALYZER_PRISM_LINE,
+            [
+                0xA77471, 0xA1795C, 0x8B8153, 0x618A6B, 0x4C8B8F, 0x6483A7, 0x897AA5,
+            ],
+            [
+                0x8C6968, 0x876D59, 0x797254, 0x5D7863, 0x51797B, 0x5F748C, 0x776D8A,
+            ],
+        ),
+        (
+            "--c-anlz-prism-pre",
+            |p| p.analyzer_prism_pre,
+            ANALYZER_PRISM_PRE,
+            [
+                0x876F6E, 0x827163, 0x787561, 0x67796B, 0x5F797A, 0x687686, 0x787285,
+            ],
+            [
+                0x9D8583, 0x998779, 0x8F8B76, 0x7C8F80, 0x759091, 0x7E8C9D, 0x8E889C,
+            ],
+        ),
+        (
+            "--c-anlz-heat-fill",
+            |p| p.analyzer_heat_fill,
+            ANALYZER_HEAT_FILL,
+            [
+                0x362800, 0x401E00, 0x45110D, 0x391023, 0x27122A, 0x171327, 0x0B111E,
+            ],
+            [
+                0xFFF2D2, 0xFFF1E8, 0xFFF2F0, 0xFFF5F9, 0xFEF7FF, 0xFBFAFF, 0xFBFCFF,
+            ],
+        ),
+        (
+            "--c-anlz-heat-line",
+            |p| p.analyzer_heat_line,
+            ANALYZER_HEAT_LINE,
+            [
+                0xA18C57, 0xAF815E, 0xB2786F, 0xAA7287, 0x96729C, 0x7B73A4, 0x6273A1,
+            ],
+            [
+                0x7E6D46, 0x8D694F, 0x946660, 0x926777, 0x876B8C, 0x787198, 0x67769B,
+            ],
+        ),
+        (
+            "--c-anlz-heat-pre",
+            |p| p.analyzer_heat_pre,
+            ANALYZER_HEAT_PRE,
+            [
+                0x7C7565, 0x7E7065, 0x7F6B68, 0x79676E, 0x706572, 0x666474, 0x606675,
+            ],
+            [
+                0x908979, 0x97887D, 0x9B8683, 0x99868C, 0x938795, 0x8C899A, 0x848B9B,
+            ],
+        ),
+    ];
+    for (token, field, constant, dark, light) in rows {
+        for k in 0..7 {
+            let n = k + 1;
+            assert_eq!(
+                bits(field(&DARK)[k]),
+                bits(hex(dark[k])),
+                "{token}-{n} dark"
+            );
+            assert_eq!(
+                bits(field(&LIGHT)[k]),
+                bits(hex(light[k])),
+                "{token}-{n} light"
+            );
+            assert_eq!(
+                bits(constant[k]),
+                bits(hex(dark[k])),
+                "{token}-{n}'s constant"
+            );
+        }
+    }
+    assert_eq!(
+        ANALYZER_PRISM_HZ,
+        [20.0, 60.0, 180.0, 550.0, 1700.0, 5000.0, 15000.0],
+        "--f-anlz-prism-1 … -7"
+    );
+    assert_eq!(
+        ANALYZER_HEAT_DB,
+        [0.0, -12.0, -24.0, -36.0, -50.0, -66.0, -90.0],
+        "--db-anlz-heat-1 … -7"
+    );
 }
 
 /// The colours a style lays down in `p`: its areas, its pre line, its post
@@ -1825,9 +1956,9 @@ fn tokens_drawn_widths() {
 /// `--sz-drawer-label-y`, `--sz-vc-*`, `--sz-slider-*`, `--sz-anlz-*` (inside
 /// the drawers); the other `--sz-hint-*` (the help hint's own wrap and column; its block's
 /// radii, insets and badge are the failure message's rows);
-/// `--sz-about-*` (the about box); `--c-anlz-prism-*`, `--c-anlz-heat-*`,
-/// `--f-anlz-prism-*`, `--db-anlz-heat-*`; `--sz-pick-*`, `--sz-pick-off` (the
-/// creation-shape picker's slice); the `--c-anlz-twotone-*` rows are
+/// `--sz-about-*` (the about box); `--sz-pick-*`, `--sz-pick-off` (the
+/// creation-shape picker's slice); the `--c-anlz-twotone-*`, `--c-anlz-prism-*`,
+/// `--c-anlz-heat-*`, `--f-anlz-prism-*` and `--db-anlz-heat-*` rows are
 /// `tokens_style_constants`'. The `--bc-*` roles other than `--bc-bg` and `--bc-ink-dim` hold no
 /// constant of their own (each resolves to a row below).
 #[test]
@@ -2106,6 +2237,11 @@ fn every_token_has_its_constant() {
         "--sz-msg-mark-w" MSG_MARK.0 => 8.0;
         "--sz-msg-mark-h" MSG_MARK.1 => 2.0;
         "--sz-msg-off" MSG_OFF => 4.0;
+        // The delete confirm's (the preset-edit design, "New tokens").
+        "--sz-ask-name-w" ASK_NAME_W => 150.0;
+        "--sz-ask-btn-pad" ASK_BTN_PAD => 8.0;
+        "--sz-ask-gap-text" ASK_GAP_TEXT => 10.0;
+        "--sz-ask-gap" ASK_GAP => 4.0;
         "--sz-item-y" BLOCK_ROWS.0 => 3.0;
         "--sz-item-h" BLOCK_ROWS.1 - BLOCK_ROWS.0 + 1.0 => 19.0;
         "--sz-ld-x" ld.x => 96.0;

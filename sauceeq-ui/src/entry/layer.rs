@@ -14,6 +14,7 @@
 //! - the window losing focus changes nothing: the field stays open with its text (VERIFIED: a
 //!   click outside the plug-in leaves the field open, value unchanged);
 //! - chords: the field drops Ctrl / Cmd / Alt / Super with a character unless `text_input` acts on it
+//!   or, on macOS, it is Option alone, which types its character ("@", "€") but a lone ASCII letter
 //!   (`entry_logic::drops_chord`), and the app's shortcuts are off while a field is open
 //!   (`SauceApp::keyboard_taken`).
 //!

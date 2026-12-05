@@ -59,3 +59,28 @@ pub const DRAWER_TOP: f32 = crate::chrome::constants::BAR_HEIGHT;
 pub const ANALYZER_DRAWER_SIZE: (f32, f32) = (236.0, 166.0);
 /// The output drawer's width and height, px (954, 25, 137, 181 at 1187 × 712).
 pub const OUTPUT_DRAWER_SIZE: (f32, f32) = (137.0, 181.0);
+
+// The controls' press areas inside the product's drawers (the drawers' design: origin the
+// drawer's top-left; x, y, width, height in px). `controls::Control::rect` places them; each
+// control's look is drawn inside its area by `analyzer.rs` / `output.rs`.
+
+/// Pre.
+pub const PRE_AREA: (f32, f32, f32, f32) = (8.0, 8.0, 70.0, 26.0);
+/// Post.
+pub const POST_AREA: (f32, f32, f32, f32) = (82.0, 8.0, 70.0, 26.0);
+/// Freeze.
+pub const FREEZE_AREA: (f32, f32, f32, f32) = (160.0, 8.0, 68.0, 26.0);
+/// The four setting values' column: x, width, height.
+pub const SETTING_VALUE: (f32, f32, f32) = (104.0, 124.0, 26.0);
+/// The four setting rows' tops: Range, Resolution, Speed, Tilt.
+pub const SETTING_ROWS: [f32; 4] = [42.0, 72.0, 102.0, 132.0];
+/// The output gain knob's disc.
+pub const KNOB_AREA: (f32, f32, f32, f32) = (8.0, 8.0, 50.0, 50.0);
+/// The Depth slider (the band-gain factor).
+pub const DEPTH_AREA: (f32, f32, f32, f32) = (8.0, 82.0, 121.0, 26.0);
+/// Phase invert.
+pub const PHASE_INVERT_AREA: (f32, f32, f32, f32) = (8.0, 116.0, 121.0, 26.0);
+/// Auto Gain.
+pub const AUTO_GAIN_AREA: (f32, f32, f32, f32) = (8.0, 147.0, 66.0, 26.0);
+/// Metering.
+pub const METER_AREA: (f32, f32, f32, f32) = (79.0, 147.0, 50.0, 26.0);

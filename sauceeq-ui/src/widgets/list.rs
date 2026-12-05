@@ -86,6 +86,7 @@ pub const TOKENS: ListTokens = ListTokens {
     help: MN_HELP_W,
     size: MN_SIZE_W,
     scaling: MN_SCALE_W,
+    choice: MN_CHOICE_W,
 };
 
 /// The list form: 21 px rows, a 4 px block pad and a 2 px well pad,

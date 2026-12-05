@@ -95,6 +95,9 @@ pub struct SceneState {
     /// (the open menu captures moves). Empty (every other scene): the harness sends what it
     /// always sent.
     pub moves: Vec<Point>,
+    /// The spectrum's colour style the scene's app draws in (its settings); Two-tone, the
+    /// default, in every scene but the style scenes ([`analyzer_style`]).
+    pub analyzer_style: crate::graph::draw::analyzer::AnalyzerStyle,
 }
 
 /// A user action a scene replays, as the widgets publish it.
@@ -132,6 +135,25 @@ pub enum Step {
     /// With the save field open, this text typed over its text, then Enter (a refused name or,
     /// without a store, a failed write: the field stays open with its failure message).
     SaveFieldEnter(&'static str),
+    /// The open preset list's `Rename` chosen: Rename's field opens on the loaded name (E-3).
+    ChooseRename,
+    /// With Rename's field open, this text typed over its text and its Enter refused with this
+    /// failure, as the act refuses it (`SauceApp::refuse_rename`; the scenes have no store to
+    /// clash with).
+    RenameRefused(&'static str, crate::bar::message::Failure),
+    /// The open preset list closed (as choosing its row closes it), then the delete act on the
+    /// loaded name (`SauceApp::delete_preset`): without a store its file cannot be removed, so
+    /// it fails (the delete-failed message).
+    Delete,
+    /// The open preset list closed, the loaded preset's delete ended as the act ends a done one
+    /// (`SauceApp::preset_deleted`; the scenes have no file to remove), then the list opened
+    /// again on `files` with the marker naming `default`.
+    Deleted {
+        /// The files listed after the delete, by name and whether each reads.
+        files: &'static [(&'static str, bool)],
+        /// The preset the marker names.
+        default: Option<&'static str>,
+    },
     /// The open preset list's row naming listing entry `n` (1-based: `Command::Preset(n)`)
     /// chosen: without a store its file is gone, so the load fails (P-17).
     ChoosePreset(usize),
@@ -153,6 +175,11 @@ pub enum Step {
         /// The preset the marker names, if any (`preset::Store::default_name`).
         default: Option<&'static str>,
     },
+    /// A click on the bar's output value: the output drawer opens, its fade run out.
+    OutputPanel,
+    /// A click on the top bar's analyzer button: the analyzer drawer opens; the settle runs its
+    /// fade out to α 1 (`analyzer-panel-open`).
+    AnalyzerPanel,
 }
 
 /// Moves a [`Step::HeldDrag`] makes: `scripts/pointer.sh moverel` over 600 ms at 8 ms per step
@@ -370,7 +397,8 @@ impl Scene {
         // No scene opens the about view's link; were one to, it would open nothing (the mock
         // backend starts no browser).
         let mut app = SauceApp::with_regions(Arc::new(backend.clone()), self.regions)
-            .with_opener(Arc::new(crate::about::NoOpener));
+            .with_opener(Arc::new(crate::about::NoOpener))
+            .with_analyzer_style(self.state.analyzer_style);
         // The window the scene renders at, as the editor tells a new app (its meter and analyzer
         // bottom follow the window's height).
         app.update(crate::app::Message::Resized(self.size));
@@ -519,6 +547,16 @@ impl Scene {
                     app.update(Message::OpenHelp);
                     continue;
                 }
+                Step::AnalyzerPanel => {
+                    use crate::hoverpanel::{Event, Which};
+                    let at = std::time::Instant::now();
+                    let click = Event::Click {
+                        which: Which::Analyzer,
+                        at,
+                    };
+                    app.update(Message::HoverPanel(click));
+                    continue;
+                }
                 Step::GripPress => {
                     let grip = crate::menus::window_size::Opener::Grip;
                     app.update(Message::OpenWindowSize(grip));
@@ -537,6 +575,38 @@ impl Scene {
                     app.update(Message::SaveField(Event::Field(enter)));
                     // The write runs off the UI thread; the scene shows its result.
                     app.settle_saves();
+                    continue;
+                }
+                Step::ChooseRename => {
+                    use crate::menus::context::{Command, Event};
+                    if let Some(open) = app.context_menu().current() {
+                        let choose = Event::Choose(open.serial, Command::RenamePreset);
+                        app.update(Message::ContextMenu(choose));
+                    }
+                    continue;
+                }
+                Step::RenameRefused(text, failure) => {
+                    use crate::entry::save::Event;
+                    app.update(Message::SaveField(Event::Input(text.to_owned())));
+                    app.refuse_rename(failure);
+                    continue;
+                }
+                Step::Delete | Step::Deleted { .. } => {
+                    use crate::menus::context::Event;
+                    let open = app.context_menu().current().expect("the list open");
+                    app.update(Message::ContextMenu(Event::Dismiss(open.serial)));
+                    let name = app.preset_label().to_owned();
+                    let Step::Deleted { files, default } = step else {
+                        app.delete_preset(&name);
+                        continue;
+                    };
+                    app.preset_deleted(&name, crate::preset::store::Follow::NotDefault);
+                    let entry = |&(name, reads): &(&str, bool)| crate::preset::store::Entry {
+                        name: name.to_owned(),
+                        unreadable: (!reads).then_some(crate::preset::PresetError::Format(2)),
+                    };
+                    let default = default.map(str::to_owned);
+                    app.open_presets_on(files.iter().map(entry).collect(), default);
                     continue;
                 }
                 Step::ChoosePreset(n) => {
@@ -612,6 +682,15 @@ impl Scene {
                     for event in [press, InputEvent::Release { button, pos, mods }] {
                         app.update(Message::Interaction { event, size });
                     }
+                    continue;
+                }
+                Step::OutputPanel => {
+                    use crate::hoverpanel::{Event, Which};
+                    let at = Instant::now();
+                    let which = Which::Output;
+                    app.update(Message::HoverPanel(Event::Click { which, at }));
+                    let at = at + Duration::from_secs(1);
+                    app.update(Message::HoverPanel(Event::Tick { at }));
                     continue;
                 }
             };
@@ -1167,6 +1246,22 @@ pub fn analyzer_form(pre: bool, post: bool) -> Scene {
     scene
 }
 
+/// `analyzer-style-grey`, `-prism`, `-heat`: [`analyzer_form`]'s Pre+Post scene with the
+/// spectrum's colour style set in the scene's settings; dark. Two-tone is `analyzer-pre-post`.
+#[must_use]
+pub fn analyzer_style(style: crate::graph::draw::analyzer::AnalyzerStyle) -> Scene {
+    use crate::graph::draw::analyzer::AnalyzerStyle;
+    let mut scene = analyzer_form(true, true);
+    scene.state.analyzer_style = style;
+    scene.id = match style {
+        AnalyzerStyle::Grey => "analyzer-style-grey",
+        AnalyzerStyle::Prism => "analyzer-style-prism",
+        AnalyzerStyle::Heat => "analyzer-style-heat",
+        AnalyzerStyle::TwoTone => "analyzer-pre-post",
+    };
+    scene
+}
+
 /// Where the undo scenes double-click: the 1 kHz column on the 0 dB line, on the overall curve
 /// (as measured).
 pub const CREATE_1K_MID: Point = Point::new(664.0, 277.0);
@@ -1524,8 +1619,8 @@ pub fn in_item(
 
 /// `help-menu-open`: a fresh instance, the
 /// creation previews switched off through the Help menu, then the menu opened again by a press on
-/// "Help", the pointer still there: the three rows with the previews' row unchecked, the item
-/// drawn pressed. The look is SauceEQ's own; it is
+/// "Help", the pointer still there: its wells (the three switches with the previews' row
+/// unchecked; `Window size ▸` and `Analyzer colours ▸`; `About SauceEQ`), the item drawn pressed. The look is SauceEQ's own; it is
 /// not compared.
 #[must_use]
 pub fn help_menu_open() -> Scene {
@@ -1773,6 +1868,105 @@ pub fn help_scaling_list_open() -> Scene {
     scene
 }
 
+/// The `?` menu's `Analyzer colours` row and its list's row of `style`, as the right-click
+/// layer lays out and places them for a fresh instance (Two-tone checked) in a `window` window on
+/// the product, the list open from that row.
+#[must_use]
+pub fn help_colours_rows_at(
+    window: Size,
+    style: crate::graph::draw::analyzer::AnalyzerStyle,
+) -> [iced::Rectangle; 2] {
+    use crate::menus::context::{Laid, Place};
+    use crate::menus::help;
+    let lists = crate::menus::window_size::Lists {
+        state: crate::window::WindowState::default(),
+        monitor: Some(DEFAULT_LIST_MONITOR),
+    };
+    let rows = help::rows(crate::backend::DisplaySwitches::default(), Some(&lists));
+    let regions = &Regions::PRODUCT;
+    let laid = Laid::on(&rows, regions);
+    let outer = help::place(laid.size(), regions, window);
+    let none = iced::Rectangle::default();
+    let label = |r: &crate::menus::context::Row| r.label() == Some(help::ANALYZER_COLOURS);
+    let Some(row) = rows.iter().position(label) else {
+        return [none; 2];
+    };
+    let place = Place::around(outer, &laid, Some(row), window);
+    let at = |rects: Vec<iced::Rectangle>, i: usize| rects.get(i).copied().unwrap_or(none);
+    let index = crate::graph::draw::analyzer::AnalyzerStyle::ALL
+        .iter()
+        .position(|&s| s == style)
+        .unwrap_or(0);
+    [at(place.rows(&laid), row), at(place.sub_rows(&laid), index)]
+}
+
+/// `help-analyzer-colours-open`: a fresh instance, the `?` menu opened, the pointer moved onto
+/// its `Analyzer colours` row (the list opens beside the menu to its left, its first row level
+/// with the row) and on into the list, resting on `Prism`; `Two-tone` checked; dark.
+#[must_use]
+pub fn help_analyzer_colours_open() -> Scene {
+    use crate::graph::draw::analyzer::AnalyzerStyle;
+    let [row, prism] = help_colours_rows_at(PRODUCT_SIZE, AnalyzerStyle::Prism);
+    let state = SceneState {
+        cursor: Some(prism.center()),
+        moves: vec![row.center()],
+        steps: vec![Step::HelpButton],
+        monitor: Some(DEFAULT_LIST_MONITOR),
+        ..SceneState::default()
+    };
+    Scene {
+        id: "help-analyzer-colours-open",
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state,
+        demo: None,
+        regions: &Regions::PRODUCT,
+    }
+}
+
+/// `output-panel-open`: a fresh instance with the output gain at −12 dB, the
+/// output drawer opened by a click on the bar's output value, mouse outside: the knob (its arc
+/// from 0 dB at the top to −12 dB, travel 1/3), `Output gain` and `-12.0 dB` beside it, the
+/// Depth slider at 100 %, Phase invert and Auto gain off, Meter on (the output drawer's design).
+#[must_use]
+pub fn output_panel_open() -> Scene {
+    let mut snapshot = SceneState::default().snapshot;
+    snapshot.output.gain_db = -12.0;
+    let state = SceneState {
+        snapshot,
+        steps: vec![Step::OutputPanel],
+        ..SceneState::default()
+    };
+    Scene {
+        id: "output-panel-open",
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state,
+        demo: None,
+        regions: &Regions::PRODUCT,
+    }
+}
+
+/// `analyzer-panel-open`: a fresh instance, the analyzer drawer opened by a click on its button
+/// and at rest (α 1), the mouse outside: Pre and Post on, Freeze off, and the four setting rows
+/// with their fresh values `90 dB`, `High`, `Medium`, `4.5 dB/oct` (the analyzer drawer's design);
+/// dark.
+#[must_use]
+pub fn analyzer_panel_open() -> Scene {
+    let state = SceneState {
+        steps: vec![Step::AnalyzerPanel],
+        ..SceneState::default()
+    };
+    Scene {
+        id: "analyzer-panel-open",
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state,
+        demo: None,
+        regions: &Regions::PRODUCT,
+    }
+}
+
 /// The smallest window (`window::MIN_UI_SIZE`), logical px.
 pub const SMALLEST_SIZE: Size = Size::new(920.0, 384.0);
 
@@ -1891,6 +2085,9 @@ pub fn all() -> Vec<Scene> {
         analyzer_form(true, false),
         analyzer_form(false, true),
         analyzer_form(true, true),
+        analyzer_style(crate::graph::draw::analyzer::AnalyzerStyle::Grey),
+        analyzer_style(crate::graph::draw::analyzer::AnalyzerStyle::Prism),
+        analyzer_style(crate::graph::draw::analyzer::AnalyzerStyle::Heat),
         bar_undo(false),
         bar_undo(true),
         overlay_states::overlay_states(),
@@ -1920,6 +2117,7 @@ pub fn all() -> Vec<Scene> {
         scaling_list_open_system_110(),
         help_size_list_open(),
         help_scaling_list_open(),
+        help_analyzer_colours_open(),
         default_empty_smallest(),
         default_empty_150(),
         range_12db_smallest(),
@@ -1939,8 +2137,14 @@ pub fn all() -> Vec<Scene> {
         preset_save_failed(),
         preset_load_failed(),
         preset_list_greyed_reason(),
+        preset_rename_field(),
+        preset_rename_refused(),
+        preset_after_delete(),
+        preset_delete_failed(),
         about_view(),
         about_view_small(),
+        output_panel_open(),
+        analyzer_panel_open(),
     ]
 }
 
@@ -1972,7 +2176,7 @@ fn preset_list_scene(id: &'static str, step: Step) -> Scene {
 
 /// Scene `preset-list-open`: a fresh instance (`Flat` loaded and checked), the preset list opened
 /// on [`PRESET_LIST_FILES`]: three wells, the long name cut, `Newer format` greyed, `Save`,
-/// `Save as` and `Set as default`; `Flat` tagged `Default` (no marker); the name drawn open.
+/// `Save as`, `Set as default` and `Rename` (greyed: `Flat` loaded); `Flat` tagged `Default` (no marker); the name drawn open.
 /// No failure message is drawn (PR-7).
 #[must_use]
 pub fn preset_list_open() -> Scene {
@@ -1980,15 +2184,15 @@ pub fn preset_list_open() -> Scene {
 }
 
 /// Scene `preset-list-open-none-saved`: the list with no saved preset: `Flat` (tagged) and the
-/// three actions, two wells (180 × 104 at 488, 23 in the product window 1312 × 668).
+/// four actions (Rename shown, Delete not yet), two wells (180 × 125 at 488, 23 in the product window 1312 × 668).
 #[must_use]
 pub fn preset_list_open_none_saved() -> Scene {
     preset_list_scene("preset-list-open-none-saved", Step::PresetList(&[]))
 }
 
-/// Scene `preset-list-columns`: 61 saved presets in the product window 1312 × 668: 25 in the first
-/// column with the actions, 29 in a further column right of it (x 670), the last seven in a third
-/// (x 852) (P-5).
+/// Scene `preset-list-columns`: 61 saved presets in the product window 1312 × 668: 24 in the first
+/// column with the actions, 29 in a further column right of it (x 670), the last eight in a third
+/// (x 852) (P-5; four action rows).
 #[must_use]
 pub fn preset_list_columns() -> Scene {
     preset_list_scene("preset-list-columns", Step::PresetListOf(61))
@@ -2168,6 +2372,79 @@ pub fn preset_list_greyed_reason() -> Scene {
     // `Mastering 2027`: the sixth saved preset, row 5 + 2.
     scene.state.cursor = Some(preset_row_centre(&PRESET_TAG_FILES, 7));
     scene
+}
+
+/// Scene `preset-rename-field` (board `e2-rename-field`, E-3): `Drum bus` loaded, the preset
+/// list's `Rename` chosen: the field over the name holds `Drum bus` wholly selected, no caret;
+/// `Save` at rest. The mouse outside.
+#[must_use]
+pub fn preset_rename_field() -> Scene {
+    let list = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: Some("Lead vocal air"),
+    };
+    preset_scene("preset-rename-field", vec![list, Step::ChooseRename])
+}
+
+/// Scene `preset-rename-refused` (board `e2-rename-refused`, E-4): [`preset_rename_field`], then
+/// `kick low end` typed and Enter refused — `Kick low end` exists: the field open with
+/// `kick low end` wholly selected, the name-taken message under it at (488, 26).
+#[must_use]
+pub fn preset_rename_refused() -> Scene {
+    let list = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: Some("Lead vocal air"),
+    };
+    let clash = crate::bar::message::Failure::RenameClash;
+    let refused = Step::RenameRefused("kick low end", clash);
+    preset_scene(
+        "preset-rename-refused",
+        vec![list, Step::ChooseRename, refused],
+    )
+}
+
+/// [`PRESET_TAG_FILES`] without `Drum bus`: what the list reads after its delete.
+pub const PRESET_AFTER_DELETE_FILES: [(&str, bool); 7] = [
+    ("Acoustic guitar", true),
+    ("Bass DI tighten", true),
+    ("Kick low end", true),
+    ("Lead vocal air", true),
+    ("Mastering 2027", false),
+    ("Mix bus gentle", true),
+    ("Snare crack", true),
+];
+
+/// Scene `preset-after-delete` (board `e3-after-delete`, E-12): `Drum bus` loaded, the marker
+/// naming `Lead vocal air`, `Drum bus` deleted, the list opened again: the name `Drum bus` in
+/// the modified tone, no `Drum bus` row, no row checked, `Set as default` and `Rename` greyed,
+/// `Save` and `Save as` not. The mouse outside.
+#[must_use]
+pub fn preset_after_delete() -> Scene {
+    let list = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: Some("Lead vocal air"),
+    };
+    let deleted = Step::Deleted {
+        files: &PRESET_AFTER_DELETE_FILES,
+        default: Some("Lead vocal air"),
+    };
+    preset_scene("preset-after-delete", vec![list, deleted])
+}
+
+/// Scene `preset-delete-failed` (board `e4-delete-failed`, E-11): `Drum bus` loaded, its delete
+/// failing (no preset folder): the list closed, the name as it was, the delete-failed message under it at
+/// (488, 26).
+#[must_use]
+pub fn preset_delete_failed() -> Scene {
+    let list = Step::PresetListLoaded {
+        files: &PRESET_TAG_FILES,
+        loaded: "Drum bus",
+        default: Some("Lead vocal air"),
+    };
+    preset_scene("preset-delete-failed", vec![list, Step::Delete])
 }
 
 /// Where `ld-button-pressed` holds its press: the light / dark button's centre column, row 12
@@ -2369,6 +2646,28 @@ mod tests {
     /// W − 196: centre (1050, 206.5)), and rests on the scaling list's first step (x W − 470 …
     /// W − 330: centre (912, 206.5)). Slice A2P-02's places at 1312: `?` 1118 … 1308, the size
     /// list 984 … 1116, the scaling list 842 … 982.
+    /// `help-analyzer-colours-open` at 1312 × 668: the `?` menu 1118 … 1308, its `Analyzer
+    /// colours` row y 125 … 146 (centre (1213, 135.5)), where the pointer moves first; the list
+    /// beside it to its left at x W − 328 … W − 196 = 984 … 1116, its rows level from y 125, the
+    /// pointer resting on `Prism` (y 167 … 188: centre (1050, 177.5)); the `?` menu open with its
+    /// lists, the spectrum in Two-tone (the list's check).
+    #[test]
+    fn the_analyzer_colours_scene_is_registered_as_described() {
+        use crate::graph::draw::analyzer::AnalyzerStyle;
+        use crate::menus::context::Target;
+        let scene = help_analyzer_colours_open();
+        let [row, prism] = help_colours_rows_at(PRODUCT_SIZE, AnalyzerStyle::Prism);
+        assert_eq!(row.center(), Point::new(1213.0, 135.5));
+        assert_eq!(prism.center(), Point::new(1050.0, 177.5));
+        assert_eq!(scene.state.moves, [row.center()]);
+        assert_eq!(scene.state.cursor, Some(prism.center()));
+        let app = scene.app();
+        let open = app.context_menu().current().map(|o| o.target);
+        assert!(matches!(open, Some(Target::Help(Some(_)))), "{open:?}");
+        assert_eq!(app.analyzer_style(), AnalyzerStyle::TwoTone);
+        assert_eq!(by_id(scene.id).as_ref(), Some(&scene));
+    }
+
     #[test]
     fn the_help_path_scenes_are_registered_as_described() {
         use crate::menus::context::Target;

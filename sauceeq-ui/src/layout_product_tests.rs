@@ -48,7 +48,7 @@ use crate::graph::geometry::{self, Point as At};
 use crate::graph::interaction::{Target, create, hit};
 use crate::graph::layout::{FreqView, Layout};
 use crate::hoverpanel::layer::panel_rect;
-use crate::hoverpanel::{Phase, Which};
+use crate::hoverpanel::{Control, Phase, Which};
 use crate::menus::context::{Laid, Place, Target as MenuTarget};
 use crate::menus::help;
 use crate::meter::{Readout, readout_text};
@@ -56,7 +56,8 @@ use crate::model::EqState;
 use crate::regions::{ReadoutFloor, Regions, WindowCorner};
 use crate::scenes::REFERENCE_SIZE;
 
-/// The default window (the reference's, 1187 × 712) and the smallest (`window::MIN_UI_SIZE`).
+/// The reference window (1187 × 712; the product's default is [`LONG`], `window::PRODUCT_WINDOW`
+/// 1312 × 668) and the smallest (`window::MIN_UI_SIZE`).
 pub(crate) const DEFAULT: Size = Size::new(1187.0, 712.0);
 pub(crate) const SMALLEST: Size = Size::new(920.0, 384.0);
 const _: () = assert!(
@@ -1686,8 +1687,12 @@ fn todays_help_menu() -> (Laid, Size) {
     (laid, size)
 }
 
-/// The own menu (the menu sheet's; later): 190 × 183.
-const SHEET_HELP_MENU: Size = Size::new(190.0, 183.0);
+/// The own menu (the menu sheet's full menu): 190 × 204, rows 27 … 230.
+const SHEET_HELP_MENU: Size = Size::new(190.0, 204.0);
+// The window heights `floating_inside` probes: the lowest the sheet's menu keeps row 27 at
+// (27 + 204 + 4) and one 14 rows lower, where it moves up to row 13.
+const _: () = assert!(27.0 + SHEET_HELP_MENU.height + 4.0 == 235.0);
+const _: () = assert!(13.0 + SHEET_HELP_MENU.height + 4.0 == 221.0);
 
 /// A window `w` px wide at the default height.
 fn wide(w: f32) -> Size {
@@ -1837,10 +1842,15 @@ fn the_drawers_open_take_presses_and_swap() {
 
 /// The Help menu opens on the press on `?`'s press rect
 /// (its block, 1157 – 1182 × 3 – 21, `help_rect`) with its right edge at W − 4 and its top on row 27,
-/// whatever its size — today's 190 × 75 (the list form; the 163 × 57
-/// before) at x 993 … 1182 × 27 … 101 (rows 33 – 53, 54 – 74, 75 – 95, pad 96 – 101) at
-/// 1187 × 712 and 726 … 915 at 920 × 384; the menu sheet's 190 × 183 at 993 … 1182 and
-/// 726 … 915 × 27 … 209. Then its cover at both sizes (the slice's cover table, K5's press cost,
+/// whatever its size. Its rows by the rule over the rows main has: the wells in the menu's order,
+/// each holding its rows that exist (a well with none not drawn) — the three switches; `Window
+/// size ▸` then `Analyzer colours ▸` (the third well's last row); `About SauceEQ` — each row
+/// top = 27 + 4 + Σ over the wells above (21 · rows + 4 + 4) + 2 + 21 · its index in its well, the
+/// height 8 + Σ (21 · rows + 4) + 4 · (wells − 1): 190 × 154 at x 993 … 1182 × 27 … 180 (rows
+/// 33, 54, 75; 104, 125 (`Analyzer colours`, 125 … 145); 154) at 1187 × 712 (the reference
+/// window), 1118 … 1307 at the product's default window 1312 × 668 and 726 … 915 at 920 × 384 —
+/// x W − 194 … W − 5 at each; the menu sheet's 190 × 204 at 993 … 1182 and
+/// 726 … 915 × 27 … 230. Then its cover at both sizes (the slice's cover table, K5's press cost,
 /// re-stated for the size): with the menu open a press on the range button's rows 69 … 74
 /// toggles the second row's switch, on 75 … 88 the third row's (the menu covers the whole button:
 /// no press there opens the range list; `New-band preview`, then `Auto-expand range`; the rows'
@@ -1856,9 +1866,25 @@ fn help_menu_anchor() {
         cols_rows((1157.0, 1182.0), (3.0, 21.0))
     );
     let (laid, menu) = todays_help_menu();
-    assert_eq!(menu, Size::new(190.0, 133.0), "today's menu");
+    // The rule over main's wells (switches 3; `Window size ▸`, `Analyzer colours ▸`; About).
+    let wells = [3.0_f32, 2.0, 1.0];
+    let height = 8.0 + wells.iter().map(|n| 21.0 * n + 4.0).sum::<f32>() + 4.0 * 2.0;
+    let mut rule_tops = Vec::new();
+    for (w, &n) in wells.iter().enumerate() {
+        let above: f32 = wells[..w].iter().map(|m| 21.0 * m + 4.0 + 4.0).sum();
+        for i in 0..n as usize {
+            rule_tops.push(27.0 + 4.0 + above + 2.0 + 21.0 * i as f32);
+        }
+    }
+    assert_eq!(
+        rule_tops,
+        [33.0, 54.0, 75.0, 104.0, 125.0, 154.0],
+        "the rule"
+    );
+    assert_eq!(menu, Size::new(190.0, height), "today's menu");
+    assert_eq!(menu, Size::new(190.0, 154.0), "today's menu");
     let at_default = help_menu_at(menu, DEFAULT);
-    assert_eq!(at_default, cols_rows((993.0, 1182.0), (27.0, 159.0)));
+    assert_eq!(at_default, cols_rows((993.0, 1182.0), (27.0, 180.0)));
     let rows = Place {
         outer: at_default,
         sub: None,
@@ -1873,20 +1899,34 @@ fn help_menu_anchor() {
             (75.0, 95.0),
             (96.0, 103.0),
             (104.0, 124.0),
-            (125.0, 132.0),
-            (133.0, 153.0)
+            (125.0, 145.0),
+            (146.0, 153.0),
+            (154.0, 174.0)
         ]
     );
+    let action_tops: Vec<f32> = rows
+        .iter()
+        .zip(&row_spans)
+        .filter(|(r, _)| r.height > 8.0)
+        .map(|(_, &(top, _))| top)
+        .collect();
+    assert_eq!(action_tops, rule_tops, "every row top by the rule");
     assert_eq!(
         help_menu_at(menu, SMALLEST),
-        cols_rows((726.0, 915.0), (27.0, 159.0))
+        cols_rows((726.0, 915.0), (27.0, 180.0))
+    );
+    assert_eq!(
+        help_menu_at(menu, LONG),
+        cols_rows((1118.0, 1307.0), (27.0, 180.0)),
+        "the product's default window"
     );
     let sheet = |size| help_menu_at(SHEET_HELP_MENU, size);
-    assert_eq!(sheet(DEFAULT), cols_rows((993.0, 1182.0), (27.0, 209.0)));
-    assert_eq!(sheet(SMALLEST), cols_rows((726.0, 915.0), (27.0, 209.0)));
+    assert_eq!(sheet(DEFAULT), cols_rows((993.0, 1182.0), (27.0, 230.0)));
+    assert_eq!(sheet(SMALLEST), cols_rows((726.0, 915.0), (27.0, 230.0)));
+    assert_eq!(sheet(LONG), cols_rows((1118.0, 1307.0), (27.0, 230.0)));
     // Open over an open output drawer, it covers the drawer's columns 993 … 1090 on its rows.
     let both = at_default.intersection(&drawer(Which::Output, DEFAULT));
-    assert_eq!(both, Some(cols_rows((993.0, 1090.0), (27.0, 159.0))));
+    assert_eq!(both, Some(cols_rows((993.0, 1090.0), (27.0, 180.0))));
     for size in SIZES {
         let r = help_menu_at(menu, size);
         assert_eq!((r.x + r.width, r.y), (size.width - 4.0, 27.0), "{size:?}");
@@ -1973,13 +2013,14 @@ fn help_menu_anchor() {
 
 /// The drawers and the Help menu keep ≥ 4 px from every window edge at every size the
 /// slice checks — the menu's right edge stays W − 4 and its top row 27 while it fits (the sheet's
-/// 183-high menu down to H 214), and below that it moves up only as far as it must.
+/// 204-high menu down to H 235), and below that it moves up only as far as it must (row 13 at
+/// H 221).
 #[test]
 fn floating_inside() {
     let (_, menu) = todays_help_menu();
     for size in SIZES
         .into_iter()
-        .chain([Size::new(920.0, 214.0), Size::new(1187.0, 384.0)])
+        .chain([Size::new(920.0, 235.0), Size::new(1187.0, 384.0)])
     {
         for which in [Which::Analyzer, Which::Output] {
             assert!(
@@ -1997,15 +2038,16 @@ fn floating_inside() {
             );
         }
     }
-    let short = Size::new(920.0, 200.0);
+    let short = Size::new(920.0, 221.0);
     assert_eq!(
         help_menu_at(SHEET_HELP_MENU, short),
-        rect(726.0, 13.0, 190.0, 183.0)
+        rect(726.0, 13.0, 190.0, 204.0)
     );
 }
 
-/// At 920 × 384 the Help menu (today's 726 … 915 × 27 … 159, with `About SauceEQ`; the sheet's
-/// 726 … 915 × 27 … 209) and both drawers (445 … 680 × 25 … 190, 687 … 823 × 25 … 205) open at their
+/// At 920 × 384 the Help menu (today's 726 … 915 × 27 … 180, with `Analyzer colours ▸` and
+/// `About SauceEQ`; the sheet's
+/// 726 … 915 × 27 … 230) and both drawers (445 … 680 × 25 … 190, 687 … 823 × 25 … 205) open at their
 /// places, each ≥ 4 px inside the window.
 #[test]
 fn floating_elements_at_920_384() {
@@ -2013,11 +2055,11 @@ fn floating_elements_at_920_384() {
     let placed = [
         (
             help_menu_at(menu, SMALLEST),
-            cols_rows((726.0, 915.0), (27.0, 159.0)),
+            cols_rows((726.0, 915.0), (27.0, 180.0)),
         ),
         (
             help_menu_at(SHEET_HELP_MENU, SMALLEST),
-            cols_rows((726.0, 915.0), (27.0, 209.0)),
+            cols_rows((726.0, 915.0), (27.0, 230.0)),
         ),
         (
             drawer(Which::Analyzer, SMALLEST),
@@ -2057,7 +2099,7 @@ fn what_c_places_covers_no_verified_point() {
         .filter(|&p| open_menu.contains(point(p)))
         .collect();
     assert_eq!(under_menu, [(1119.0, 79.0), (1170.0, 64.0)]);
-    assert_eq!(open_menu.y + open_menu.height, 160.0, "its last row 159");
+    assert_eq!(open_menu.y + open_menu.height, 181.0, "its last row 180");
 }
 
 /// The help hint's place (`bar::hint::place`; no caller) for the clause's cases, at
@@ -2354,10 +2396,19 @@ fn drawers_render_in_their_rectangles() {
                 .map(|i| i.block_rect(size))
                 .find(|b| b.contains(trigger.center()))
                 .expect("the trigger's button block");
+            // The controls' wells (part P4a; the knob has none) are the drawer's inside,
+            // drawn in `--c-well`, which can equal the plot beneath: the block's 90 % is counted
+            // off them.
+            let wells: Vec<iced::Rectangle> = (Control::ANALYZER.iter().chain(&Control::OUTPUT))
+                .filter(|c| c.drawer() == which && **c != Control::OutputKnob)
+                .filter_map(|c| c.rect(&Regions::PRODUCT, size))
+                .collect();
+            let wells_area: f32 = wells.iter().map(|w| w.width * w.height).sum();
             let (w, mut inside, mut outside) = (size.width as usize, 0, Vec::new());
             for (i, (a, b)) in closed.chunks(4).zip(open.chunks(4)).enumerate() {
-                if a != b {
-                    let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                let p = iced::Point::new((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                if a != b && !wells.iter().any(|w| w.contains(p)) {
+                    let (x, y) = (p.x, p.y);
                     if r.contains(iced::Point::new(x, y)) {
                         inside += 1;
                     } else if !button.contains(iced::Point::new(x, y)) {
@@ -2366,7 +2417,7 @@ fn drawers_render_in_their_rectangles() {
                 }
             }
             assert!(
-                inside > (r.width * r.height * 0.9) as usize,
+                inside > ((r.width * r.height - wells_area) * 0.9) as usize,
                 "{which:?} {size:?}: {inside}"
             );
             let few: Vec<_> = outside.iter().take(8).collect();
@@ -2524,8 +2575,8 @@ mod renders {
 
     /// The help menu drawn (c): in `help-menu-open` at s = 1 and s = 2 the menu spans columns
     /// (W − 194) s … (W − 4) s − 1 (993 … 1183 at 1187 × 712; 1118 … 1308 in the scene's 1312 × 668)
-    /// and rows 27 s … 160 s − 1 (its edge drawn inside it, ≤ 2 s px in; the
-    /// list form, 190 × 133 since the About row joined it; 104 with the window sizes).
+    /// and rows 27 s … 181 s − 1 (its edge drawn inside it, ≤ 2 s px in; the
+    /// list form, 190 × 154 since `Analyzer colours ▸` joined it; 133 with the About row).
     /// With `LAYOUT_RENDER_DIR` set, the scale-2 render is written there for the built audit.
     #[test]
     fn help_menu_open_at_scale_1_and_2() {
@@ -2540,7 +2591,7 @@ mod renders {
             // The menu is right-anchored: its columns from the window's width W.
             let ww = scene.size.width as u32;
             // Re-stated for the list form: the menu is
-            // 190 × 133 at x 993 … 1182, y 27 … 159 (190 × 104 before the About row, 190 × 75 before B2, 163 × 57 before the list form), a block with
+            // 190 × 154 at x 993 … 1182, y 27 … 180 (190 × 133 before `Analyzer colours`, 190 × 104 before the About row, 190 × 75 before B2, 163 × 57 before the list form), a block with
             // rounded corners and its `--mn-edge` drawn inside it — the first edge pixel met
             // coming in from outside at the middle of each side, ≤ 2 s px in.
             let edge = crate::theme::DARK.menu_border.into_rgba8();
@@ -2559,7 +2610,7 @@ mod renders {
             let left = first(((ww - 207) * s, my), (1, 0)).0;
             let right = first(((ww - 1) * s, my), (-1, 0)).0;
             let top = first((mx, 22 * s), (0, 1)).1;
-            let bottom = first((mx, 170 * s), (0, -1)).1;
+            let bottom = first((mx, 191 * s), (0, -1)).1;
             let within = |got: u32, edge: u32, inward: i64| {
                 let d = (i64::from(got) - i64::from(edge)) * inward;
                 (0..=2 * i64::from(s)).contains(&d)
@@ -2567,7 +2618,7 @@ mod renders {
             assert!(within(left, (ww - 194) * s, 1), "s {s}: left {left}");
             assert!(within(right, (ww - 4) * s - 1, -1), "s {s}: right {right}");
             assert!(within(top, 27 * s, 1), "s {s}: top {top}");
-            assert!(within(bottom, 160 * s - 1, -1), "s {s}: bottom {bottom}");
+            assert!(within(bottom, 181 * s - 1, -1), "s {s}: bottom {bottom}");
             if let (2, Some(dir)) = (s, std::env::var_os("LAYOUT_RENDER_DIR")) {
                 let png = crate::scenes::render::encode_png(&r).expect("encode");
                 let path = std::path::Path::new(&dir).join("help-menu-open@2.png");

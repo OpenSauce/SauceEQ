@@ -1153,3 +1153,620 @@ fn a_format_other_than_one_is_never_migrated() {
     );
     assert_eq!(file::read(r#"{ "format": 1 }"#), Ok(Preset::default()));
 }
+
+// ---- Rename and remove (the preset-edit work, part 1; approach §2.1, review B1, B2, N1 – N3).
+
+mod file_acts {
+    //! [`Store::rename`] and [`Store::remove`]: a user's preset file is never lost or written
+    //! over. The move's two choices are tested as tables ([`link_step`], [`after_link`]); the
+    //! races are driven through [`move_no_replace`] with the target made first.
+
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use super::super::store::{
+        AfterLink, DEFAULT_MARKER, Follow, Link, NameRule, Removed, RenameError, Renamed, Step,
+        Target, after_link, link_step, marker_names, move_no_replace, move_no_replace_with,
+    };
+    use super::super::{Preset, PresetError, Store};
+    use super::{TempStore, bits, file_names, full_preset};
+
+    /// The bytes of `path`.
+    fn bytes(path: &Path) -> Vec<u8> {
+        std::fs::read(path).expect("read")
+    }
+
+    /// The mtime of `path`.
+    fn mtime(path: &Path) -> SystemTime {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .expect("mtime")
+    }
+
+    /// Sets the mtime of `path` to a fixed past instant, so a rewrite would show.
+    fn age(path: &Path) {
+        let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(past))
+            .expect("set mtime");
+    }
+
+    fn marker(t: &TempStore) -> PathBuf {
+        t.store.dir().with_file_name(DEFAULT_MARKER)
+    }
+
+    fn marker_text(t: &TempStore) -> Option<String> {
+        std::fs::read_to_string(marker(t)).ok()
+    }
+
+    /// Whether the presets folder holds two names differing only in case (it is created).
+    fn case_sensitive(t: &TempStore) -> bool {
+        let probe = t.put("case-probe.txt", "probe");
+        let sensitive = !t.store.dir().join("CASE-PROBE.txt").exists();
+        std::fs::remove_file(probe).expect("rm probe");
+        sensitive
+    }
+
+    fn renamed(name: &str, default: Follow) -> Result<Renamed, RenameError> {
+        Ok(Renamed {
+            name: name.to_owned(),
+            default,
+        })
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(path, perms).expect("chmod");
+    }
+
+    /// [`Store::rename`] is the act under test throughout.
+    fn rename(store: &Store, old: &str, new: &str) -> Result<Renamed, RenameError> {
+        store.rename(old, new)
+    }
+
+    /// Bytes and mtime move with the file; the old name is gone; it loads as before.
+    #[test]
+    fn rename_moves_the_file_and_keeps_its_bytes() {
+        let t = TempStore::new("rename-moves");
+        t.store.save("Drum", &full_preset()).expect("save");
+        let old = t.store.dir().join("Drum.json");
+        age(&old);
+        let (before, when) = (bytes(&old), mtime(&old));
+        assert_eq!(
+            rename(&t.store, "Drum", "Kick"),
+            renamed("Kick", Follow::NotDefault)
+        );
+        let new = t.store.dir().join("Kick.json");
+        assert_eq!(file_names(t.store.dir()), ["Kick.json"]);
+        assert_eq!(bytes(&new), before);
+        assert_eq!(mtime(&new), when);
+        assert_eq!(
+            t.store.load("Kick").map(|p| bits(&p)),
+            Ok(bits(&full_preset()))
+        );
+        // The new name is trimmed.
+        assert_eq!(
+            rename(&t.store, "Kick", "  Snare "),
+            renamed("Snare", Follow::NotDefault)
+        );
+        assert_eq!(file_names(t.store.dir()), ["Snare.json"]);
+    }
+
+    /// Another preset's name in any case is a clash: both files untouched, the marker too.
+    #[test]
+    fn rename_refuses_another_preset_ignoring_case() {
+        let t = TempStore::new("rename-clash");
+        let drum = t.put("Drum.json", "drum bytes");
+        let kick = t.put("kick.json", "kick bytes");
+        t.store.set_default(Some("Drum")).expect("default");
+        for new in ["kick", "KICK", "Kick"] {
+            assert_eq!(
+                rename(&t.store, "Drum", new),
+                Err(RenameError::Clash),
+                "{new}"
+            );
+        }
+        assert_eq!(file_names(t.store.dir()), ["Drum.json", "kick.json"]);
+        assert_eq!(bytes(&drum), b"drum bytes");
+        assert_eq!(bytes(&kick), b"kick bytes");
+        assert_eq!(marker_text(&t).as_deref(), Some("Drum\n"));
+        // A folder named like a preset clashes too.
+        std::fs::create_dir(t.store.dir().join("Hat.json")).expect("dir");
+        assert_eq!(rename(&t.store, "Drum", "hat"), Err(RenameError::Clash));
+        assert_eq!(bytes(&drum), b"drum bytes");
+    }
+
+    /// A case-only change of its own name: one file, the new spelling, its bytes.
+    #[test]
+    fn rename_changes_only_the_case() {
+        let t = TempStore::new("rename-case");
+        let old = t.put("drum.json", "drum bytes");
+        age(&old);
+        let when = mtime(&old);
+        assert_eq!(
+            rename(&t.store, "drum", "Drum"),
+            renamed("Drum", Follow::NotDefault)
+        );
+        assert_eq!(file_names(t.store.dir()), ["Drum.json"]);
+        let new = t.store.dir().join("Drum.json");
+        assert_eq!(bytes(&new), b"drum bytes");
+        assert_eq!(mtime(&new), when);
+    }
+
+    /// A file no longer there (or no folder) is `Gone`; nothing is created.
+    #[test]
+    fn rename_of_a_gone_file_is_gone() {
+        let t = TempStore::new("rename-gone");
+        assert_eq!(rename(&t.store, "Drum", "Kick"), Err(RenameError::Gone));
+        assert!(!t.store.dir().exists(), "no folder created");
+        t.put("Snare.json", "snare");
+        assert_eq!(rename(&t.store, "Drum", "Kick"), Err(RenameError::Gone));
+        assert_eq!(file_names(t.store.dir()), ["Snare.json"]);
+    }
+
+    /// The same name letter for letter (after trimming): nothing touched, not the file, not the
+    /// marker; the default still names it.
+    #[test]
+    fn rename_to_itself_touches_nothing() {
+        let t = TempStore::new("rename-itself");
+        let drum = t.put("Drum.json", "drum bytes");
+        let kick = t.put("Kick.json", "kick bytes");
+        t.store.set_default(Some("Drum")).expect("default");
+        age(&drum);
+        age(&marker(&t));
+        let (file_when, marker_when) = (mtime(&drum), mtime(&marker(&t)));
+        for same in ["Drum", " Drum  "] {
+            assert_eq!(
+                rename(&t.store, "Drum", same),
+                renamed("Drum", Follow::Moved)
+            );
+        }
+        assert_eq!(
+            rename(&t.store, "Kick", "Kick"),
+            renamed("Kick", Follow::NotDefault)
+        );
+        assert_eq!(file_names(t.store.dir()), ["Drum.json", "Kick.json"]);
+        assert_eq!(bytes(&drum), b"drum bytes");
+        assert_eq!(bytes(&kick), b"kick bytes");
+        assert_eq!(mtime(&drum), file_when);
+        assert_eq!(mtime(&marker(&t)), marker_when);
+        assert_eq!(marker_text(&t).as_deref(), Some("Drum\n"));
+    }
+
+    /// A new name the save rule refuses reports its rule (one name per [`NameRule`]); nothing
+    /// is touched.
+    #[test]
+    fn rename_refuses_a_bad_name() {
+        let t = TempStore::new("rename-bad");
+        let drum = t.put("Drum.json", "drum bytes");
+        let (chars_65, bytes_204) = ("a".repeat(65), "😀".repeat(51));
+        let cases = [
+            ("   ", NameRule::Empty),
+            (chars_65.as_str(), NameRule::TooManyChars),
+            (bytes_204.as_str(), NameRule::TooManyBytes),
+            ("a*b", NameRule::ReservedChar),
+            ("a\u{1}b", NameRule::ControlChar),
+            (".a", NameRule::LeadingDot),
+            ("a.", NameRule::TrailingDot),
+            ("FLAT", NameRule::Flat),
+            ("con.txt", NameRule::DeviceName),
+        ];
+        for (new, rule) in cases {
+            assert_eq!(
+                rename(&t.store, "Drum", new),
+                Err(RenameError::Refused(rule)),
+                "{new:?}"
+            );
+        }
+        assert_eq!(file_names(t.store.dir()), ["Drum.json"]);
+        assert_eq!(bytes(&drum), b"drum bytes");
+    }
+
+    /// The built-in has no file: renaming it is refused in any case; a name the listing rule
+    /// refuses fails too. Nothing is created.
+    #[test]
+    fn rename_of_flat_is_refused() {
+        let t = TempStore::new("rename-flat");
+        for old in ["Flat", "flat", " FLAT "] {
+            assert_eq!(
+                rename(&t.store, old, "Kick"),
+                Err(RenameError::Failed(PresetError::BuiltIn)),
+                "{old}"
+            );
+        }
+        assert_eq!(
+            rename(&t.store, "a/b", "Kick"),
+            Err(RenameError::Failed(PresetError::InvalidName))
+        );
+        assert!(!t.store.dir().exists());
+    }
+
+    /// B2: a file made under the new name after the clash check is never replaced: the link
+    /// fails, the move reports `Clash`, both files are byte-identical.
+    #[test]
+    fn rename_never_replaces_a_file_made_after_the_check() {
+        let t = TempStore::new("move-race");
+        let drum = t.put("drum.json", "drum bytes");
+        let kick = t.put("kick.json", "made after the check");
+        assert_eq!(move_no_replace(&drum, &kick), Err(RenameError::Clash));
+        assert_eq!(bytes(&drum), b"drum bytes");
+        assert_eq!(bytes(&kick), b"made after the check");
+        assert_eq!(file_names(t.store.dir()), ["drum.json", "kick.json"]);
+    }
+
+    /// B2: on a case-sensitive folder, a case variant made after the check is another file:
+    /// `Clash`, never the plain rename that would replace it.
+    #[cfg(unix)]
+    #[test]
+    fn rename_never_replaces_a_case_variant_made_after_the_check() {
+        let t = TempStore::new("move-case-race");
+        if !case_sensitive(&t) {
+            eprintln!("case-blind folder: case skipped");
+            return;
+        }
+        let drum = t.put("drum.json", "drum bytes");
+        let variant = t.put("Drum.json", "made after the check");
+        assert_eq!(move_no_replace(&drum, &variant), Err(RenameError::Clash));
+        assert_eq!(bytes(&drum), b"drum bytes");
+        assert_eq!(bytes(&variant), b"made after the check");
+        assert_eq!(file_names(t.store.dir()), ["Drum.json", "drum.json"]);
+    }
+
+    /// The link step's choice: every row of approach §2.1 step 4, B2's same-file condition on
+    /// the case-only path, and N2's fallback row.
+    #[test]
+    fn link_step_table() {
+        use Link::{AlreadyExists, Done, NotFound, Other as Unsupported};
+        use Step::{Clash, Failed, Gone, Linked, Rename};
+        use Target::{Missing, Other, SameFile, Unknown};
+        for same in [false, true] {
+            for target in [Missing, SameFile, Other, Unknown] {
+                assert_eq!(link_step(Done, same, target), Linked);
+                assert_eq!(link_step(NotFound, same, target), Gone);
+            }
+        }
+        let rows = [
+            // A case-blind file system seeing its own file: change the case in place.
+            (AlreadyExists, true, SameFile, Rename),
+            // B2: a case variant that is another file (or not provably `old`): never replaced.
+            (AlreadyExists, true, Other, Clash),
+            (AlreadyExists, true, Missing, Clash),
+            (AlreadyExists, true, Unknown, Clash),
+            // Another preset's name: a race lost after the clash check.
+            (AlreadyExists, false, Other, Clash),
+            (AlreadyExists, false, SameFile, Clash),
+            (AlreadyExists, false, Missing, Clash),
+            (AlreadyExists, false, Unknown, Clash),
+            // No hard links: rename where nothing stands, or `old` itself (N2).
+            (Unsupported, false, Missing, Rename),
+            (Unsupported, true, Missing, Rename),
+            (Unsupported, true, SameFile, Rename),
+            (Unsupported, false, SameFile, Clash),
+            (Unsupported, true, Other, Clash),
+            (Unsupported, false, Other, Clash),
+            (Unsupported, true, Unknown, Failed),
+            (Unsupported, false, Unknown, Failed),
+        ];
+        for (link, same, target, step) in rows {
+            assert_eq!(
+                link_step(link, same, target),
+                step,
+                "{link:?} {same} {target:?}"
+            );
+        }
+    }
+
+    /// The step after a good link (B1): `NotFound` is moved; another error rolls back only
+    /// while `old` is still there, else keeps `new`; `old` is looked up only on such an error.
+    #[test]
+    fn after_link_table() {
+        let other = || Err(std::io::Error::other("remove failed"));
+        let not_found = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let asked = Cell::new(0);
+        let there = |v: bool| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                v
+            }
+        };
+        assert_eq!(after_link(&Ok(()), there(true)), AfterLink::Moved);
+        assert_eq!(after_link(&not_found(), there(true)), AfterLink::Moved);
+        assert_eq!(after_link(&not_found(), there(false)), AfterLink::Moved);
+        assert_eq!(asked.get(), 0, "old not looked up after a good remove");
+        assert_eq!(after_link(&other(), there(true)), AfterLink::RollBack);
+        assert_eq!(after_link(&other(), there(false)), AfterLink::KeepNew);
+        assert_eq!(asked.get(), 2);
+    }
+
+    /// B1: the remove step reports an error although `old` is gone (a retried network remove):
+    /// the rollback does not run, `new` keeps the only copy, the result is `Failed`.
+    #[test]
+    fn rename_rollback_never_removes_the_only_copy() {
+        let t = TempStore::new("move-only-copy");
+        let drum = t.put("drum.json", "drum bytes");
+        let kick = t.store.dir().join("kick.json");
+        let result = move_no_replace_with(&drum, &kick, |p| {
+            std::fs::remove_file(p)?;
+            Err(std::io::Error::other("retried remove"))
+        });
+        assert!(
+            matches!(result, Err(RenameError::Failed(PresetError::Io(..)))),
+            "{result:?}"
+        );
+        assert_eq!(bytes(&kick), b"drum bytes");
+        assert_eq!(file_names(t.store.dir()), ["kick.json"]);
+    }
+
+    /// B1's plain rollback: the remove step fails and `old` is still there: `new` is removed
+    /// again, `old` intact, the result is `Failed`.
+    #[test]
+    fn rename_rolls_back_while_the_old_name_stays() {
+        let t = TempStore::new("move-rollback");
+        let drum = t.put("drum.json", "drum bytes");
+        let kick = t.store.dir().join("kick.json");
+        let result = move_no_replace_with(&drum, &kick, |_| {
+            Err(std::io::Error::other("remove failed"))
+        });
+        assert!(
+            matches!(result, Err(RenameError::Failed(PresetError::Io(..)))),
+            "{result:?}"
+        );
+        assert_eq!(bytes(&drum), b"drum bytes");
+        assert_eq!(file_names(t.store.dir()), ["drum.json"]);
+    }
+
+    /// A move that fails touches neither the file nor the marker (the file first, the marker
+    /// second): the presets folder read-only. Skipped where the mode is not enforced (root).
+    #[cfg(unix)]
+    #[test]
+    fn rename_failure_keeps_the_file_and_the_marker() {
+        let t = TempStore::new("rename-fail");
+        let drum = t.put("Drum.json", "drum bytes");
+        t.store.set_default(Some("Drum")).expect("default");
+        set_mode(t.store.dir(), 0o555);
+        let result = rename(&t.store, "Drum", "Kick");
+        set_mode(t.store.dir(), 0o755);
+        if result.is_ok() {
+            eprintln!("read-only folder not enforced for this user: case skipped");
+            return;
+        }
+        assert!(
+            matches!(result, Err(RenameError::Failed(PresetError::Io(..)))),
+            "{result:?}"
+        );
+        assert_eq!(file_names(t.store.dir()), ["Drum.json"]);
+        assert_eq!(bytes(&drum), b"drum bytes");
+        assert_eq!(marker_text(&t).as_deref(), Some("Drum\n"));
+        assert_eq!(t.store.default_name().as_deref(), Some("Drum"));
+    }
+
+    /// The marker follows a rename of the default (N3): letter for letter always; in another
+    /// case only where the file system resolved it to this file (the rule's function, and the
+    /// real folder where it is case-blind); a Linux case-variant file keeps its marker.
+    #[test]
+    fn rename_moves_the_marker() {
+        let t = TempStore::new("rename-marker");
+        t.put("Drum.json", "drum bytes");
+        t.store.set_default(Some("Drum")).expect("default");
+        assert_eq!(
+            rename(&t.store, "Drum", "Kick"),
+            renamed("Kick", Follow::Moved)
+        );
+        assert_eq!(marker_text(&t).as_deref(), Some("Kick\n"));
+        assert_eq!(t.store.default_name().as_deref(), Some("Kick"));
+
+        let stems = |s: &[&str]| s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(marker_names("Drum", "Drum", false, &[]), "exact, even gone");
+        assert!(marker_names("drum", "Drum", true, &stems(&["Drum"])));
+        assert!(!marker_names("drum", "Drum", false, &stems(&["Drum"])));
+        assert!(!marker_names(
+            "drum",
+            "Drum",
+            true,
+            &stems(&["Drum", "drum"])
+        ));
+        assert!(!marker_names(
+            "Snare",
+            "Drum",
+            true,
+            &stems(&["Drum", "Snare"])
+        ));
+
+        let t = TempStore::new("rename-marker-case");
+        if case_sensitive(&t) {
+            let variant = t.put("drum.json", "variant bytes");
+            t.put("Drum.json", "drum bytes");
+            t.store.set_default(Some("drum")).expect("default");
+            assert_eq!(
+                rename(&t.store, "Drum", "Kick"),
+                renamed("Kick", Follow::NotDefault)
+            );
+            assert_eq!(file_names(t.store.dir()), ["Kick.json", "drum.json"]);
+            assert_eq!(bytes(&variant), b"variant bytes");
+            assert_eq!(marker_text(&t).as_deref(), Some("drum\n"));
+            assert_eq!(t.store.default_name().as_deref(), Some("drum"));
+        } else {
+            t.put("Drum.json", "drum bytes");
+            t.store.set_default(Some("drum")).expect("default");
+            assert_eq!(
+                rename(&t.store, "Drum", "Kick"),
+                renamed("Kick", Follow::Moved)
+            );
+            assert_eq!(marker_text(&t).as_deref(), Some("Kick\n"));
+        }
+    }
+
+    /// N3: a marker naming no file (`drum`, the file `Drum.json` on a case-sensitive folder) is
+    /// no default and is not rewritten by a rename of `Drum`.
+    #[cfg(unix)]
+    #[test]
+    fn rename_leaves_a_marker_that_named_no_file() {
+        let t = TempStore::new("rename-stale-marker");
+        if !case_sensitive(&t) {
+            eprintln!("case-blind folder: case skipped");
+            return;
+        }
+        t.put("Drum.json", "drum bytes");
+        t.store.set_default(Some("drum")).expect("default");
+        assert_eq!(t.store.default_name(), None);
+        assert_eq!(
+            rename(&t.store, "Drum", "Kick"),
+            renamed("Kick", Follow::NotDefault)
+        );
+        assert_eq!(marker_text(&t).as_deref(), Some("drum\n"));
+        assert_eq!(t.store.default_name(), None);
+    }
+
+    /// The marker's folder read-only: the file moves, the marker cannot: `Ok` with `NotMoved`.
+    /// Skipped where the mode is not enforced (root).
+    #[cfg(unix)]
+    #[test]
+    fn rename_reports_a_marker_not_moved() {
+        let t = TempStore::new("rename-marker-stuck");
+        t.put("Drum.json", "drum bytes");
+        t.store.set_default(Some("Drum")).expect("default");
+        let root = marker(&t).parent().expect("root").to_path_buf();
+        set_mode(&root, 0o555);
+        let result = rename(&t.store, "Drum", "Kick");
+        set_mode(&root, 0o755);
+        if result == renamed("Kick", Follow::Moved) {
+            eprintln!("read-only folder not enforced for this user: case skipped");
+            return;
+        }
+        let not_moved = matches!(
+            &result,
+            Ok(Renamed { name, default: Follow::NotMoved(PresetError::Io(..)) }) if name == "Kick"
+        );
+        assert!(not_moved, "{result:?}");
+        assert_eq!(file_names(t.store.dir()), ["Kick.json"]);
+        assert_eq!(bytes(&t.store.dir().join("Kick.json")), b"drum bytes");
+        assert_eq!(marker_text(&t).as_deref(), Some("Drum\n"));
+        assert_eq!(t.store.default_name(), None);
+    }
+
+    /// A rename of a preset that is not the default writes no marker: another preset's marker
+    /// keeps its text and mtime; without a marker none is made.
+    #[test]
+    fn rename_of_a_preset_that_is_not_the_default_writes_no_marker() {
+        let t = TempStore::new("rename-no-marker");
+        t.put("Drum.json", "drum bytes");
+        t.put("Kick.json", "kick bytes");
+        assert_eq!(
+            rename(&t.store, "Drum", "Snare"),
+            renamed("Snare", Follow::NotDefault)
+        );
+        assert!(!marker(&t).exists(), "no marker made");
+        t.store.set_default(Some("Kick")).expect("default");
+        age(&marker(&t));
+        let when = mtime(&marker(&t));
+        assert_eq!(
+            rename(&t.store, "Snare", "Hat"),
+            renamed("Hat", Follow::NotDefault)
+        );
+        assert_eq!(marker_text(&t).as_deref(), Some("Kick\n"));
+        assert_eq!(mtime(&marker(&t)), when);
+        assert_eq!(file_names(t.store.dir()), ["Hat.json", "Kick.json"]);
+    }
+
+    /// Remove deletes the file and, for the default, drops the marker.
+    #[test]
+    fn remove_deletes_and_drops_the_marker() {
+        let t = TempStore::new("remove");
+        t.store.save("Drum", &Preset::default()).expect("save");
+        t.put("Kick.json", "kick bytes");
+        t.store.set_default(Some("Drum")).expect("default");
+        assert_eq!(
+            t.store.remove("Drum"),
+            Ok(Removed {
+                gone_before: false,
+                default: Follow::Moved
+            })
+        );
+        assert_eq!(file_names(t.store.dir()), ["Kick.json"]);
+        assert!(!marker(&t).exists());
+        assert_eq!(t.store.default_name(), None);
+    }
+
+    /// A file already gone is no failure (F-4); a marker naming it is dropped all the same.
+    #[test]
+    fn remove_of_a_gone_file_is_no_failure() {
+        let t = TempStore::new("remove-gone");
+        let gone = Ok(Removed {
+            gone_before: true,
+            default: Follow::NotDefault,
+        });
+        assert_eq!(t.store.remove("Drum"), gone);
+        t.put("Kick.json", "kick bytes");
+        assert_eq!(t.store.remove("Drum"), gone);
+        t.store.set_default(Some("Drum")).expect("default");
+        assert_eq!(
+            t.store.remove("Drum"),
+            Ok(Removed {
+                gone_before: true,
+                default: Follow::Moved
+            })
+        );
+        assert!(!marker(&t).exists());
+        assert_eq!(file_names(t.store.dir()), ["Kick.json"]);
+    }
+
+    /// A remove that fails keeps the file and the marker (the presets folder read-only).
+    /// Skipped where the mode is not enforced (root).
+    #[cfg(unix)]
+    #[test]
+    fn remove_failure_keeps_the_file() {
+        let t = TempStore::new("remove-fail");
+        let drum = t.put("Drum.json", "drum bytes");
+        t.store.set_default(Some("Drum")).expect("default");
+        set_mode(t.store.dir(), 0o555);
+        let result = t.store.remove("Drum");
+        set_mode(t.store.dir(), 0o755);
+        if result.is_ok() {
+            eprintln!("read-only folder not enforced for this user: case skipped");
+            return;
+        }
+        assert!(matches!(result, Err(PresetError::Io(..))), "{result:?}");
+        assert_eq!(bytes(&drum), b"drum bytes");
+        assert_eq!(marker_text(&t).as_deref(), Some("Drum\n"));
+        assert_eq!(t.store.default_name().as_deref(), Some("Drum"));
+    }
+
+    /// Removing a preset that is not the default leaves the marker as it is.
+    #[test]
+    fn remove_leaves_another_presets_marker() {
+        let t = TempStore::new("remove-other");
+        t.put("Drum.json", "drum bytes");
+        t.put("Kick.json", "kick bytes");
+        t.store.set_default(Some("Kick")).expect("default");
+        assert_eq!(
+            t.store.remove("Drum"),
+            Ok(Removed {
+                gone_before: false,
+                default: Follow::NotDefault
+            })
+        );
+        assert_eq!(marker_text(&t).as_deref(), Some("Kick\n"));
+        assert_eq!(t.store.default_name().as_deref(), Some("Kick"));
+        assert_eq!(file_names(t.store.dir()), ["Kick.json"]);
+    }
+
+    /// The built-in has no file to remove, in any case; a name the listing rule refuses fails.
+    #[test]
+    fn remove_of_flat_is_refused() {
+        let t = TempStore::new("remove-flat");
+        t.put("Drum.json", "drum bytes");
+        t.store.set_default(Some("Flat")).expect("default");
+        for name in ["Flat", "flat"] {
+            assert_eq!(t.store.remove(name), Err(PresetError::BuiltIn), "{name}");
+        }
+        assert_eq!(t.store.remove("a/b"), Err(PresetError::InvalidName));
+        assert_eq!(marker_text(&t).as_deref(), Some("Flat\n"));
+        assert_eq!(file_names(t.store.dir()), ["Drum.json"]);
+    }
+}

@@ -5726,7 +5726,7 @@ mod b2_routing {
             N, N, C, C, p("Output(DragStart(1.0))"), C, N, p("Output(DragTo(1.1))"), N,
             p("Output(DragTo(-30.9))"), N, p("Output(DragTo(9.1))"), p("Output(DragEnd)"),
             // Ctrl: the reset; 100%.
-            N, N, p("Output(Reset)"), C, N, C, C, N,
+            N, N, p("Output(Reset)"), C, N, p("Output(Depth(Reset))"), C, N,
             // Right press; a left press, the leave, its release.
             N, C, C, C, N, N, N,
             // The display; a wheel.

@@ -98,6 +98,10 @@ pub struct Display {
     /// selected ([`draw::nodes::dot_form`]), the selection and every other layer as they are; a
     /// change redraws the overlay.
     pub size_list: bool,
+    /// The spectrum's colour style (the app's: [`view_held`] sets it; Two-tone by default).
+    /// Part of the backdrop's spectrum key ([`BackdropLayers::sync`]): a change redraws the
+    /// spectrum's layers, read by no [`Cleared`] condition of the other canvases.
+    pub analyzer_style: draw::analyzer::AnalyzerStyle,
 }
 
 impl Default for Display {
@@ -117,6 +121,7 @@ impl Default for Display {
             drawn_out: None,
             param_box: true,
             size_list: false,
+            analyzer_style: draw::analyzer::AnalyzerStyle::TwoTone,
         }
     }
 }
@@ -162,8 +167,8 @@ pub struct BackdropLayers {
     /// frequency view change, as [`Self::grid`].
     background: canvas::Cache,
     /// The post area ([`draw::analyzer`], `Part::Areas`): cleared when the spectra's frame
-    /// counter moves, one of them is switched on or off, or the analyzer range or the frequency
-    /// view changes; [`Self::traces`] likewise.
+    /// counter moves, one of them is switched on or off, the style changes, or the analyzer
+    /// range or the frequency view changes; [`Self::traces`] likewise.
     analyzer: canvas::Cache,
     /// The grid lines but the 0 dB line ([`draw::grid::lines_at`], L3), over the post area; the
     /// scale labels, the range button and the meter tracks are the upper canvases'.
@@ -187,10 +192,13 @@ pub struct BackdropLayers {
     analyzer_bypassed: canvas::Cache,
     /// See [`Self::analyzer_bypassed`].
     traces_bypassed: canvas::Cache,
-    /// (`Spectra::frame`, pre on, post on) last drawn; `None` = no spectra.
-    analyzer_drawn: Cell<Option<(u64, bool, bool)>>,
+    /// (`Spectra::frame`, pre on, post on, the style) last drawn; `None` = no spectra.
+    analyzer_drawn: Cell<Option<(u64, bool, bool, draw::analyzer::AnalyzerStyle)>>,
     /// Per-column scratch of the analyzer layer, reused across frames.
     columns: RefCell<draw::analyzer::Columns>,
+    /// The spectrum's paints, kept while the style, the palette and the maps stay
+    /// ([`draw::analyzer::Paints`]: the gradients are not rebuilt per spectrum update).
+    paints: RefCell<draw::analyzer::Paints>,
     /// The (display range, analyzer range, frequency view) last drawn.
     ranges: Cell<Option<(DisplayRange, AnalyzerRange, FreqView)>>,
     /// The palette the layers were last filled in ([`mode_changed`]).
@@ -354,7 +362,8 @@ impl BackdropLayers {
     /// [`Cleared::ALL`].
     pub fn sync(&self, display: &Display, spectra: Option<&Spectra<'_>>) -> Cleared {
         let moded = mode_changed(&self.drawn_in);
-        let analyzer = spectra.map(|s| (s.frame, s.pre.is_some(), s.post.is_some()));
+        let style = display.analyzer_style;
+        let analyzer = spectra.map(|s| (s.frame, s.pre.is_some(), s.post.is_some(), style));
         let last_analyzer = self.analyzer_drawn.replace(analyzer);
         let ranges = (display.range, display.analyzer_range, display.view);
         let Some(last) = self.ranges.replace(Some(ranges)) else {
@@ -971,7 +980,10 @@ impl canvas::Program<Message> for Backdrop<'_> {
             cache.draw(renderer, size, |f| {
                 if let Some(spectra) = spectra {
                     let mut columns = layers.columns.borrow_mut();
-                    draw::analyzer::draw(f, &layout, spectra, &mut columns, (part, bypassed));
+                    let mut paints = layers.paints.borrow_mut();
+                    let style = display.analyzer_style;
+                    let scratch = (&mut *columns, &mut *paints);
+                    draw::analyzer::draw(f, &layout, spectra, scratch, (part, style, bypassed));
                 }
             })
         };
@@ -1266,6 +1278,8 @@ pub fn display_of(state: &EqState) -> Display {
         param_box: state.switches.param_box,
         // The app's right-click layer, not the state's: [`view_held`] sets it.
         size_list: false,
+        // The app's, not the state's: [`view_held`] sets it.
+        analyzer_style: draw::analyzer::AnalyzerStyle::TwoTone,
     }
 }
 
@@ -1284,7 +1298,7 @@ pub fn view<'a>(
         regions,
         spectra,
         (meter, 0, false, 1.0, false, None),
-        false,
+        (false, draw::analyzer::AnalyzerStyle::TwoTone),
     )
 }
 
@@ -1295,7 +1309,8 @@ pub fn view<'a>(
 /// [`view`] draws at 1), whether the range drop-down is open ([`Display::range_open`]), and
 /// the band a held curve drag is drawing out (`drawn_out`: the app's
 /// `Interaction::drawing_out`, [`Display::drawn_out`]), and whether the
-/// window size list is open (`size_list`, [`Display::size_list`]).
+/// window size list is open (`size_list`, [`Display::size_list`]) with the spectrum's colour
+/// style (`analyzer_style`, [`Display::analyzer_style`]).
 #[must_use]
 pub fn view_held<'a>(
     state: &'a EqState,
@@ -1309,7 +1324,7 @@ pub fn view_held<'a>(
         bool,
         Option<sauceeq_dsp::band::BandId>,
     ),
-    size_list: bool,
+    (size_list, analyzer_style): (bool, draw::analyzer::AnalyzerStyle),
 ) -> Element<'a, Message> {
     let display = Display {
         meter,
@@ -1317,6 +1332,7 @@ pub fn view_held<'a>(
         range_open,
         drawn_out,
         size_list,
+        analyzer_style,
         ..display_of(state)
     };
     let graph = Graph {
@@ -2019,6 +2035,7 @@ pub(crate) mod layer_tests {
         let bands = draw::Bands {
             slots: snapshot.bands,
             selected,
+            ..draw::Bands::default()
         };
         let display = Display {
             range: snapshot.display_range,
@@ -2295,7 +2312,11 @@ pub(crate) mod layer_tests {
         let id = sauceeq_dsp::band::BandId::new(0).expect("id");
         Display {
             range,
-            bands: draw::Bands { slots, selected: 1 },
+            bands: draw::Bands {
+                slots,
+                selected: 1,
+                ..draw::Bands::default()
+            },
             hover: Some(crate::model::Hover::band(id)),
             ..Display::default()
         }
@@ -2470,6 +2491,7 @@ pub(crate) mod layer_tests {
         let bands = draw::Bands {
             slots: snapshot.bands,
             selected: 0b101,
+            ..draw::Bands::default()
         };
         let over = Canvas::new(BandsOnly(bands)).width(full).height(full);
         let stack = Stack::with_children([backdrop().into(), over.into()]);

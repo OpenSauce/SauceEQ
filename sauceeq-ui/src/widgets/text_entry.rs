@@ -29,7 +29,11 @@
 //! Ctrl, the platform's command modifier (Cmd on macOS), Alt or Super held is dropped (captured, nothing typed) unless
 //! `text_input` acts on it itself
 //! ([`entry_logic::drops_chord`](super::entry_logic::drops_chord)): baseview
-//! gives such a press its character as text, so Ctrl+Z would type "z".
+//! gives such a press its character as text, so Ctrl+Z would type "z". On
+//! macOS, Option without Ctrl / Cmd is no chord: it types its character ("@" is
+//! Option+L on a German layout), except a lone ASCII letter (baseview's
+//! fallback for an Option dead key). The platform is read once, in
+//! [`TextEntry::new`].
 //!
 //! One event per view: after the widget has published an [`EntryEvent`] it
 //! drops the rest of the event batch (keys captured, mouse events passed on)
@@ -73,7 +77,7 @@ use iced::{
 };
 
 use super::drag_value::VALUE_LINE_HEIGHT;
-use super::entry_logic::{self, EntryEvent, EntryKey};
+use super::entry_logic::{self, Chord, EntryEvent, EntryKey};
 use crate::graph::draw::scales::CAP_HEIGHT_EM;
 use crate::theme::{self, TEXT_SELECT};
 
@@ -508,6 +512,10 @@ pub struct TextEntry<'a, K, Message> {
     on_event: OnEvent<'a, K, Message>,
     /// The field's kind (its look).
     kind: FieldKind,
+    /// The chord rule's platform ([`entry_logic::drops_chord`]'s `macos`):
+    /// `cfg!(target_os = "macos")`; a test overrides it to drive the macOS rule
+    /// on any OS.
+    macos: bool,
 }
 
 impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> {
@@ -543,6 +551,7 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> 
             edited,
             on_event: Box::new(on_event),
             kind: FieldKind::Knob,
+            macos: cfg!(target_os = "macos"),
         }
         .kind(FieldKind::Knob)
         .padding(FieldKind::Knob.look().padding(VALUE_LINE_HEIGHT))
@@ -559,6 +568,14 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> 
             .size(look.text_px)
             .font(look.font)
             .align_x(look.align());
+        self
+    }
+
+    /// The chord rule's platform, overridden (tests only: the macOS rule on any OS).
+    #[cfg(test)]
+    #[must_use]
+    fn macos(mut self, macos: bool) -> Self {
+        self.macos = macos;
         self
     }
 
@@ -822,15 +839,19 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> Widget<Message, Theme, Ren
                 key,
                 physical_key,
                 modifiers,
-                text: Some(_),
+                text: Some(text),
                 ..
             }) = event
             && entry_logic::drops_chord(
-                modifiers.control(),
-                modifiers.command(),
-                modifiers.alt(),
-                modifiers.logo(),
+                Chord {
+                    control: modifiers.control(),
+                    command: modifiers.command(),
+                    alt: modifiers.alt(),
+                    logo: modifiers.logo(),
+                },
                 key.to_latin(*physical_key),
+                text,
+                self.macos,
             )
         {
             shell.capture_event();
@@ -1162,8 +1183,50 @@ mod tests {
         })
     }
 
+    /// [`chord`] on a physical key (the latin letter iced reads for a non-Latin character).
+    fn chord_on(c: &str, code: key::Code, modifiers: keyboard::Modifiers) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(c.into()),
+            modified_key: keyboard::Key::Character(c.into()),
+            physical_key: key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: Some(c.into()),
+            repeat: false,
+        })
+    }
+
     fn modifiers(m: keyboard::Modifiers) -> Event {
         Event::Keyboard(keyboard::Event::ModifiersChanged(m))
+    }
+
+    /// Issue #15, the macOS rule driven through the real `text_input` on any OS: German
+    /// Option+L "@" and Option+E "€" (physical KeyE, latin 'e') type; the dead-key fallback
+    /// "e" types nothing. Every press is captured (the host never sees it). With the
+    /// Linux / Windows rule all three are captured and nothing is typed.
+    #[test]
+    fn option_types_its_character_on_macos_only() {
+        use iced::event::Status::Captured;
+        let alt = keyboard::Modifiers::ALT;
+        for macos in [true, false] {
+            let entry = TextEntry::new(FieldId::Frequency, 0, "1000.0 Hz", Msg::Input, Msg::Entry)
+                .macos(macos);
+            let root: Element<'static, Msg> = container(column![entry]).padding(50).into();
+            let mut ui = Simulator::with_size(Settings::default(), WINDOW, root);
+            let status = ui.simulate([
+                modifiers(alt),
+                chord("@", alt),
+                chord_on("€", key::Code::KeyE, alt),
+                chord("e", alt),
+            ]);
+            assert_eq!(status[1..], [Captured; 3], "macos={macos} {status:?}");
+            let want = if macos {
+                vec![Msg::Input("@".into()), Msg::Input("@€".into())]
+            } else {
+                vec![]
+            };
+            assert_eq!(messages(ui), want, "macos={macos}");
+        }
     }
 
     /// INFERRED: Ctrl+Z, Ctrl+Y and Alt+A type nothing and go nowhere (captured);

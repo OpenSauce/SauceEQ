@@ -925,6 +925,13 @@ pub fn on_output_gain(regions: &Regions, window: Size, p: Point) -> bool {
     item_at(regions, window, p).is_some_and(|i| i.content == Content::Readout(Readout::OutputGain))
 }
 
+/// Whether `p` lies on "100%" of `regions` in `window` ([`Item::hit`]): where a press drags
+/// Depth.
+#[must_use]
+pub fn on_gain_scale(regions: &Regions, window: Size, p: Point) -> bool {
+    item_at(regions, window, p).is_some_and(|i| i.content == Content::Readout(Readout::GainScale))
+}
+
 /// The help item's text.
 pub const HELP_TEXT: &str = "?";
 

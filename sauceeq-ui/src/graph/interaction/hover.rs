@@ -158,7 +158,7 @@ pub fn readout_x(layout: &Layout, p: Point) -> Option<f64> {
 fn part(eq: &EqState, layout: &Layout, p: Point, target: Target) -> BandPart {
     match target {
         Target::Node(_) => BandPart::Dot,
-        Target::Area(band) if hit::near_own_curve(&eq.snapshot.band(band).params, layout, p) => {
+        Target::Area(band) if hit::near_own_curve(&hit::drawn(eq, band), layout, p) => {
             BandPart::Curve
         }
         _ => BandPart::Area,
@@ -189,8 +189,8 @@ pub fn look(bands: &Bands, layout: &Layout, hover: Option<Hover>) -> Option<Look
 
 /// The preview `hover` shows over `bands` ([`at`] holds none where a click creates nothing),
 /// the plug-in `bypassed` or not: the ghost node sits on the summed curve's row as drawn
-/// ([`hit::summed_row`], the row [`hit::composite_y`] gives the zones), so on the flat 0 dB row
-/// while bypassed.
+/// ([`hit::summed_row_at`] under the bands' Depth, the row [`hit::composite_y`] gives the zones),
+/// so on the flat 0 dB row while bypassed.
 #[must_use]
 pub fn look_on(
     bands: &Bands,
@@ -198,6 +198,8 @@ pub fn look_on(
     hover: Option<Hover>,
     bypassed: bool,
 ) -> Option<Look> {
+    // The ghost's row is the summed curve's as drawn, under the bands' Depth.
+    let (summed_row_at, scale) = (hit::summed_row_at, bands.gain_scale);
     Some(match hover?.preview? {
         Preview::Background { x, y } => {
             let pointer = Point::new(x, y);
@@ -208,7 +210,7 @@ pub fn look_on(
             }
         }
         Preview::Curve { x } => Look::Ghost {
-            centre: Point::new(x, hit::summed_row(layout, &bands.slots, bypassed, x)),
+            centre: Point::new(x, summed_row_at(layout, &bands.slots, (bypassed, scale), x)),
         },
     })
 }

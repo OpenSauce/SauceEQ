@@ -22,6 +22,13 @@
 //!   size or a step chosen there does what it does from the grip (`menus::window_size`). The
 //!   window and the monitor are asked when the menu opens ([`Target::Help`]'s lists). Every rule
 //!   of this list holds for the whole path, the next rule included.
+//! - On the product the third well's last row, `Analyzer colours ▸` (after `Window size ▸`),
+//!   opens the analyzer colours list as its submenu, beside the menu to its left, its first row
+//!   level with its own (`context::items::analyzer_colours_rows`: `Grey`, `Two-tone`, `Prism`,
+//!   `Heat`, the style in force checked). A click on a style draws the spectrum in it at once in
+//!   every window on the kept settings' holder, keeps it on the machine
+//!   (`settings::KeptHolder::set_analyzer_colours`) and closes the menu; no host parameter, no
+//!   undo state, not in the session or a preset.
 //! - On the product the last row, `About SauceEQ`, in its own group after a separator,
 //!   opens the about view (`crate::about`) as every row acts: a click on it, the menu closed.
 //! - A left press on the empty display or the overall curve that closes it goes on to the display,
@@ -60,6 +67,7 @@ use super::context::{Command, Row};
 use super::window_size::Lists;
 use crate::backend::{DisplaySwitch, DisplaySwitches};
 use crate::bar::layout;
+use crate::graph::draw::analyzer::AnalyzerStyle;
 use crate::regions::{HelpMenuPlace, Regions};
 use crate::widgets::menu as light;
 
@@ -67,6 +75,10 @@ use crate::widgets::menu as light;
 pub const DROP_PX: f32 = 2.0;
 
 const _: () = assert!(DROP_PX >= 0.0);
+
+/// The product's third well's last row: it opens the analyzer colours list
+/// ([`analyzer_colours_row`]).
+pub const ANALYZER_COLOURS: &str = "Analyzer colours";
 
 /// The product's last row, in its own group: it opens the about view
 /// ([`Command::About`]).
@@ -100,14 +112,38 @@ pub fn row_of(switch: DisplaySwitch) -> usize {
     ORDER.iter().position(|&s| s == switch).unwrap_or(0)
 }
 
-/// The menu's rows top to bottom: the switches of the menu's second well ([`ORDER`]), each
-/// checked while its switch is on in `switches`; then, with `lists` (the product's menu,
-/// [`has_window_size`]), a separator and the third well, `Window size ▸` opening the size
-/// list as its submenu (`window_size::help_row`), then a separator and the last well,
-/// [`ABOUT`] (`About SauceEQ` the last row, in its own group). Its other rows
-/// are not built yet.
+/// [`rows_checking`] as a new instance shows them: Two-tone, the default style, checked in the
+/// analyzer colours list.
 #[must_use]
 pub fn rows(switches: DisplaySwitches, lists: Option<&Lists>) -> Vec<Row> {
+    rows_checking(switches, lists, AnalyzerStyle::default())
+}
+
+/// The `?` menu's `Analyzer colours ▸` row: the analyzer colours list as its submenu, `style`
+/// checked.
+#[must_use]
+pub fn analyzer_colours_row(style: AnalyzerStyle) -> Row {
+    Row::Submenu {
+        label: ANALYZER_COLOURS.to_owned(),
+        rows: super::context::items::analyzer_colours_rows(style),
+    }
+}
+
+/// The menu's rows top to bottom, by the menu's wells in their order, each holding the rows of it
+/// that exist (a well with none is not drawn), a separator between wells: the switches of the
+/// menu's second well ([`ORDER`]), each checked while its switch is on in `switches`; then, with
+/// `lists` (the product's menu, [`has_window_size`]), the third well — `Window size ▸` opening
+/// the size list as its submenu (`window_size::help_row`), then `Analyzer colours ▸` opening the
+/// analyzer colours list with `style` checked ([`analyzer_colours_row`]) — and the last well,
+/// [`ABOUT`] (`About SauceEQ` the last row, in its own group). Its other rows are not built
+/// yet; the rows' tops and the menu's height follow from the rows present (the light menu's
+/// layout), never from a figure here.
+#[must_use]
+pub fn rows_checking(
+    switches: DisplaySwitches,
+    lists: Option<&Lists>,
+    style: AnalyzerStyle,
+) -> Vec<Row> {
     let row = |&switch: &DisplaySwitch| Row::Action {
         label: label(switch).to_owned(),
         command: Command::Switch(switch),
@@ -118,6 +154,7 @@ pub fn rows(switches: DisplaySwitches, lists: Option<&Lists>) -> Vec<Row> {
     if let Some(lists) = lists {
         rows.push(Row::Separator);
         rows.push(super::window_size::help_row(lists));
+        rows.push(analyzer_colours_row(style));
         rows.push(Row::Separator);
         rows.push(Row::Action {
             label: ABOUT.to_owned(),

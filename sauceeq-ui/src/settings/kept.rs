@@ -1,9 +1,10 @@
 //! The kept UI settings, one holder per host process.
-//! The light / dark mode is its first field. A later kept setting
+//! The light / dark mode is its first field, the analyzer's colour style its second. A later kept setting
 //! (one value per user on this computer, never in a session or a preset) joins as one more field
 //! of [`Kept`] and [`Seen`] (and of [`super::Settings`]), one more line in [`Kept::first`],
-//! [`Kept::write`], [`Seen::of`], [`Seen::wrote`] and [`KeptHolder::open`], and a getter and
-//! setter here — not a second holder.
+//! [`Kept::write_changed`], [`Seen::of`], [`Seen::wrote_changed`] and [`KeptHolder::open`], and a
+//! getter and setter here — not a second holder. A change writes only the field it changed, so it
+//! never puts back an older value of another field that a second process wrote since.
 //!
 //! - **One holder per process** ([`KeptHolder::process`]): the plug-in's editor hands it to each
 //!   app it builds, beside `BandClipboard::process()`; every window applies its values in its own
@@ -12,9 +13,10 @@
 //!   folder of its own ([`KeptHolder::on_file`]).
 //! - **Kept per user on this computer** in the settings file ([`super::Settings`]), outside the
 //!   host's project and every preset: read when an editor opens ([`KeptHolder::open`]), on the
-//!   editor's UI thread, and written on each change ([`KeptHolder::set_mode`]).
+//!   editor's UI thread, and written on each change ([`KeptHolder::set_mode`],
+//!   [`KeptHolder::set_analyzer_colours`]).
 //! - **At the first opening in a process** each field takes its kept value, or its default with
-//!   none kept or none readable (the mode: dark); nothing is shown, nothing fails. **At a
+//!   none kept or none readable (the mode: dark; the colour style: Two-tone); nothing is shown, nothing fails. **At a
 //!   later opening** a field takes its kept value only if another process changed it since this
 //!   holder last read or wrote it; otherwise the process's value stays.
 //! - **A write that fails** (L-a) changes nothing on disk ([`super::SettingsFile::
@@ -39,10 +41,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::{Settings, SettingsFile};
+use crate::graph::draw::analyzer::AnalyzerStyle;
 use crate::theme::Mode;
 
 /// The mode with none kept (dark is the default).
 pub const DEFAULT_MODE: Mode = Mode::Dark;
+
+/// The analyzer's colour style with none kept (Two-tone is the default).
+pub const DEFAULT_ANALYZER_COLOURS: AnalyzerStyle = AnalyzerStyle::TwoTone;
 
 /// The file's name of `mode`.
 #[must_use]
@@ -63,27 +69,63 @@ pub fn mode_from_name(name: &str) -> Option<Mode> {
     }
 }
 
+/// The file's name of the analyzer colour style `style`.
+#[must_use]
+pub const fn analyzer_colours_name(style: AnalyzerStyle) -> &'static str {
+    match style {
+        AnalyzerStyle::Grey => "grey",
+        AnalyzerStyle::TwoTone => "two-tone",
+        AnalyzerStyle::Prism => "prism",
+        AnalyzerStyle::Heat => "heat",
+    }
+}
+
+/// The analyzer colour style the file's `name` stands for; `None` for any other text (read as
+/// none kept).
+#[must_use]
+pub fn analyzer_colours_from_name(name: &str) -> Option<AnalyzerStyle> {
+    match name {
+        "grey" => Some(AnalyzerStyle::Grey),
+        "two-tone" => Some(AnalyzerStyle::TwoTone),
+        "prism" => Some(AnalyzerStyle::Prism),
+        "heat" => Some(AnalyzerStyle::Heat),
+        _ => None,
+    }
+}
+
 /// The kept settings' values in force: one field per kept setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Kept {
     /// The colour mode every window on the holder applies.
     pub mode: Mode,
+    /// The colour style every window on the holder draws the spectrum in.
+    pub analyzer_colours: AnalyzerStyle,
 }
 
 impl Kept {
     /// Every field at its default: a holder before its first opening.
-    pub const DEFAULT: Kept = Kept { mode: DEFAULT_MODE };
+    pub const DEFAULT: Kept = Kept {
+        mode: DEFAULT_MODE,
+        analyzer_colours: DEFAULT_ANALYZER_COLOURS,
+    };
 
     /// The values of a first opening: each kept value in `read`, else the field's default.
     fn first(read: &Settings) -> Kept {
         Kept {
             mode: read.mode.unwrap_or(DEFAULT_MODE),
+            analyzer_colours: read.analyzer_colours.unwrap_or(DEFAULT_ANALYZER_COLOURS),
         }
     }
 
-    /// Every field into `settings`: a write keeps every value the holder holds.
-    fn write(self, settings: &mut Settings) {
-        settings.mode = Some(self.mode);
+    /// The fields that differ from `before` into `settings`; every other field keeps what the
+    /// file holds (another process may have written it since this holder read it).
+    fn write_changed(self, before: Kept, settings: &mut Settings) {
+        if self.mode != before.mode {
+            settings.mode = Some(self.mode);
+        }
+        if self.analyzer_colours != before.analyzer_colours {
+            settings.analyzer_colours = Some(self.analyzer_colours);
+        }
     }
 }
 
@@ -91,18 +133,26 @@ impl Kept {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Seen {
     mode: Option<Mode>,
+    analyzer_colours: Option<AnalyzerStyle>,
 }
 
 impl Seen {
     /// What a read found.
     fn of(read: &Settings) -> Seen {
-        Seen { mode: read.mode }
+        Seen {
+            mode: read.mode,
+            analyzer_colours: read.analyzer_colours,
+        }
     }
 
-    /// What a successful write of `values` left on disk.
-    fn wrote(values: Kept) -> Seen {
-        Seen {
-            mode: Some(values.mode),
+    /// What a successful [`Kept::write_changed`] of `values` over `before` left on disk: the
+    /// changed fields; the others as this holder last saw them.
+    fn wrote_changed(&mut self, values: Kept, before: Kept) {
+        if values.mode != before.mode {
+            self.mode = Some(values.mode);
+        }
+        if values.analyzer_colours != before.analyzer_colours {
+            self.analyzer_colours = Some(values.analyzer_colours);
         }
     }
 }
@@ -206,6 +256,12 @@ impl KeptHolder {
         self.values().mode
     }
 
+    /// The colour style every window on the holder draws the spectrum in now.
+    #[must_use]
+    pub fn analyzer_colours(&self) -> AnalyzerStyle {
+        self.values().analyzer_colours
+    }
+
     /// The read when an editor opens (module docs: the first opening takes each kept value or
     /// its default; a later one a kept value only if another process changed it). Returns the
     /// values the new window opens with. A change wakes the windows already open. Runs on the
@@ -225,6 +281,11 @@ impl KeptHolder {
             if state.opened {
                 let State { values, seen, .. } = &mut *state;
                 follow(&mut values.mode, &mut seen.mode, read.mode);
+                follow(
+                    &mut values.analyzer_colours,
+                    &mut seen.analyzer_colours,
+                    read.analyzer_colours,
+                );
             } else {
                 state.opened = true;
                 state.values = Kept::first(&read);
@@ -249,11 +310,23 @@ impl KeptHolder {
         self.change(|values| values.mode = mode)
     }
 
+    /// The analyzer colours list's choice (`SauceApp`'s one point that changes the style): the
+    /// holder takes `style`, every window on it is woken, then the file is written, as
+    /// [`Self::set_mode`]. A `style` already held changes nothing.
+    ///
+    /// # Errors
+    /// The file-system error of the write. The holder and the open windows keep `style`; the
+    /// file on disk is as it was (module docs, L-a).
+    pub fn set_analyzer_colours(&self, style: AnalyzerStyle) -> io::Result<()> {
+        self.change(|values| values.analyzer_colours = style)
+    }
+
     /// Applies `edit` to the values; on a change wakes every window, then writes the file.
     fn change(&self, edit: impl FnOnce(&mut Kept)) -> io::Result<()> {
+        let before;
         {
             let mut state = lock(&self.inner.state);
-            let before = state.values;
+            before = state.values;
             edit(&mut state.values);
             if state.values == before {
                 return Ok(());
@@ -268,8 +341,8 @@ impl KeptHolder {
         // The holder's values now, not the edit's: a change on another window that wrote first
         // and a change that waited here both leave the file at the newest values.
         let current = self.values();
-        locked.update(|settings| current.write(settings))?;
-        lock(&self.inner.state).seen = Seen::wrote(current);
+        locked.update(|settings| current.write_changed(before, settings))?;
+        lock(&self.inner.state).seen.wrote_changed(current, before);
         Ok(())
     }
 

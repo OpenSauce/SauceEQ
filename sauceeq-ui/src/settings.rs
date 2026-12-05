@@ -5,6 +5,7 @@
 //!
 //! ```json
 //! {
+//!   "analyzer_colours": "prism",
 //!   "format": 1,
 //!   "mode": "light",
 //!   "window": { "100": { "height": 800.0, "scaling": 150, "width": 1400.0 } }
@@ -13,7 +14,7 @@
 //!
 //! - **One format, one field per value** ([`Settings`]): the window's new-instance defaults
 //!   ([`crate::window::WindowFile`]) and the kept UI settings ([`kept`]: the light /
-//!   dark mode), each
+//!   dark mode, the analyzer's colour style), each
 //!   read in [`Settings::parse`] and written in [`Settings::to_text`] — not a second file. Every write is a read-modify-write of the whole
 //!   file ([`SettingsFile::update`]), so one value's write keeps the others.
 //! - **Reading never fails and never blocks** ([`SettingsFile::read`]):
@@ -56,6 +57,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
+use crate::graph::draw::analyzer::AnalyzerStyle;
 use crate::theme::Mode;
 use crate::window::WindowFile;
 
@@ -81,6 +83,8 @@ const FIELD_FORMAT: &str = "format";
 const FIELD_WINDOW: &str = "window";
 /// See [`FIELD_FORMAT`].
 const FIELD_MODE: &str = "mode";
+/// See [`FIELD_FORMAT`].
+const FIELD_ANALYZER_COLOURS: &str = "analyzer_colours";
 
 /// Every setting the machine keeps (module docs: one field per value).
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -90,6 +94,10 @@ pub struct Settings {
     /// The kept light / dark mode: `"dark"` or `"light"` in the file; `None` — none
     /// kept — for a missing field or any other value, and then the field is not written.
     pub mode: Option<Mode>,
+    /// The kept analyzer colour style: `"grey"`, `"two-tone"`, `"prism"` or `"heat"` in the
+    /// file; `None` — none kept — for a missing field or any other value, and then the field is
+    /// not written.
+    pub analyzer_colours: Option<AnalyzerStyle>,
 }
 
 impl Settings {
@@ -111,6 +119,10 @@ impl Settings {
                 .get(FIELD_MODE)
                 .and_then(Value::as_str)
                 .and_then(kept::mode_from_name),
+            analyzer_colours: fields
+                .get(FIELD_ANALYZER_COLOURS)
+                .and_then(Value::as_str)
+                .and_then(kept::analyzer_colours_from_name),
         }
     }
 
@@ -123,6 +135,10 @@ impl Settings {
         fields.insert(FIELD_WINDOW.to_owned(), self.window.to_value());
         if let Some(mode) = self.mode {
             fields.insert(FIELD_MODE.to_owned(), Value::from(kept::mode_name(mode)));
+        }
+        if let Some(style) = self.analyzer_colours {
+            let name = kept::analyzer_colours_name(style);
+            fields.insert(FIELD_ANALYZER_COLOURS.to_owned(), Value::from(name));
         }
         // A `Value` of finite numbers: serialisation cannot fail; an empty string would read
         // back as the defaults, never as wrong settings.

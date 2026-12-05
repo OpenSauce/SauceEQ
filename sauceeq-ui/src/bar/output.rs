@@ -1,10 +1,10 @@
 //! The bottom strip's output controls: what they
-//! show ([`Output`], the two texts) and the output-gain drag ([`GainDrag`]) and Ctrl+click reset
-//! ([`OutputEvent::Reset`]), pure and tested.
+//! show ([`Output`], the two texts) and the press-and-drag of either text ([`GainDrag`], the output
+//! gain or Depth: [`Dragged`]) and its Ctrl+press reset ([`Step::Reset`]), pure and tested.
 //! Rates not measured yet are named constants tagged INFERRED.
 
-use crate::backend::OutputState;
-use crate::backend::params::OUTPUT_GAIN_MAX_DB;
+use crate::backend::params::{GAIN_SCALE_MAX, GAIN_SCALE_MIN, OUTPUT_GAIN_MAX_DB};
+use crate::backend::{OutputParam, OutputState};
 use crate::knob::constants::FINE_RATIO_PLACEHOLDER;
 use crate::widgets::constants::DRAG_THRESHOLD_PX_PLACEHOLDER;
 
@@ -25,7 +25,15 @@ pub const OUTPUT_GAIN_FLOOR_DB: f64 = -100.0;
 // User hands-on 2026-11-13: "Gain output also resets to 0".
 pub const OUTPUT_GAIN_RESET_DB: f64 = 0.0;
 
+/// Depth change per pixel of vertical drag on "100%" (up = more): 1 %.
+// Our own rule: the bar's "100%" text drags Depth.
+pub const OUTPUT_DRAG_SCALE_PER_PX: f64 = 0.01;
+/// What Ctrl+press on "100%" resets Depth to (100 %).
+// Our own rule: Ctrl+click resets Depth to 100 %, as Ctrl+click resets a knob.
+pub const GAIN_SCALE_RESET: f64 = 1.0;
+
 const _: () = assert!(OUTPUT_GAIN_RESET_DB == 0.0);
+const _: () = assert!(OUTPUT_DRAG_SCALE_PER_PX == 0.01 && GAIN_SCALE_RESET == 1.0);
 
 /// What the bars show of the output section: Bypass, the two output texts and the three modes
 /// the output button's slots show.
@@ -73,18 +81,117 @@ impl Default for Output {
 pub enum OutputEvent {
     /// A click on the Bypass icon: global bypass toggled, one host gesture.
     ToggleBypass,
-    /// The output-gain press passed the threshold: the host gesture opens, then this value.
+    /// The output gain's [`Step::Start`] (dB).
     DragStart(f64),
-    /// The drag moved: this value inside the open gesture.
+    /// The output gain's [`Step::To`] (dB).
     DragTo(f64),
-    /// The drag ended (its release, wherever it lands, or a new press after a lost release).
+    /// The output gain's [`Step::End`].
     DragEnd,
-    /// A left press with Ctrl held on the output-gain text: the output gain back to
-    /// [`OUTPUT_GAIN_RESET_DB`] as one host gesture, nothing when it is there already; a drag
-    /// whose release was lost is ended first. The press starts no drag.
+    /// The output gain's [`Step::Reset`] (to [`OUTPUT_GAIN_RESET_DB`]).
+    Reset,
+    /// A step of the drag on "100%" or its reset (to [`GAIN_SCALE_RESET`]). The output gain's
+    /// steps keep their own variants above, so one message names the parameter either way
+    /// ([`Dragged::event`], [`OutputEvent::drag`]).
+    Depth(Step),
+}
+
+impl OutputEvent {
+    /// The parameter and step of a drag event; `None` for [`OutputEvent::ToggleBypass`].
+    #[must_use]
+    pub const fn drag(self) -> Option<(Dragged, Step)> {
+        match self {
+            Self::ToggleBypass => None,
+            Self::DragStart(v) => Some((Dragged::Gain, Step::Start(v))),
+            Self::DragTo(v) => Some((Dragged::Gain, Step::To(v))),
+            Self::DragEnd => Some((Dragged::Gain, Step::End)),
+            Self::Reset => Some((Dragged::Gain, Step::Reset)),
+            Self::Depth(step) => Some((Dragged::Depth, step)),
+        }
+    }
+}
+
+/// One step of a bar drag ([`GainDrag`]) or its reset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    /// The press passed the threshold: the host gesture opens, then this value.
+    Start(f64),
+    /// The drag moved: this value inside the open gesture.
+    To(f64),
+    /// The drag ended (its release, wherever it lands, or a new press after a lost release).
+    End,
+    /// A left press with Ctrl held on the text: the parameter back to its reset value
+    /// ([`Dragged::reset`]) as one host gesture, nothing when it is there already; a bar drag
+    /// whose release was lost (of either parameter) is ended first. The press starts no drag.
     // INFERRED: on the press, as the panel knobs' reset (`knob::interaction`); press
     // against release is unmeasured.
     Reset,
+}
+
+/// The parameter a bar drag moves: the output gain (its text, dB) or Depth ("100%", a factor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dragged {
+    /// The output gain, dB.
+    Gain,
+    /// Depth (1.0 = 100 %).
+    Depth,
+}
+
+impl Dragged {
+    /// The host parameter.
+    #[must_use]
+    pub const fn param(self) -> OutputParam {
+        match self {
+            Self::Gain => OutputParam::Gain,
+            Self::Depth => OutputParam::GainScale,
+        }
+    }
+
+    /// What Ctrl+press on its text resets it to.
+    #[must_use]
+    pub const fn reset(self) -> f64 {
+        match self {
+            Self::Gain => OUTPUT_GAIN_RESET_DB,
+            Self::Depth => GAIN_SCALE_RESET,
+        }
+    }
+
+    /// The message of `step` on this parameter.
+    #[must_use]
+    pub const fn event(self, step: Step) -> OutputEvent {
+        match (self, step) {
+            (Self::Depth, step) => OutputEvent::Depth(step),
+            (Self::Gain, Step::Start(v)) => OutputEvent::DragStart(v),
+            (Self::Gain, Step::To(v)) => OutputEvent::DragTo(v),
+            (Self::Gain, Step::End) => OutputEvent::DragEnd,
+            (Self::Gain, Step::Reset) => OutputEvent::Reset,
+        }
+    }
+
+    /// The change per pixel of vertical drag, up = more.
+    const fn per_px(self) -> f64 {
+        match self {
+            Self::Gain => OUTPUT_DRAG_DB_PER_PX,
+            Self::Depth => OUTPUT_DRAG_SCALE_PER_PX,
+        }
+    }
+
+    /// `v` in the parameter's range: [`clamp_gain`], or Depth's
+    /// [`GAIN_SCALE_MIN`] … [`GAIN_SCALE_MAX`].
+    #[must_use]
+    pub fn clamp(self, v: f64) -> f64 {
+        match self {
+            Self::Gain => clamp_gain(v),
+            Self::Depth => v.clamp(GAIN_SCALE_MIN, GAIN_SCALE_MAX),
+        }
+    }
+
+    /// Where a drag pressed at `v` counts from: −∞ as the gain's floor.
+    fn origin(self, v: f64) -> f64 {
+        match self {
+            Self::Gain => v.max(OUTPUT_GAIN_FLOOR_DB),
+            Self::Depth => v,
+        }
+    }
 }
 
 /// "100%": the Depth × 100, rounded to an integer.
@@ -119,7 +226,8 @@ pub fn clamp_gain(db: f64) -> f64 {
     }
 }
 
-/// A left press on the output-gain text and the drag it becomes. Once the vertical
+/// A left press on the output-gain text or "100%" and the drag it becomes, on its parameter
+/// ([`Dragged`]: its rate per pixel and range; one rule for both, review C22). Once the vertical
 /// travel from the press reaches [`OUTPUT_DRAG_THRESHOLD_PX`] the value follows the pointer by
 /// its whole displacement from the press point, as the dot drag does, clamped
 /// only in what is sent, so a drag past an end comes back once the pointer does. A Shift change
@@ -129,14 +237,16 @@ pub fn clamp_gain(db: f64) -> f64 {
 // threshold, −∞ at the press counted as the floor, and the overshoot past an end.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GainDrag {
+    /// The parameter it moves.
+    dragged: Dragged,
     /// Pointer row at the press.
     press_y: f32,
     /// Whether the threshold was passed: the host gesture is open.
     started: bool,
     /// The row the value is measured from: the press, or the last Shift re-base.
     origin_y: f32,
-    /// The unclamped value at `origin_y`, dB.
-    origin_db: f64,
+    /// The unclamped value at `origin_y`.
+    origin: f64,
     /// Shift held (fine rate) as of the last move.
     fine: bool,
     /// Pointer row of the last move.
@@ -144,17 +254,24 @@ pub struct GainDrag {
 }
 
 impl GainDrag {
-    /// A press at row `y` with the output gain at `gain_db`.
+    /// A press at row `y` on the text of `dragged`, its value `value`.
     #[must_use]
-    pub fn press(y: f32, gain_db: f64) -> Self {
+    pub fn press(dragged: Dragged, y: f32, value: f64) -> Self {
         Self {
+            dragged,
             press_y: y,
             started: false,
             origin_y: y,
-            origin_db: gain_db.max(OUTPUT_GAIN_FLOOR_DB),
+            origin: dragged.origin(value),
             fine: false,
             last_y: y,
         }
+    }
+
+    /// The parameter it moves.
+    #[must_use]
+    pub const fn dragged(&self) -> Dragged {
+        self.dragged
     }
 
     /// Whether the press became a drag (its host gesture is open).
@@ -165,12 +282,13 @@ impl GainDrag {
 
     /// The unclamped value with the pointer at row `y`.
     fn at(&self, y: f32) -> f64 {
+        let per_px = self.dragged.per_px();
         let rate = if self.fine {
-            OUTPUT_DRAG_DB_PER_PX * OUTPUT_DRAG_FINE_RATIO
+            per_px * OUTPUT_DRAG_FINE_RATIO
         } else {
-            OUTPUT_DRAG_DB_PER_PX
+            per_px
         };
-        self.origin_db + f64::from(self.origin_y - y) * rate
+        self.origin + f64::from(self.origin_y - y) * rate
     }
 
     /// The pointer moved to row `y` with Shift held or not: the drag's start or its next value,
@@ -181,13 +299,15 @@ impl GainDrag {
                 return None;
             }
             (self.started, self.fine, self.last_y) = (true, fine, y);
-            return Some(OutputEvent::DragStart(clamp_gain(self.at(y))));
+            let start = Step::Start(self.dragged.clamp(self.at(y)));
+            return Some(self.dragged.event(start));
         }
         if fine != self.fine {
-            (self.origin_db, self.origin_y) = (self.at(self.last_y), self.last_y);
+            (self.origin, self.origin_y) = (self.at(self.last_y), self.last_y);
             self.fine = fine;
         }
         self.last_y = y;
-        Some(OutputEvent::DragTo(clamp_gain(self.at(y))))
+        let to = Step::To(self.dragged.clamp(self.at(y)));
+        Some(self.dragged.event(to))
     }
 }
