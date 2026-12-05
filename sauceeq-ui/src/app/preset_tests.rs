@@ -3658,6 +3658,7 @@ mod delete {
     use super::rename::{folder, low_loaded, names};
     use super::*;
     use crate::app::Deleted;
+    #[cfg(unix)]
     use crate::bar::message::Failure;
     use crate::menus::context;
 

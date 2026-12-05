@@ -1681,10 +1681,12 @@ mod tests {
         };
         let mut onset = vec![0.0f32; rate / 5];
         onset.extend(sine(hz, -12.0, rate / 2));
+        // Frozen draws the highest level unfrozen has drawn: the same rise, and where a frame of
+        // the steady tone comes out a hair lower, unfrozen follows it down and frozen does not.
         let mut peak = f32::NEG_INFINITY;
         for (i, (f, u)) in both(&mut frozen, &mut free, &onset).into_iter().enumerate() {
-            assert_eq!(f.to_bits(), u.to_bits(), "rise, poll {i}: {f} vs {u}");
             peak = peak.max(u);
+            assert_eq!(f.to_bits(), peak.to_bits(), "rise, poll {i}: {f} vs {u}");
         }
         let fall = both(&mut frozen, &mut free, &vec![0.0f32; rate]);
         peak = fall.iter().fold(peak, |m, p| m.max(p.1));

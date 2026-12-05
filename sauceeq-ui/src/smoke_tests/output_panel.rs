@@ -316,7 +316,7 @@ fn i13_depth_ctrl_click_resets_to_100() {
     depth_drag_moves(&mut rig);
     rig.release();
     rig.mock.clear_calls();
-    set_mods(&mut rig, Modifiers::CTRL);
+    set_mods(&mut rig, Modifiers::COMMAND);
     let r = area(&rig, Control::Depth);
     rig.move_to(r.x + 15.0, r.center_y());
     rig.press();
@@ -686,7 +686,7 @@ fn i13_output_knob_ctrl_click_resets_to_0_db() {
     rig.release();
     gain_is(&rig, 7.2);
     rig.mock.clear_calls();
-    set_mods(&mut rig, Modifiers::CTRL);
+    set_mods(&mut rig, Modifiers::COMMAND);
     knob_drag(&mut rig, &[]);
     gain_is(&rig, 0.0);
     assert_eq!(on(&rig, GAIN), ['b', 's', 'e'], "reset on the press");
