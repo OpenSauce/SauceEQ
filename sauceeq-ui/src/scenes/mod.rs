@@ -180,6 +180,9 @@ pub enum Step {
     /// A click on the top bar's analyzer button: the analyzer drawer opens; the settle runs its
     /// fade out to α 1 (`analyzer-panel-open`).
     AnalyzerPanel,
+    /// A left press on this setting's value in the open analyzer drawer: its choice list opens
+    /// (`crate::menus::analyzer`; `analyzer-list-open`).
+    AnalyzerList(crate::hoverpanel::controls::Setting),
 }
 
 /// Moves a [`Step::HeldDrag`] makes: `scripts/pointer.sh moverel` over 600 ms at 8 ms per step
@@ -555,6 +558,18 @@ impl Scene {
                         at,
                     };
                     app.update(Message::HoverPanel(click));
+                    continue;
+                }
+                Step::AnalyzerList(setting) => {
+                    use crate::hoverpanel::{Control, Input};
+                    let press = Input::Press {
+                        control: Control::Setting(setting),
+                        lost: None,
+                        at: std::time::Instant::now(),
+                        pos: Point::ORIGIN,
+                        mods: iced::keyboard::Modifiers::empty(),
+                    };
+                    app.update(Message::Drawer(press));
                     continue;
                 }
                 Step::GripPress => {
@@ -1967,6 +1982,26 @@ pub fn analyzer_panel_open() -> Scene {
     }
 }
 
+/// `analyzer-list-open`: `analyzer-panel-open` with a press on Range's value: its choice list
+/// open under the value — `60 dB`, `90 dB` (checked), `120 dB` —, the value in its list-open
+/// fill; the mouse outside; dark.
+#[must_use]
+pub fn analyzer_list_open() -> Scene {
+    use crate::hoverpanel::controls::Setting;
+    let state = SceneState {
+        steps: vec![Step::AnalyzerPanel, Step::AnalyzerList(Setting::Range)],
+        ..SceneState::default()
+    };
+    Scene {
+        id: "analyzer-list-open",
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state,
+        demo: None,
+        regions: &Regions::PRODUCT,
+    }
+}
+
 /// The smallest window (`window::MIN_UI_SIZE`), logical px.
 pub const SMALLEST_SIZE: Size = Size::new(920.0, 384.0);
 
@@ -2145,6 +2180,7 @@ pub fn all() -> Vec<Scene> {
         about_view_small(),
         output_panel_open(),
         analyzer_panel_open(),
+        analyzer_list_open(),
     ]
 }
 

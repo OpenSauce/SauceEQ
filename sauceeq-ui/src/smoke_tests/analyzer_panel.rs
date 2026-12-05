@@ -16,12 +16,13 @@ use iced::{Color, Rectangle};
 use super::hoverpanel::{Clock, alpha, click};
 use super::*;
 use crate::app::Message;
-use crate::backend::AnalyzerParam;
+use crate::backend::{AnalyzerParam, AnalyzerRange, AnalyzerResolution, AnalyzerSpeed};
 use crate::chrome::draw::mix;
 use crate::hoverpanel::controls::Setting;
 use crate::hoverpanel::layer::trigger_rect;
 use crate::hoverpanel::{Control, Input, Which};
 use crate::panel::PanelButton;
+use crate::widgets::menu::MenuItem;
 
 const LEFT: mouse::Button = mouse::Button::Left;
 const PRE: ParamId = ParamId::Analyzer(AnalyzerParam::Pre);
@@ -755,4 +756,346 @@ fn drawer_controls_redraw_on_the_next_frame() {
         "Freeze at once",
     );
     rig.release();
+}
+
+// ---- P2b-1: the setting values' choice lists (`menus::analyzer`) ----
+
+const RANGE: ParamId = ParamId::Analyzer(AnalyzerParam::Range);
+const TILT: ParamId = ParamId::Analyzer(AnalyzerParam::Tilt);
+const SETTINGS: [Setting; 4] = [
+    Setting::Range,
+    Setting::Resolution,
+    Setting::Speed,
+    Setting::Tilt,
+];
+
+/// `setting`'s list place on the rig, through the product's layout.
+fn list_place(rig: &Rig, setting: Setting) -> crate::menus::analyzer::Place {
+    let regions = rig.app.regions();
+    crate::menus::analyzer::Place::new(setting, REFERENCE_SIZE, regions).expect("product")
+}
+
+/// The centre of row `row` of `setting`'s list.
+fn on_row(rig: &Rig, setting: Setting, row: usize) -> (f32, f32) {
+    let r = list_place(rig, setting).rows().nth(row).expect("a row");
+    (r.center_x(), r.center_y())
+}
+
+/// A click on `setting`'s value: its list opens.
+fn open_list(rig: &mut Rig, setting: Setting) {
+    click_on(rig, Control::Setting(setting));
+    assert_eq!(
+        rig.app.analyzer_list_open(),
+        Some(setting),
+        "{setting:?} open"
+    );
+}
+
+/// A press of `named` as one shell iteration, and whether the interface captured it.
+fn key_captured(rig: &mut Rig, named: iced::keyboard::key::Named) -> bool {
+    let event = super::key_event(named);
+    let cache = std::mem::take(&mut rig.cache);
+    let mut ui = UserInterface::build(rig.app.view(), REFERENCE_SIZE, cache, &mut rig.renderer);
+    let mut messages = Vec::new();
+    let r = &mut rig.renderer;
+    let (_, statuses) = ui.update(&[event], rig.cursor, r, &mut clipboard::Null, &mut messages);
+    rig.cache = ui.into_cache();
+    for message in messages {
+        rig.app.update(message);
+    }
+    statuses == [iced::event::Status::Captured]
+}
+
+fn key(rig: &mut Rig, named: iced::keyboard::key::Named) {
+    assert!(key_captured(rig, named), "{named:?} captured");
+}
+
+/// A rig whose snapshot's analyzer settings are off the defaults (Range 120, Low, Fast, 1.5).
+fn rig_with_settings() -> Rig {
+    let mut snapshot = EqSnapshot::default();
+    let a = &mut snapshot.analyzer;
+    a.range = AnalyzerRange::Db120;
+    a.resolution = AnalyzerResolution::Low;
+    a.speed = AnalyzerSpeed::Fast;
+    a.tilt_db_per_oct = 1.5;
+    Rig::product_with(snapshot)
+}
+
+// #12: a press on each setting's value opens its list (on the press: the value acts on press)
+// with the current value's row checked — Range 120 the third row, Low the first, Fast the
+// fourth, 1.5 dB/oct the second —, drawn on the next frame under the value; Escape closes it.
+#[test]
+fn i12_each_setting_row_opens_its_list_with_the_current_row_checked() {
+    let mut rig = open(rig_with_settings());
+    rig.move_to(300.0, 300.0);
+    let bare = rig.frame();
+    for (setting, row) in SETTINGS.into_iter().zip([2, 0, 3, 1]) {
+        let (x, y) = on(&rig, Control::Setting(setting));
+        rig.move_to(x, y);
+        rig.press();
+        assert_eq!(rig.app.analyzer_list_open(), Some(setting), "on the press");
+        rig.release();
+        let look = rig.app.analyzer_look();
+        let checked = crate::menus::analyzer::checked(&look, setting);
+        assert_eq!(checked, Some(row), "{setting:?} checked");
+        let items = crate::menus::analyzer::items(&look, setting);
+        let ticks: Vec<bool> = items
+            .iter()
+            .map(|i| matches!(i, MenuItem::Action { checked: true, .. }))
+            .collect();
+        assert_eq!(
+            ticks.iter().filter(|&&t| t).count(),
+            1,
+            "{setting:?}: one check"
+        );
+        assert!(ticks[row]);
+        let img = rig.frame();
+        let r = list_place(&rig, setting).outer;
+        let inside = (r.center_x() as u32, r.center_y() as u32);
+        assert_ne!(rgb(&img, inside), rgb(&bare, inside), "{setting:?} drawn");
+        key(&mut rig, iced::keyboard::key::Named::Escape);
+        assert_eq!(rig.app.analyzer_list_open(), None, "Escape closes");
+        assert_eq!(alpha(&rig, Which::Analyzer), Some(1.0), "the drawer stays");
+    }
+    assert_eq!(undo_depth(&rig), 0, "opening and closing write nothing");
+    assert!(rig.mock.calls().is_empty(), "no backend call");
+}
+
+// #12, H-PANELS 7: Range 90 → a click on "120 dB" sets 120: one bracketed change, one undo
+// state; the list closes, the drawer stays open; Undo → 90.
+#[test]
+fn i12_a_list_choice_is_one_undo_state() {
+    let mut rig = open(Rig::product());
+    let range = |rig: &Rig| rig.app.state().snapshot.analyzer.range;
+    assert_eq!(range(&rig), AnalyzerRange::Db90);
+    open_list(&mut rig, Setting::Range);
+    let at = on_row(&rig, Setting::Range, 2);
+    click(&mut rig, at);
+    assert_eq!(range(&rig), AnalyzerRange::Db120);
+    assert_eq!(undo_depth(&rig), 1);
+    assert_eq!(calls_on(&rig, RANGE), "bse");
+    assert_eq!(sets_of(&rig, RANGE), vec![ParamValue::Int(2)]);
+    rig.mock.assert_bracketed();
+    assert_eq!(rig.app.analyzer_list_open(), None, "the list closed");
+    assert!(
+        rig.app.hover.panels().sticky(Which::Analyzer),
+        "the panel open"
+    );
+    assert_eq!(alpha(&rig, Which::Analyzer), Some(1.0));
+    // Choosing the current value writes nothing.
+    open_list(&mut rig, Setting::Range);
+    let at = on_row(&rig, Setting::Range, 2);
+    click(&mut rig, at);
+    assert_eq!((undo_depth(&rig), calls_on(&rig, RANGE).len()), (1, 3));
+    rig.app.update(Message::Undo);
+    assert_eq!(range(&rig), AnalyzerRange::Db90, "Undo");
+    assert_eq!(undo_depth(&rig), 0);
+    // A press on a row released off it chooses nothing; the list stays.
+    open_list(&mut rig, Setting::Range);
+    let (x, y) = on_row(&rig, Setting::Range, 0);
+    rig.move_to(x, y);
+    rig.press();
+    let (x, y) = on_row(&rig, Setting::Range, 1);
+    rig.move_to(x, y);
+    rig.release();
+    assert_eq!(range(&rig), AnalyzerRange::Db90);
+    assert_eq!(rig.app.analyzer_list_open(), Some(Setting::Range));
+}
+
+// #12: the keys — End then Enter chooses the last row, Home then Enter the first; Down, Down,
+// Enter from no lit row the second; Up from none the last; Enter with no row lit does nothing.
+#[test]
+fn i12_list_keys_home_end_enter() {
+    use iced::keyboard::key::Named::{ArrowDown, ArrowUp, End, Enter, Home};
+    let mut rig = open(Rig::product());
+    let range = |rig: &Rig| rig.app.state().snapshot.analyzer.range;
+    let cases: [(&[_], AnalyzerRange); 4] = [
+        (&[End, Enter], AnalyzerRange::Db120),
+        (&[Home, Enter], AnalyzerRange::Db60),
+        (&[ArrowDown, ArrowDown, Enter], AnalyzerRange::Db90),
+        (&[ArrowUp, Enter], AnalyzerRange::Db120),
+    ];
+    for (keys, want) in cases {
+        open_list(&mut rig, Setting::Range);
+        rig.move_to(300.0, 300.0);
+        for &k in keys {
+            key(&mut rig, k);
+        }
+        assert_eq!(range(&rig), want, "{keys:?}");
+        assert_eq!(rig.app.analyzer_list_open(), None, "{keys:?}: closed");
+    }
+    assert_eq!(undo_depth(&rig), 4, "one state per choice");
+    open_list(&mut rig, Setting::Speed);
+    rig.move_to(300.0, 300.0);
+    key(&mut rig, Enter);
+    assert_eq!(
+        rig.app.analyzer_list_open(),
+        Some(Setting::Speed),
+        "nothing lit"
+    );
+    assert_eq!(undo_depth(&rig), 4);
+}
+
+// C16: while a list is open Up / Down / Home / End / Enter / Escape are captured, so the
+// display's key commands never see them; with no list open the same keys go past every layer.
+#[test]
+fn list_keys_are_captured_while_open_and_only_then() {
+    use iced::keyboard::key::Named::{ArrowDown, ArrowUp, End, Enter, Escape, Home};
+    // Enter first, with no row lit: it chooses nothing, so the list stays for the rest.
+    let keys = [Enter, ArrowDown, ArrowUp, Home, End, Escape];
+    let mut rig = open(Rig::product());
+    rig.move_to(300.0, 300.0);
+    for k in keys {
+        assert!(!key_captured(&mut rig, k), "{k:?} with no list: not taken");
+    }
+    open_list(&mut rig, Setting::Speed);
+    rig.move_to(300.0, 300.0);
+    for k in keys {
+        assert!(key_captured(&mut rig, k), "{k:?} with the list open");
+    }
+    assert_eq!(rig.app.analyzer_list_open(), None, "Escape closed it");
+    assert_eq!(undo_depth(&rig), 0, "Enter with nothing lit chose nothing");
+    // Another key keeps its way: Delete still deletes the selected band.
+    let mut rig = open(rig_bell_selected());
+    open_list(&mut rig, Setting::Speed);
+    key(&mut rig, iced::keyboard::key::Named::Delete);
+    assert!(rig.app.state().used_bands().is_empty(), "Delete went on");
+}
+
+// C16: the list closes whenever its drawer is not live — a second click on the trigger closes
+// both, and a third click opens the drawer with no list; a click on the output trigger swaps the
+// panels and closes the list, and the analyzer panel comes back with none.
+#[test]
+fn a_list_closes_with_its_drawer() {
+    let trigger = |rig: &Rig, w| {
+        let r = trigger_rect(w, rig.app.regions(), REFERENCE_SIZE);
+        (r.center_x(), r.center_y())
+    };
+    let mut rig = open(Rig::product());
+    let mut c = Clock::start(&mut rig);
+    open_list(&mut rig, Setting::Tilt);
+    let at = trigger(&rig, Which::Analyzer);
+    click(&mut rig, at);
+    assert_eq!(rig.app.analyzer_list_open(), None, "second click");
+    assert!(
+        !rig.app.hover.panels().sticky(Which::Analyzer),
+        "drawer closing"
+    );
+    c.to(&mut rig, 30);
+    click(&mut rig, at);
+    c.to(&mut rig, 60);
+    assert_eq!(alpha(&rig, Which::Analyzer), Some(1.0), "reopened");
+    assert_eq!(
+        rig.app.analyzer_list_open(),
+        None,
+        "no list after reopening"
+    );
+    open_list(&mut rig, Setting::Range);
+    let out = trigger(&rig, Which::Output);
+    click(&mut rig, out);
+    assert_eq!(rig.app.analyzer_list_open(), None, "the swap");
+    assert!(rig.app.hover.panels().sticky(Which::Output));
+    c.to(&mut rig, 90);
+    click(&mut rig, at);
+    c.to(&mut rig, 120);
+    assert_eq!(alpha(&rig, Which::Analyzer), Some(1.0), "back");
+    assert_eq!(
+        rig.app.analyzer_list_open(),
+        None,
+        "no list after the swap back"
+    );
+    assert_eq!(undo_depth(&rig), 0);
+}
+
+// C16, the range drop-down's rule (`menus::range::Shield`): a left click on the empty display
+// with a list open closes it and goes on — the same band as the click adds with no list, the
+// drawer kept; a right click there closes it and is the shield's (no background menu), where
+// with no list it opens the menu.
+#[test]
+fn a_press_on_the_plot_closes_the_list_by_the_range_rule() {
+    let at = crate::scenes::on_plot(&Regions::PRODUCT, crate::scenes::SINGLE_CLICK_AT);
+    let mut bare = open(Rig::product());
+    click(&mut bare, (at.x, at.y));
+    let mut rig = open(Rig::product());
+    open_list(&mut rig, Setting::Resolution);
+    click(&mut rig, (at.x, at.y));
+    assert_eq!(rig.app.analyzer_list_open(), None);
+    assert_eq!(
+        bare.app.state().used_bands().len(),
+        1,
+        "the bare click adds one"
+    );
+    assert_eq!(rig.mock.snapshot(), bare.mock.snapshot(), "the same band");
+    assert_eq!(undo_depth(&rig), 1);
+    assert_eq!(alpha(&rig, Which::Analyzer), Some(1.0), "the drawer stays");
+    let right = |rig: &mut Rig| {
+        rig.move_to(400.0, 300.0);
+        rig.send(mouse::Event::ButtonPressed(mouse::Button::Right));
+        rig.send(mouse::Event::ButtonReleased(mouse::Button::Right));
+    };
+    let mut bare = open(Rig::product());
+    right(&mut bare);
+    assert!(bare.app.context_menu().is_open(), "with no list: the menu");
+    let mut rig = open(Rig::product());
+    open_list(&mut rig, Setting::Resolution);
+    right(&mut rig);
+    assert_eq!(rig.app.analyzer_list_open(), None);
+    assert!(!rig.app.context_menu().is_open(), "the shield took it");
+}
+
+// C16: a press on the drawer outside the list closes it and reaches the control under it — Pre
+// toggles (one undo state), another value clear of the list opens its own list (Range's, from
+// Tilt's, which hangs below Tilt); a re-press on the list's own value closes it and does nothing
+// else (INFERRED), and the next press there opens it again.
+#[test]
+fn a_press_on_the_drawer_outside_the_list_goes_on_and_a_repress_only_closes() {
+    let mut rig = open(Rig::product());
+    open_list(&mut rig, Setting::Range);
+    click_on(&mut rig, Control::Pre);
+    assert_eq!(rig.app.analyzer_list_open(), None);
+    assert_eq!(analyzer(&rig), (false, true, false), "Pre toggled");
+    assert_eq!(undo_depth(&rig), 1);
+    open_list(&mut rig, Setting::Tilt);
+    click_on(&mut rig, Control::Setting(Setting::Range));
+    assert_eq!(
+        rig.app.analyzer_list_open(),
+        Some(Setting::Range),
+        "Range's own"
+    );
+    let (x, y) = on(&rig, Control::Setting(Setting::Range));
+    rig.move_to(x, y);
+    let mut seen = rig.send_seen(mouse::Event::ButtonPressed(LEFT));
+    seen.extend(rig.send_seen(mouse::Event::ButtonReleased(LEFT)));
+    let dismiss = Message::AnalyzerList(crate::menus::analyzer::Event::Dismiss);
+    assert_eq!(seen, vec![dismiss], "the re-press: closed, nothing else");
+    assert_eq!(rig.app.analyzer_list_open(), None);
+    assert_eq!(undo_depth(&rig), 1);
+    open_list(&mut rig, Setting::Range);
+}
+
+// The odd tilt (a stored 2 dB/oct): the value reads `2 dB/oct`, its list opens with no row
+// checked, and nothing is written until a row is chosen (Escape writes nothing); `0 dB/oct`
+// then sets 0, one undo state.
+#[test]
+fn an_odd_tilt_shows_its_number_and_checks_no_row_until_chosen() {
+    let mut snapshot = EqSnapshot::default();
+    snapshot.analyzer.tilt_db_per_oct = 2.0;
+    let mut rig = open(Rig::product_with(snapshot));
+    let look = rig.app.analyzer_look();
+    let text = crate::hoverpanel::analyzer::rows::value_text(&look, Setting::Tilt);
+    assert_eq!(text, "2 dB/oct");
+    open_list(&mut rig, Setting::Tilt);
+    let look = rig.app.analyzer_look();
+    assert_eq!(crate::menus::analyzer::checked(&look, Setting::Tilt), None);
+    key(&mut rig, iced::keyboard::key::Named::Escape);
+    assert_eq!(rig.app.state().snapshot.analyzer.tilt_db_per_oct, 2.0);
+    assert!(calls_on(&rig, TILT).is_empty(), "nothing written");
+    open_list(&mut rig, Setting::Tilt);
+    let at = on_row(&rig, Setting::Tilt, 0);
+    click(&mut rig, at);
+    assert_eq!(rig.app.state().snapshot.analyzer.tilt_db_per_oct, 0.0);
+    assert_eq!(
+        (calls_on(&rig, TILT).as_str(), undo_depth(&rig)),
+        ("bse", 1)
+    );
 }

@@ -16,15 +16,23 @@
 //!   C2); a held Freeze whose gesture another source closed meanwhile (a ⏻ press, a one-shot
 //!   change, Undo) is already resolved — kept as that source left it — and its release or cancel
 //!   changes nothing more, so the value and the history always agree.
-//! - **The setting values**: P2b's (taken, nothing changes yet).
+//! - **The setting values** (P2b-1): a press on one resolves a held Freeze first (C13) and opens
+//!   its choice list (`menus::analyzer`; a press on another value while one is open closes that
+//!   one first, by the list's press-outside rule). A row chosen sets the setting through
+//!   [`UndoGate::change`], the path Pre and Post take: one host-visible change, one undo state
+//!   (none for the current value), the list closed, the drawer left open. A choice for a list
+//!   already closed (a stale message) does nothing.
 
-use super::{Owner, SauceApp, UndoGate};
+use iced::Element;
+
+use super::{Message, Owner, SauceApp, UndoGate};
 use crate::backend::{AnalyzerParam, ParamBackend, ParamId, ParamValue};
 use crate::graph::interaction::Action;
 use crate::hoverpanel::Control;
-use crate::hoverpanel::Input;
 use crate::hoverpanel::analyzer::AnalyzerLook;
 use crate::hoverpanel::analyzer::freeze::Released;
+use crate::hoverpanel::{Input, Phase, Which};
+use crate::menus::analyzer as list;
 use crate::model::EqState;
 
 pub(super) use crate::hoverpanel::analyzer::freeze::FreezeHold;
@@ -41,6 +49,13 @@ impl SauceApp {
                 at,
                 ..
             } => self.press_freeze(at),
+            Input::Press {
+                control: Control::Setting(setting),
+                ..
+            } => {
+                self.cancel_freeze();
+                self.analyzer_list.open(setting);
+            }
             // C13: any other press on the drawer resolves a held Freeze first.
             Input::Press { .. } => self.cancel_freeze(),
             // Time only, wherever it lands (`freeze::RELEASE_COUNTS_ANYWHERE`, INFERRED).
@@ -58,6 +73,35 @@ impl SauceApp {
                 control: Control::Freeze,
             } => self.cancel_freeze(),
             _ => {}
+        }
+    }
+
+    /// The setting whose choice list shows (open on a live drawer), as the drawer draws it.
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn analyzer_list_open(&self) -> Option<crate::hoverpanel::controls::Setting> {
+        look(self).list_open
+    }
+
+    /// What the analyzer drawer's inside is drawn from ([`look`]).
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn analyzer_look(&self) -> AnalyzerLook {
+        look(self)
+    }
+
+    /// The choice list's `event` (`Message::AnalyzerList`).
+    pub(super) fn on_analyzer_list(&mut self, event: list::Event) {
+        match event {
+            list::Event::Dismiss => self.analyzer_list.close(),
+            list::Event::Choose(setting, row) if self.analyzer_list.setting() == Some(setting) => {
+                self.analyzer_list.close();
+                let backend = self.backend.as_ref();
+                self.undo.change(&mut self.state, backend, |eq| {
+                    list::choose(&mut eq.snapshot.analyzer, setting, row);
+                });
+            }
+            list::Event::Choose(..) => {}
         }
     }
 
@@ -175,8 +219,8 @@ impl UndoGate {
 }
 
 /// What the analyzer drawer's inside is drawn from, read from `app`: the sources, Freeze and the
-/// four settings the app holds (the ones the bar reads). No choice list is open until the lists
-/// exist.
+/// four settings the app holds (the ones the bar reads), and the open choice list while its
+/// drawer is live.
 pub(super) fn look(app: &SauceApp) -> AnalyzerLook {
     let a = &app.state.snapshot.analyzer;
     AnalyzerLook {
@@ -187,6 +231,29 @@ pub(super) fn look(app: &SauceApp) -> AnalyzerLook {
         resolution: a.resolution,
         speed: a.speed,
         tilt_db_per_oct: a.tilt_db_per_oct,
-        list_open: None,
+        list_open: app.analyzer_list.shown(analyzer_live(app)),
     }
+}
+
+/// Whether the analyzer drawer is live (drawn and taking input: appearing or shown).
+fn analyzer_live(app: &SauceApp) -> bool {
+    let phase = app.hover.panels().phase(Which::Analyzer);
+    matches!(phase, Phase::Appearing | Phase::Shown)
+}
+
+/// The choice list's layer and its shield (`menus::analyzer::view`) for `SauceApp::view`, over
+/// the parameter box `shown_box`.
+pub(super) fn list_view(
+    app: &SauceApp,
+    shown_box: Option<crate::param_display::Model>,
+) -> (Element<'_, Message>, Element<'_, Message>) {
+    let live = analyzer_live(app);
+    list::view(
+        app.analyzer_list,
+        live,
+        look(app),
+        &app.state,
+        app.regions,
+        shown_box,
+    )
 }

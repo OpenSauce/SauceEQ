@@ -562,6 +562,9 @@ pub enum Message {
     /// The range drop-down's layer: open, a press outside or Escape, a row chosen
     /// (`crate::menus::range`; a row is [`Message::DisplayRange`]'s change).
     RangeMenu(range::Event),
+    /// The analyzer drawer's choice lists' layer: a press outside or Escape, a row chosen
+    /// (`crate::menus::analyzer`; handled in `app::analyzer_panel`).
+    AnalyzerList(crate::menus::analyzer::Event),
     /// The parameter display's layer: the pointer on the box, a click on ⏻ or ✕, 🎧 held
     /// (`crate::param_display::input`).
     ParamDisplay(param_display::Event),
@@ -1284,6 +1287,8 @@ pub struct SauceApp {
     bypass: panel::buttons::BypassHold,
     /// The analyzer drawer's Freeze held: its press machine (`analyzer_panel`).
     freeze: analyzer_panel::FreezeHold,
+    /// The analyzer drawer's open choice list (`crate::menus::analyzer`).
+    analyzer_list: crate::menus::analyzer::AnalyzerList,
     /// The open shape / slope menu.
     menus: Menus,
     /// The display-range drop-down; one menu at a time with [`Menus`].
@@ -1466,6 +1471,7 @@ impl SauceApp {
             panel: panel::Gesture::default(),
             bypass: panel::buttons::BypassHold::default(),
             freeze: analyzer_panel::FreezeHold::default(),
+            analyzer_list: crate::menus::analyzer::AnalyzerList::default(),
             menus: Menus::default(),
             range_menu: RangeMenu::default(),
             context: ContextMenu::default(),
@@ -2164,6 +2170,7 @@ impl SauceApp {
                     }
                 }
             }
+            Message::AnalyzerList(event) => self.on_analyzer_list(event),
             Message::Key(command) => self.on_key(command),
             Message::DisplayRange(range) => self.set_display_range(range),
             // One menu at a time: opening the drop-down closes the shape / slope menu, and clears a
@@ -3150,6 +3157,8 @@ impl SauceApp {
             analyzer_panel::look(self),
             output_panel::look(self),
         );
+        // The analyzer drawer's choice list just above the drawers; its shield among the menus'.
+        let (analyzer_list, analyzer_shield) = analyzer_panel::list_view(self, shown_box);
         let message = crate::bar::message::view(self.message_layer());
         // The about view (L22) above every other layer, the help hint included; its
         // shield beside the menus' two, under the band controls (`crate::about`).
@@ -3167,6 +3176,7 @@ impl SauceApp {
             panel,
             bars,
             hover,
+            analyzer_list,
             range,
             context,
             menus,
@@ -3184,6 +3194,7 @@ impl SauceApp {
             crate::regions::BoxLayer::OverBandControls => 3,
         };
         layers.insert(shields_end, about_shield);
+        layers.insert(shields_end, analyzer_shield);
         Stack::with_children(layers)
             .width(Length::Fill)
             .height(Length::Fill)

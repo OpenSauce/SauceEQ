@@ -8,7 +8,9 @@
 //! look values are this file's constants and palette roles (a re-design changes them there); the wells' places are the
 //! layout's. A value well follows the drawer wells' one rule ([`super::well_colours`]): its rest
 //! fill, the pop tint pointed at or pressed (A-10); while its list is open (P2b-1) the fill is
-//! `--c-chip-press` and no tint shows. A press on a value does nothing yet (P2b-1).
+//! `--c-chip-press` and no tint shows. A press on a value opens its list (`menus::analyzer`).
+
+use std::borrow::Cow;
 
 use iced::alignment::Vertical;
 use iced::widget::canvas::{Frame, Path, Text};
@@ -81,13 +83,15 @@ pub const fn label(setting: Setting) -> &'static str {
     }
 }
 
-/// The text of `setting`'s current value in `look`. `None` for a
-/// tilt off Tilt's five worded values (a stored session's only): the design words no other, so none is drawn.
+/// The text of `setting`'s current value in `look`. A tilt off Tilt's five values (a stored
+/// session's only) shows its stored number in the table's own pattern — at most one decimal, a
+/// whole number with none — followed by ` dB/oct` ([`tilt_text`]).
 #[must_use]
-pub fn value_text(look: &AnalyzerLook, setting: Setting) -> Option<&'static str> {
+pub fn value_text(look: &AnalyzerLook, setting: Setting) -> Cow<'static, str> {
     // Each list has one text per variant of its enum (`ALL`), so the index is in range.
-    fn pick(texts: &[&'static str], i: i32) -> Option<&'static str> {
-        usize::try_from(i).ok().and_then(|i| texts.get(i)).copied()
+    fn pick(texts: &[&'static str], i: i32) -> Cow<'static, str> {
+        let text = usize::try_from(i).ok().and_then(|i| texts.get(i));
+        Cow::Borrowed(text.copied().unwrap_or(""))
     }
     match setting {
         Setting::Range => pick(&RANGE_VALUES, look.range.index()),
@@ -96,7 +100,24 @@ pub fn value_text(look: &AnalyzerLook, setting: Setting) -> Option<&'static str>
         Setting::Tilt => TILT_VALUES
             .iter()
             .find(|&&(v, _)| v == look.tilt_db_per_oct)
-            .map(|&(_, t)| t),
+            .map_or_else(
+                || Cow::Owned(tilt_text(look.tilt_db_per_oct)),
+                |&(_, t)| Cow::Borrowed(t),
+            ),
+    }
+}
+
+/// A tilt of `db_per_oct` in the table's pattern: rounded to one decimal, a trailing `.0`
+/// dropped (`2 dB/oct`, `2.3 dB/oct`, `-1.5 dB/oct`; a value rounding to zero is `0 dB/oct`).
+#[must_use]
+pub fn tilt_text(db_per_oct: f64) -> String {
+    let tenths = (db_per_oct * 10.0).round();
+    // `+ 0.0` turns a negative zero into zero, so -0.04 reads `0`, not `-0`.
+    let v = tenths / 10.0 + 0.0;
+    if tenths % 10.0 == 0.0 {
+        format!("{v:.0} dB/oct")
+    } else {
+        format!("{v:.1} dB/oct")
     }
 }
 
@@ -115,8 +136,8 @@ pub struct Row {
     pub fill: Color,
     /// The pop tint over the fill (pointed at, pressed), in the well's shape.
     pub tint: Option<Color>,
-    /// The value's text, if worded ([`value_text`]), its left on the well's middle row.
-    pub value: Option<&'static str>,
+    /// The value's text ([`value_text`]), its left on the well's middle row.
+    pub value: Cow<'static, str>,
     pub value_at: Point,
     /// `--c-ink`.
     pub value_ink: Color,
@@ -208,19 +229,17 @@ pub fn draw(
         if let Some(tint) = row.tint {
             frame.fill(&shape, fade(tint, alpha));
         }
-        if let Some(value) = row.value {
-            frame.fill_text(Text {
-                content: value.to_owned(),
-                position: row.value_at,
-                color: fade(row.value_ink, alpha),
-                size: Pixels(VALUE_TEXT_PX),
-                line_height: LineHeight::Absolute(Pixels(cap)),
-                font: VALUE_TEXT_FACE,
-                align_x: Alignment::Left,
-                align_y: Vertical::Center,
-                ..Text::default()
-            });
-        }
+        frame.fill_text(Text {
+            content: row.value.into_owned(),
+            position: row.value_at,
+            color: fade(row.value_ink, alpha),
+            size: Pixels(VALUE_TEXT_PX),
+            line_height: LineHeight::Absolute(Pixels(cap)),
+            font: VALUE_TEXT_FACE,
+            align_x: Alignment::Left,
+            align_y: Vertical::Center,
+            ..Text::default()
+        });
         glyphs::draw(
             frame,
             &glyphs::CHEVRON_DOWN,

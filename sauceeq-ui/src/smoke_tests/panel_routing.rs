@@ -227,6 +227,10 @@ fn a_press_on_each_control_publishes_its_control() {
                 if c == control && at >= before);
             assert!(ok, "{control:?}: {seen:?}");
             rig.release();
+            // A setting's press opens its list over the values below it: closed before the next.
+            if matches!(control, Control::Setting(_)) {
+                super::key_press(&mut rig, iced::keyboard::key::Named::Escape);
+            }
         }
     }
 }

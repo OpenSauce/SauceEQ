@@ -79,7 +79,7 @@ fn setting_rows_parts_places_and_colours() {
         let r = rows(Point::ORIGIN, &open, pointed, pressed);
         assert_eq!(r[2].fill, p.bar_item_open_fill, "list open");
         assert_eq!(r[2].tint, None, "list open: no tint");
-        assert_eq!((r[2].value, r[2].value_ink), (Some("Medium"), p.ink));
+        assert_eq!((&*r[2].value, r[2].value_ink), ("Medium", p.ink));
         assert_eq!(r[2].chevron_ink, p.ink_2);
         assert!(r.iter().all(|row| row.tint.is_none()));
         let pre = well_colours(&open, Control::Pre, Some(Control::Pre), None);
@@ -128,21 +128,22 @@ fn setting_values_lie_inside_the_analyzer_drawer() {
 
 // The texts: the labels `Range`, `Resolution`, `Speed`, `Tilt` and each value's text for each setting
 // (the design's value lists); fresh `90 dB`, `High`, `Medium`, `4.5 dB/oct`. A tilt
-// off Tilt's five worded values has no worded text: none is drawn.
+// off Tilt's five values (a stored session's) shows its number in the table's pattern, at most
+// one decimal, then ` dB/oct` (P2b-1's brief: `2 dB/oct`, `-1.5 dB/oct`, `2.3 dB/oct`).
 #[test]
 fn analyzer_row_labels_and_value_texts() {
     let r = rows(Point::ORIGIN, &fresh(), None, None);
-    let shown = r.each_ref().map(|row| (row.label, row.value));
+    let shown = r.each_ref().map(|row| (row.label, &*row.value));
     assert_eq!(
         shown,
         [
-            ("Range", Some("90 dB")),
-            ("Resolution", Some("High")),
-            ("Speed", Some("Medium")),
-            ("Tilt", Some("4.5 dB/oct")),
+            ("Range", "90 dB"),
+            ("Resolution", "High"),
+            ("Speed", "Medium"),
+            ("Tilt", "4.5 dB/oct"),
         ]
     );
-    let text = |look: AnalyzerLook, s| value_text(&look, s);
+    let text = |look: AnalyzerLook, s| value_text(&look, s).into_owned();
     let ranges = [
         (AnalyzerRange::Db60, "60 dB"),
         (AnalyzerRange::Db90, "90 dB"),
@@ -150,7 +151,7 @@ fn analyzer_row_labels_and_value_texts() {
     ];
     for (range, want) in ranges {
         let look = AnalyzerLook { range, ..fresh() };
-        assert_eq!(text(look, Setting::Range), Some(want));
+        assert_eq!(text(look, Setting::Range), want);
     }
     let resolutions = [
         (AnalyzerResolution::Low, "Low"),
@@ -163,7 +164,7 @@ fn analyzer_row_labels_and_value_texts() {
             resolution,
             ..fresh()
         };
-        assert_eq!(text(look, Setting::Resolution), Some(want));
+        assert_eq!(text(look, Setting::Resolution), want);
     }
     let speeds = [
         (AnalyzerSpeed::VerySlow, "Very slow"),
@@ -174,16 +175,19 @@ fn analyzer_row_labels_and_value_texts() {
     ];
     for (speed, want) in speeds {
         let look = AnalyzerLook { speed, ..fresh() };
-        assert_eq!(text(look, Setting::Speed), Some(want));
+        assert_eq!(text(look, Setting::Speed), want);
     }
     let tilts = [
-        (0.0, Some("0 dB/oct")),
-        (1.5, Some("1.5 dB/oct")),
-        (3.0, Some("3 dB/oct")),
-        (4.5, Some("4.5 dB/oct")),
-        (6.0, Some("6 dB/oct")),
-        (2.0, None),
-        (-1.5, None),
+        (0.0, "0 dB/oct"),
+        (1.5, "1.5 dB/oct"),
+        (3.0, "3 dB/oct"),
+        (4.5, "4.5 dB/oct"),
+        (6.0, "6 dB/oct"),
+        (2.0, "2 dB/oct"),
+        (-1.5, "-1.5 dB/oct"),
+        (2.25, "2.3 dB/oct"),
+        (7.0, "7 dB/oct"),
+        (-0.04, "0 dB/oct"),
     ];
     for (tilt_db_per_oct, want) in tilts {
         let look = AnalyzerLook {
@@ -195,8 +199,10 @@ fn analyzer_row_labels_and_value_texts() {
 }
 
 // A-10, the drawer's states on the product rig: the drawer open by a click on its trigger, the pointer on
-// a setting value lays the pop tint over its well fill at `--op-well-hover`, a held press at
-// `--op-well-press`, only on that well; the press changes no setting (P2b-1's).
+// a setting value lays the pop tint over its well fill at `--op-well-hover`, only on that well.
+// The press opens its list (P2b-1): from that press the well takes the list-open fill
+// `--c-chip-press` with no tint (the list-open state), through the release; Escape closes the list and the
+// pointed-at tint is back. No setting changes.
 mod tint {
     use super::*;
     use crate::chrome::draw::mix;
@@ -253,16 +259,16 @@ mod tint {
         assert_px(&img, tilt, fill, "Tilt untinted");
         rig.press();
         let img = rig.frame();
-        assert_px(&img, range, mix(fill, pop, p.well_press), "Range pressed");
+        let open = p.bar_item_open_fill;
+        assert_px(&img, range, open, "Range pressed: its list open");
         assert_px(&img, tilt, fill, "Tilt untinted while Range is held");
         rig.release();
         let img = rig.frame();
-        assert_px(
-            &img,
-            range,
-            mix(fill, pop, p.well_hover),
-            "released: pointed",
-        );
+        assert_px(&img, range, open, "released: the list still open");
+        let escape = iced::keyboard::key::Named::Escape;
+        crate::smoke_tests::key_press(&mut rig, escape);
+        let img = rig.frame();
+        assert_px(&img, range, mix(fill, pop, p.well_hover), "closed: pointed");
         assert_eq!(
             rig.app.state().snapshot.analyzer,
             before,
