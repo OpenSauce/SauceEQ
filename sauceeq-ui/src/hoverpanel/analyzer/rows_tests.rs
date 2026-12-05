@@ -4,7 +4,7 @@
 
 use iced::{Color, Point, Rectangle, Size};
 
-use super::rows::{rows, value_text};
+use super::rows::{rows, tilt_row, value_text};
 use super::{AnalyzerLook, well_colours};
 use crate::backend::AnalyzerRange;
 use crate::backend::{AnalyzerResolution, AnalyzerSettings, AnalyzerSpeed};
@@ -188,6 +188,11 @@ fn analyzer_row_labels_and_value_texts() {
         (2.25, "2.3 dB/oct"),
         (7.0, "7 dB/oct"),
         (-0.04, "0 dB/oct"),
+        // Within 0.01 dB/oct of a listed value it is that value (its row checked:
+        // `analyzer_tilt_rows_within_a_hundredth`).
+        (4.505, "4.5 dB/oct"),
+        (0.009, "0 dB/oct"),
+        (5.991, "6 dB/oct"),
     ];
     for (tilt_db_per_oct, want) in tilts {
         let look = AnalyzerLook {
@@ -274,5 +279,32 @@ mod tint {
             before,
             "no setting changed"
         );
+    }
+}
+
+// A stored tilt within 0.01 dB/oct of one of Tilt's five values is that value — its row
+// (0 … 4 for 0, 1.5, 3, 4.5, 6) — and further off none: 4.5 ± 0.009 → row 3, 4.52 and 4.48 →
+// none, 2 (between rows) → none.
+#[test]
+fn analyzer_tilt_rows_within_a_hundredth() {
+    let cases = [
+        (0.0, Some(0)),
+        (1.5, Some(1)),
+        (3.0, Some(2)),
+        (4.5, Some(3)),
+        (6.0, Some(4)),
+        (4.509, Some(3)),
+        (4.491, Some(3)),
+        (4.5 + 1e-12, Some(3)),
+        (-0.009, Some(0)),
+        (6.009, Some(4)),
+        (4.52, None),
+        (4.48, None),
+        (2.0, None),
+        (-0.04, None),
+        (f64::NAN, None),
+    ];
+    for (db_per_oct, want) in cases {
+        assert_eq!(tilt_row(db_per_oct), want, "tilt {db_per_oct}");
     }
 }

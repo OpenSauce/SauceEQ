@@ -4695,12 +4695,16 @@ mod confirm {
             Event::Mouse(mouse::Event::ButtonPressed(left)),
         ];
         batch(&mut rig, &pair);
+        assert!(
+            open(&rig),
+            "one batch: the row's release opened the confirm"
+        );
         rig.release();
+        assert!(open(&rig), "one batch: still open after the second release");
         assert!(low_there(&temp), "one batch: nothing deleted");
         assert_eq!(bands(&rig), before, "one batch: nothing beneath acts");
-        if open(&rig) {
-            key(&mut rig, key::Named::Escape);
-        }
+        key(&mut rig, key::Named::Escape);
+        assert!(!open(&rig), "Escape cancels");
 
         open_list(&mut rig);
         at(&mut rig, row);
@@ -4763,6 +4767,45 @@ mod confirm {
         rig.app.set_save_wait(Duration::from_secs(10));
         rig.app.settle_saves();
         assert_eq!(names(&temp), ["High.json", "Low.json"]);
+    }
+
+    /// A failure message arriving while the confirm shows closes it, as by `Cancel`: a save of
+    /// `Low` still writing when the confirm opens fails at a later frame tick — in that tick's
+    /// update the confirm closes (the next frame draws no block) and the save-failed message
+    /// shows; nothing is deleted.
+    #[test]
+    fn a_save_failing_while_the_confirm_shows_closes_it() {
+        let (temp, mut rig) = low_rig();
+        let gate = super::Gate::on(&mut rig.app, true);
+        edit(&mut rig.app);
+        rig.app.update(Message::SavePreset);
+        gate.entered();
+        ask(&mut rig);
+        let p = parts(&rig);
+        assert!(drawn(&mut rig, &p), "the block shows");
+        assert_eq!(rig.app.failure(), None, "no message with the confirm open");
+        let calls = rig.mock.calls().len();
+        gate.release();
+        let mut ticks = 0;
+        while rig.app.failure().is_none() && ticks < 10_000 {
+            std::thread::sleep(Duration::from_millis(1));
+            rig.app.update(Message::Tick(Instant::now()));
+            ticks += 1;
+        }
+        assert_eq!(
+            rig.app.failure(),
+            Some(Failure::SaveFailed),
+            "the save failed"
+        );
+        assert!(!open(&rig), "closed in the same update");
+        assert!(!drawn(&mut rig, &p), "no block in that frame");
+        assert!(low_there(&temp), "nothing deleted");
+        assert_eq!(names(&temp), ["High.json", "Low.json"]);
+        assert_eq!(
+            rig.mock.calls().len(),
+            calls,
+            "no host call since the confirm opened"
+        );
     }
 
     /// E-12 (with E-2): after a delete through the block, the list opened again holds no `Low`,

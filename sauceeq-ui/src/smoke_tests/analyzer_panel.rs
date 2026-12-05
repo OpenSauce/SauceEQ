@@ -955,11 +955,247 @@ fn list_keys_are_captured_while_open_and_only_then() {
     }
     assert_eq!(rig.app.analyzer_list_open(), None, "Escape closed it");
     assert_eq!(undo_depth(&rig), 0, "Enter with nothing lit chose nothing");
-    // Another key keeps its way: Delete still deletes the selected band.
+    // The app's key commands do nothing while a list is open, as under the range, context and
+    // `?` menus (`keyboard_taken`): Delete pressed on the live interface keeps the selected
+    // band, and the list stays open.
     let mut rig = open(rig_bell_selected());
     open_list(&mut rig, Setting::Speed);
-    key(&mut rig, iced::keyboard::key::Named::Delete);
-    assert!(rig.app.state().used_bands().is_empty(), "Delete went on");
+    let _ = key_captured(&mut rig, iced::keyboard::key::Named::Delete);
+    assert_eq!(rig.app.state().used_bands().len(), 1, "Delete did nothing");
+    assert_eq!(rig.app.analyzer_list_open(), Some(Setting::Speed), "open");
+}
+
+// The app's six key commands with a list open: none acts — no band deleted, no undo step, no
+// selection change, nothing copied (a Paste after the list closed adds nothing), no backend
+// call; with the list closed the same commands act (Undo takes Pre's click back).
+#[test]
+fn key_commands_do_nothing_while_a_list_is_open() {
+    use crate::keys::KeyCommand;
+    let mut rig = open(rig_bell_selected());
+    // Pre off, on, and the second click undone: one step to undo, one to redo.
+    click_on(&mut rig, Control::Pre);
+    click_on(&mut rig, Control::Pre);
+    rig.app.update(Message::Undo);
+    assert_eq!((analyzer(&rig).0, undo_depth(&rig)), (false, 1), "Pre off");
+    open_list(&mut rig, Setting::Range);
+    let (snapshot, selection) = (rig.mock.snapshot(), rig.app.state().selection.clone());
+    let calls = rig.mock.calls().len();
+    for command in [
+        KeyCommand::Delete,
+        KeyCommand::Undo,
+        KeyCommand::Copy,
+        KeyCommand::SelectAll,
+        KeyCommand::Paste,
+        KeyCommand::Redo,
+    ] {
+        rig.app.update(Message::Key(command));
+        assert_eq!(
+            rig.mock.snapshot(),
+            snapshot,
+            "{command:?}: nothing changed"
+        );
+        assert_eq!(rig.app.state().selection, selection, "{command:?}");
+        assert_eq!(undo_depth(&rig), 1, "{command:?}: no undo step");
+        assert_eq!(
+            rig.mock.calls().len(),
+            calls,
+            "{command:?}: no backend call"
+        );
+    }
+    assert_eq!(rig.app.analyzer_list_open(), Some(Setting::Range), "open");
+    key(&mut rig, iced::keyboard::key::Named::Escape);
+    rig.app.update(Message::Key(KeyCommand::Paste));
+    assert_eq!(rig.app.state().used_bands().len(), 1, "nothing was copied");
+    rig.app.update(Message::Key(KeyCommand::Undo));
+    assert!(analyzer(&rig).0, "closed: Undo acts (Pre back on)");
+    assert_eq!(undo_depth(&rig), 0);
+}
+
+// A press on a value dragged down and released on a row of the list it opened chooses that row,
+// as the range drop-down's: Range 90 → released on "120 dB" sets 120, one bracketed change, one
+// undo state, the list closed, the drawer open. Released on the value, or off the rows, the list
+// stays open and nothing is chosen. From an open list, a press on another value opens that
+// value's list and its drag-release chooses there too (Tilt's open → Range's "60 dB").
+#[test]
+fn a_press_on_a_value_dragged_to_a_row_chooses_it() {
+    let mut rig = open(Rig::product());
+    let range = |rig: &Rig| rig.app.state().snapshot.analyzer.range;
+    let value = on(&rig, Control::Setting(Setting::Range));
+    rig.move_to(value.0, value.1);
+    rig.press();
+    assert_eq!(
+        rig.app.analyzer_list_open(),
+        Some(Setting::Range),
+        "on the press"
+    );
+    let (x, y) = on_row(&rig, Setting::Range, 2);
+    rig.move_to(x, y);
+    rig.release();
+    assert_eq!(range(&rig), AnalyzerRange::Db120);
+    assert_eq!(undo_depth(&rig), 1);
+    assert_eq!(calls_on(&rig, RANGE), "bse");
+    assert_eq!(sets_of(&rig, RANGE), vec![ParamValue::Int(2)]);
+    rig.mock.assert_bracketed();
+    assert_eq!(rig.app.analyzer_list_open(), None, "the list closed");
+    assert_eq!(alpha(&rig, Which::Analyzer), Some(1.0), "the drawer stays");
+    // Released on the value (moved within it), then off the rows (beside the list): open, no
+    // choice; each closed by Escape.
+    let beside = list_place(&rig, Setting::Range).outer;
+    let off = (beside.x + beside.width + 20.0, beside.y + 10.0);
+    for (to, what) in [
+        ((value.0 + 3.0, value.1), "the value"),
+        (off, "off the rows"),
+    ] {
+        rig.move_to(value.0, value.1);
+        rig.press();
+        rig.move_to(to.0, to.1);
+        rig.release();
+        assert_eq!(rig.app.analyzer_list_open(), Some(Setting::Range), "{what}");
+        assert_eq!(
+            (range(&rig), undo_depth(&rig)),
+            (AnalyzerRange::Db120, 1),
+            "{what}"
+        );
+        key(&mut rig, iced::keyboard::key::Named::Escape);
+    }
+    open_list(&mut rig, Setting::Tilt);
+    rig.move_to(value.0, value.1);
+    rig.press();
+    assert_eq!(
+        rig.app.analyzer_list_open(),
+        Some(Setting::Range),
+        "Range's own"
+    );
+    let (x, y) = on_row(&rig, Setting::Range, 0);
+    rig.move_to(x, y);
+    rig.release();
+    assert_eq!((range(&rig), undo_depth(&rig)), (AnalyzerRange::Db60, 2));
+    assert_eq!(rig.app.analyzer_list_open(), None);
+}
+
+// With a list open, a press on the parameter box over the band controls only closes the list and
+// points at the band, as with the range and context menus: on the box's ⏻ the press publishes
+// the list's dismiss and the box's `Over` only, its release nothing; the band stays enabled, no
+// backend call. Then a click on ⏻ bypasses.
+#[test]
+fn a_press_on_the_box_with_a_list_open_only_closes_the_list() {
+    use crate::param_display::Event as BoxEvent;
+    use crate::param_display::input::Target;
+    let mut rig = open(rig_bell_selected());
+    let b = sauceeq_dsp::band::BandId::new(0).expect("id");
+    let c = rig.centre(&rig.app.state().snapshot.band(b).params);
+    rig.move_to(c.0 as f32 + 0.5, c.1 as f32 + 0.5);
+    let shown = rig.app.param_display().expect("the box shows");
+    let placed = crate::param_display::geometry(&shown, REFERENCE_SIZE);
+    let power = (placed.targets.iter())
+        .find(|a| a.target == Target::Power)
+        .expect("⏻")
+        .rect()
+        .center();
+    open_list(&mut rig, Setting::Tilt);
+    let list = list_place(&rig, Setting::Tilt);
+    assert!(!list.outer.contains(power) && !list.value.contains(power));
+    let alpha_now = rig.app.param_display().map(|m| m.alpha);
+    assert_eq!(alpha_now, Some(1.0), "the box at full strength");
+    let calls = rig.mock.calls().len();
+    rig.move_to(power.x, power.y);
+    let press = rig.send_seen(mouse::Event::ButtonPressed(LEFT));
+    let release = rig.send_seen(mouse::Event::ButtonReleased(LEFT));
+    let dismiss = Message::AnalyzerList(crate::menus::analyzer::Event::Dismiss);
+    assert_eq!(
+        press,
+        vec![dismiss, Message::ParamDisplay(BoxEvent::Over(b))]
+    );
+    assert_eq!(release, vec![]);
+    assert!(enabled(&rig), "not bypassed");
+    assert_eq!(rig.mock.calls().len(), calls, "no backend call");
+    assert_eq!(rig.app.analyzer_list_open(), None);
+    click(&mut rig, (power.x, power.y));
+    assert!(!enabled(&rig), "then ⏻ works");
+}
+
+// A list held while its drawer stops being live without a press reaching the list (the drawer's
+// value clicked through a message straight to the app) is cleared, not only hidden: nothing
+// holds it, the keys are free, and the drawer shown again shows no list.
+#[test]
+fn a_list_whose_drawer_hides_is_cleared() {
+    let mut rig = open(Rig::product());
+    let mut c = Clock::start(&mut rig);
+    open_list(&mut rig, Setting::Speed);
+    assert!(rig.app.keyboard_taken(), "the list takes the keys");
+    let click_value = |rig: &mut Rig| {
+        let at = Instant::now();
+        let which = Which::Analyzer;
+        let event = crate::hoverpanel::Event::Click { which, at };
+        rig.app.update(Message::HoverPanel(event));
+    };
+    click_value(&mut rig);
+    assert!(!rig.app.hover.panels().sticky(Which::Analyzer), "closing");
+    assert_eq!(rig.app.analyzer_list_held(), None, "cleared");
+    assert!(!rig.app.keyboard_taken(), "the keys free");
+    c.to(&mut rig, 40);
+    click_value(&mut rig);
+    c.to(&mut rig, 80);
+    assert_eq!(alpha(&rig, Which::Analyzer), Some(1.0), "shown again");
+    assert_eq!(rig.app.analyzer_list_open(), None, "no list");
+    assert_eq!(undo_depth(&rig), 0);
+}
+
+// Rule 5: the window losing focus closes the list (its dismiss, nothing else; the drawer stays);
+// while a list is open no move and no wheel reaches anything beneath it — over the selected
+// band's dot a move publishes nothing and hovers nothing, a wheel notch publishes nothing and
+// changes nothing.
+#[test]
+fn focus_loss_closes_the_list_and_moves_and_wheel_reach_nothing_beneath() {
+    let mut rig = open(rig_bell_selected());
+    open_list(&mut rig, Setting::Resolution);
+    let seen = rig.send_event_seen(iced::Event::Window(iced::window::Event::Unfocused));
+    let dismiss = Message::AnalyzerList(crate::menus::analyzer::Event::Dismiss);
+    assert!(seen.contains(&dismiss), "{seen:?}");
+    assert_eq!(rig.app.analyzer_list_open(), None, "closed");
+    assert_eq!(alpha(&rig, Which::Analyzer), Some(1.0), "the drawer stays");
+    let b = sauceeq_dsp::band::BandId::new(0).expect("id");
+    let params = rig.app.state().snapshot.band(b).params;
+    let c = rig.centre(&params);
+    let dot = iced::Point::new(c.0 as f32 + 0.5, c.1 as f32 + 0.5);
+    open_list(&mut rig, Setting::Resolution);
+    let calls = rig.mock.calls().len();
+    let seen = rig.send_seen(mouse::Event::CursorMoved { position: dot });
+    assert_eq!(seen, vec![], "a move: nothing");
+    assert_eq!(rig.app.state().hover, None, "nothing hovered");
+    let delta = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+    let seen = rig.send_seen(mouse::Event::WheelScrolled { delta });
+    assert_eq!(seen, vec![], "a wheel notch: nothing");
+    assert_eq!(rig.app.state().snapshot.band(b).params, params, "unchanged");
+    assert_eq!(rig.mock.calls().len(), calls, "no backend call");
+    assert_eq!(rig.app.analyzer_list_open(), Some(Setting::Resolution));
+}
+
+// A tilt restored through the host path (the backend's value re-read on `HostChanged`) a hair
+// off 4.5 is 4.5 — Tilt is a UI-only id with no normalised host range: the plug-in keeps it as
+// the number itself — within 0.01 dB/oct it reads `4.5 dB/oct` with row 4 checked; 0.02 off it
+// reads its own rounding with no row checked.
+#[test]
+fn a_restored_tilt_a_hair_off_a_listed_value_is_that_value() {
+    let mut rig = open(Rig::product());
+    for (stored, text, checked) in [
+        (4.5, "4.5 dB/oct", Some(3)),
+        (4.5 + 1e-6, "4.5 dB/oct", Some(3)),
+        (f64::from(4.5_f32 + f32::EPSILON), "4.5 dB/oct", Some(3)),
+        (4.509, "4.5 dB/oct", Some(3)),
+        (4.491, "4.5 dB/oct", Some(3)),
+        (4.52, "4.5 dB/oct", None),
+        (1.5 - 0.009, "1.5 dB/oct", Some(1)),
+    ] {
+        rig.mock.host_set(TILT, ParamValue::Float(stored));
+        rig.app.update(Message::HostChanged);
+        assert_eq!(rig.app.state().snapshot.analyzer.tilt_db_per_oct, stored);
+        let look = rig.app.analyzer_look();
+        let shown = crate::hoverpanel::analyzer::rows::value_text(&look, Setting::Tilt);
+        assert_eq!(shown, text, "{stored}");
+        let row = crate::menus::analyzer::checked(&look, Setting::Tilt);
+        assert_eq!(row, checked, "{stored}");
+    }
 }
 
 // C16: the list closes whenever its drawer is not live — a second click on the trigger closes

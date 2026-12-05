@@ -2226,8 +2226,9 @@ fn preset_list_scene(id: &'static str, step: Step) -> Scene {
 }
 
 /// Scene `preset-list-open`: a fresh instance (`Flat` loaded and checked), the preset list opened
-/// on [`PRESET_LIST_FILES`]: three wells, the long name cut, `Newer format` greyed, `Save`,
-/// `Save as`, `Set as default` and `Rename` (greyed: `Flat` loaded); `Flat` tagged `Default` (no marker); the name drawn open.
+/// on [`PRESET_LIST_FILES`]: three wells, the long name cut, `Newer format` greyed, the five
+/// actions `Save`, `Save as`, `Set as default`, `Rename` and `Delete` (the last two greyed: `Flat`
+/// loaded); `Flat` tagged `Default` (no marker); the name drawn open.
 /// No failure message is drawn (PR-7).
 #[must_use]
 pub fn preset_list_open() -> Scene {
@@ -2235,7 +2236,8 @@ pub fn preset_list_open() -> Scene {
 }
 
 /// Scene `preset-list-open-none-saved`: the list with no saved preset: `Flat` (tagged) and the
-/// four actions (Rename shown, Delete not yet), two wells (180 × 125 at 488, 23 in the product window 1312 × 668).
+/// five actions (`Rename` and `Delete` greyed), two wells (180 × 146 at 488, 23 in the product
+/// window 1312 × 668).
 #[must_use]
 pub fn preset_list_open_none_saved() -> Scene {
     preset_list_scene("preset-list-open-none-saved", Step::PresetList(&[]))
@@ -2469,8 +2471,8 @@ pub const PRESET_AFTER_DELETE_FILES: [(&str, bool); 7] = [
 
 /// Scene `preset-after-delete` (board `e3-after-delete`, E-12): `Drum bus` loaded, the marker
 /// naming `Lead vocal air`, `Drum bus` deleted, the list opened again: the name `Drum bus` in
-/// the modified tone, no `Drum bus` row, no row checked, `Set as default` and `Rename` greyed,
-/// `Save` and `Save as` not. The mouse outside.
+/// the modified tone, no `Drum bus` row, no row checked, `Set as default`, `Rename` and `Delete`
+/// greyed, `Save` and `Save as` not. The mouse outside.
 #[must_use]
 pub fn preset_after_delete() -> Scene {
     let list = Step::PresetListLoaded {

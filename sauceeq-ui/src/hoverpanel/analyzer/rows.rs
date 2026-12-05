@@ -72,6 +72,22 @@ pub const TILT_VALUES: [(f64, &str); 5] = [
     (6.0, "6 dB/oct"),
 ];
 
+/// How far a stored tilt may lie from one of Tilt's values and still be that value: shown with
+/// its text and its row checked (a stored session's number a hair off a listed one),
+/// dB/oct.
+pub const TILT_MATCH_DB_PER_OCT: f64 = 0.01;
+
+const _: () = assert!(TILT_MATCH_DB_PER_OCT == 0.01);
+
+/// The row of Tilt's values that `db_per_oct` is, within [`TILT_MATCH_DB_PER_OCT`]; none for a
+/// tilt off them all.
+#[must_use]
+pub fn tilt_row(db_per_oct: f64) -> Option<usize> {
+    TILT_VALUES
+        .iter()
+        .position(|&(v, _)| (v - db_per_oct).abs() <= TILT_MATCH_DB_PER_OCT)
+}
+
 /// `setting`'s label.
 #[must_use]
 pub const fn label(setting: Setting) -> &'static str {
@@ -84,7 +100,7 @@ pub const fn label(setting: Setting) -> &'static str {
 }
 
 /// The text of `setting`'s current value in `look`. A tilt off Tilt's five values (a stored
-/// session's only) shows its stored number in the table's own pattern — at most one decimal, a
+/// session's only; [`tilt_row`]) shows its stored number in the table's own pattern — at most one decimal, a
 /// whole number with none — followed by ` dB/oct` ([`tilt_text`]).
 #[must_use]
 pub fn value_text(look: &AnalyzerLook, setting: Setting) -> Cow<'static, str> {
@@ -97,13 +113,10 @@ pub fn value_text(look: &AnalyzerLook, setting: Setting) -> Cow<'static, str> {
         Setting::Range => pick(&RANGE_VALUES, look.range.index()),
         Setting::Resolution => pick(&RESOLUTION_VALUES, look.resolution.index()),
         Setting::Speed => pick(&SPEED_VALUES, look.speed.index()),
-        Setting::Tilt => TILT_VALUES
-            .iter()
-            .find(|&&(v, _)| v == look.tilt_db_per_oct)
-            .map_or_else(
-                || Cow::Owned(tilt_text(look.tilt_db_per_oct)),
-                |&(_, t)| Cow::Borrowed(t),
-            ),
+        Setting::Tilt => tilt_row(look.tilt_db_per_oct).map_or_else(
+            || Cow::Owned(tilt_text(look.tilt_db_per_oct)),
+            |row| Cow::Borrowed(TILT_VALUES[row].1),
+        ),
     }
 }
 

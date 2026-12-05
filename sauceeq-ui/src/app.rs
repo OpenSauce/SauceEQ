@@ -463,7 +463,8 @@ pub(crate) enum Defaulted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub(crate) enum Deleted {
-    /// A save still wrote after the wait (review B3): nothing touched, no message.
+    /// A save still wrote after the wait (review B3): nothing touched; the act sets no message
+    /// (the confirm's wiring shows the delete-failed message).
     Busy,
     /// The name is no longer the loaded one (or is `Flat`): nothing done.
     NotLoaded,
@@ -2287,6 +2288,8 @@ impl SauceApp {
         self.cancel_bypass(true);
         self.menus.close_if_stale(&self.state);
         self.context.close_if_stale(&self.state);
+        // An analyzer list whose drawer is no longer live is closed, not only hidden.
+        self.close_hidden_analyzer_list();
         // An open field whose band went or is no longer shown closes untouched (`entry::stale`).
         let stale = |o: &entry::Open| entry::stale(&self.state, o, self.window, self.regions);
         if self.entry.as_ref().is_some_and(stale) {
@@ -2761,7 +2764,8 @@ impl SauceApp {
     }
 
     /// Whether a layer owns the keyboard, so the shortcuts do nothing and that layer's own keys
-    /// work: the range drop-down, a shape / slope menu, a typed-entry field or the save field
+    /// work: the range drop-down, a shape / slope menu, a right-click menu, an analyzer drawer's
+    /// choice list, a typed-entry field, the save field, About or the delete confirm
     /// open. The display
     /// delivers every shortcut those layers let through (they take only the keys they use), so
     /// this is the one gate.
@@ -2774,6 +2778,7 @@ impl SauceApp {
             || self.save_field.is_some()
             || self.about.is_some()
             || self.delete_confirm.is_some()
+            || self.analyzer_list.setting().is_some()
     }
 
     /// A shortcut, each the button it mirrors: Undo / Redo the
@@ -3152,10 +3157,13 @@ impl SauceApp {
             shown_box,
             self.kept.analyzer_colours(),
         );
-        // A box over the band controls lies above the menus' shields and below both menu layers,
-        // and keeps the shields' rule for a press on it on the cells they read: set by the
-        // layers for each press before it reaches the box.
-        let cells = Some((range_passed, context_passed));
+        // The analyzer drawer's choice list just above the drawers; its shield among the menus'.
+        let (analyzer_list, analyzer_shield, list_passed) =
+            analyzer_panel::list_view(self, shown_box);
+        // A box over the band controls lies above the menus' shields and below the three menu
+        // layers, and keeps the shields' rule for a press on it on the cells they read: set by
+        // the layers for each press before it reaches the box.
+        let cells = Some((range_passed, context_passed, list_passed));
         let param_display = param_display::view(
             &self.state,
             regions,
@@ -3176,8 +3184,6 @@ impl SauceApp {
             analyzer_panel::look(self),
             output_panel::look(self),
         );
-        // The analyzer drawer's choice list just above the drawers; its shield among the menus'.
-        let (analyzer_list, analyzer_shield) = analyzer_panel::list_view(self, shown_box);
         let message = crate::bar::message::view(self.message_layer());
         // The delete confirm (L19, directly above the menus), always in the stack (review N6).
         let confirm = crate::bar::confirm::view(self.confirm_layer());
@@ -3717,8 +3723,13 @@ impl SauceApp {
                         open.fail(failed);
                     }
                     // Outside the field the message is the app's (L-5 – L-7 (b)): text 10
-                    // under the name — never beside a save field opened since the click.
-                    None if current => self.failure = Some(failed),
+                    // under the name — never beside a save field opened since the click. The
+                    // delete confirm, which shares its place, closes as by `Cancel` (nothing
+                    // deleted): the failure is read, the question goes.
+                    None if current => {
+                        self.failure = Some(failed);
+                        self.delete_confirm = None;
+                    }
                     _ => {}
                 }
                 Saved::Failed { reported }

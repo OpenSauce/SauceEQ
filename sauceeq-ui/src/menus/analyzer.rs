@@ -8,7 +8,10 @@
 //! **Rules.**
 //! 1. A press and release on one row chooses it: the setting takes that value as one undo state
 //!    (`app::analyzer_panel`), the list closes, the drawer stays open. A press on a row whose
-//!    release lands elsewhere chooses nothing and the list stays open.
+//!    release lands elsewhere chooses nothing and the list stays open. The press that opened the
+//!    list, dragged and released on a row, chooses that row the same way, as the range
+//!    drop-down's (`super::range` rule 1); released on the value or off the rows it
+//!    chooses nothing and the list stays open (a plain click on the value only opens it).
 //! 2. A press outside the list closes it **and goes on**: on the drawer to the control under it
 //!    (another value opens its own list), on the bars or the band controls to them, on the plot
 //!    by the range drop-down's rule — the [`Shield`] beneath lets a press on a dot or a left press
@@ -27,9 +30,9 @@
 //!    everywhere (the range drop-down's rule 3). The window losing focus closes it (as there;
 //!    INFERRED for this list).
 //!
-//! INFERRED (not measured, not in the design): the release of the press that opened the list
-//! chooses nothing, wherever it lands (the range drop-down's press-drag-release choice is not
-//! carried over); a right or middle press on a row is captured and does nothing.
+//! INFERRED (not measured, not in the design): a right or middle press on a row is captured and
+//! does nothing. The opening press's release goes on beneath (the press went to the drawer's
+//! value, not to this layer), also when it chooses.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -45,14 +48,14 @@ use iced::widget::canvas;
 use iced::{Element, Event as IcedEvent, Length, Point, Rectangle, Renderer, Size, Vector};
 use iced::{Theme, mouse, window};
 
-use super::range::{Shield, covers};
+use super::range::{Passed, Shield, covers};
 use super::{Hover, Spot, bit};
 use crate::app::Message;
 use crate::backend::{AnalyzerRange, AnalyzerResolution, AnalyzerSettings, AnalyzerSpeed};
 use crate::hoverpanel::Which;
 use crate::hoverpanel::analyzer::AnalyzerLook;
 use crate::hoverpanel::analyzer::rows::{
-    RANGE_VALUES, RESOLUTION_VALUES, SPEED_VALUES, TILT_VALUES,
+    RANGE_VALUES, RESOLUTION_VALUES, SPEED_VALUES, TILT_VALUES, tilt_row,
 };
 use crate::hoverpanel::controls::{Control, Setting};
 use crate::hoverpanel::layer::panel_rect;
@@ -145,7 +148,8 @@ fn row_text(setting: Setting, row: usize) -> &'static str {
 }
 
 /// The checked row of `setting`'s list in `look`: the current value's; none for a tilt off
-/// Tilt's five values (a stored session's only).
+/// Tilt's five values (a stored session's only; within 0.01 dB/oct of one it is that one,
+/// [`tilt_row`]).
 #[must_use]
 pub fn checked(look: &AnalyzerLook, setting: Setting) -> Option<usize> {
     let at = |i: i32| usize::try_from(i).ok();
@@ -153,9 +157,7 @@ pub fn checked(look: &AnalyzerLook, setting: Setting) -> Option<usize> {
         Setting::Range => at(look.range.index()),
         Setting::Resolution => at(look.resolution.index()),
         Setting::Speed => at(look.speed.index()),
-        Setting::Tilt => TILT_VALUES
-            .iter()
-            .position(|&(v, _)| v == look.tilt_db_per_oct),
+        Setting::Tilt => tilt_row(look.tilt_db_per_oct),
     }
 }
 
@@ -279,6 +281,8 @@ fn key_step(from: Option<usize>, named: key::Named, rows: usize) -> Option<usize
 #[derive(Clone, Debug, PartialEq)]
 struct Model {
     shown: Option<(Setting, u64)>,
+    /// Openings so far ([`AnalyzerList::serial`]), shown or not.
+    serial: u64,
     look: AnalyzerLook,
     regions: &'static Regions,
 }
@@ -291,9 +295,10 @@ pub struct ListLayer {
 }
 
 /// The layer for `list` (shown only while its drawer is `live`) over the drawer's `look` on
-/// `regions`, filling the window, and its [`Shield`] over `eq` and the parameter box `shown_box`,
+/// `regions`, filling the window, its [`Shield`] over `eq` and the parameter box `shown_box`,
 /// for the stack among the menus' shields (the range drop-down's own, reused: it learns from this
-/// layer, press by press, whether the press closed the list).
+/// layer, press by press, whether the press closed the list), and a [`Passed`] look at the cell
+/// the shield reads, for a box between them (`param_display::MenuCells`).
 #[must_use]
 pub fn view<'a>(
     list: AnalyzerList,
@@ -302,12 +307,14 @@ pub fn view<'a>(
     eq: &'a EqState,
     regions: &'static Regions,
     shown_box: Option<param_display::Model>,
-) -> (Element<'a, Message>, Element<'a, Message>) {
+) -> (Element<'a, Message>, Element<'a, Message>, Passed) {
     let passed = Rc::new(Cell::new(false));
+    let look_passed = Passed::new(&passed);
     let shown = list.shown(live).map(|s| (s, list.serial()));
     let layer = ListLayer {
         model: Model {
             shown,
+            serial: list.serial(),
             look,
             regions,
         },
@@ -316,17 +323,20 @@ pub fn view<'a>(
     (
         Element::new(layer),
         Element::new(Shield::new(eq, regions, shown_box, passed)),
+        look_passed,
     )
 }
 
 /// Widget state: the opening this layer closed itself (later events of the same batch find it
-/// closed), the row a left press landed on, the buttons whose release it owes, the lit row
-/// (pointer and keyboard), whether the event being handled goes on beneath (read by
-/// `mouse_interaction`), the cache and what it drew.
+/// closed), the row a left press landed on, the openings so far when the held left press went on
+/// beneath (a list opened since is that press's: rule 1's drag), the buttons whose release it
+/// owes, the lit row (pointer and keyboard), whether the event being handled goes on beneath
+/// (read by `mouse_interaction`), the cache and what it drew.
 #[derive(Default)]
 struct State {
     closed: Option<u64>,
     pressed: Option<usize>,
+    went_on: Option<u64>,
     owed: u8,
     hover: Hover,
     keyed: Option<(u64, usize)>,
@@ -440,18 +450,30 @@ impl ListLayer {
                 if capture {
                     state.owed |= bit(b);
                 }
+                if b == mouse::Button::Left {
+                    state.went_on = (!capture).then_some(self.model.serial);
+                }
                 capture
             }
             mouse::Event::ButtonReleased(b) => {
                 let owed = state.owed & bit(b) != 0;
                 state.owed &= !bit(b);
-                let pressed = match b {
-                    mouse::Button::Left => state.pressed.take(),
+                let (pressed, went_on) = match b {
+                    mouse::Button::Left => (state.pressed.take(), state.went_on.take()),
+                    _ => (None, None),
+                };
+                // Rule 1: a press and release on one row chooses it; so does the release on a
+                // row of the press that opened the list (an opening since that press went on).
+                let opened_by_it = |serial| went_on.is_some_and(|before| serial > before);
+                let chosen = match (open, spot) {
+                    (Some((setting, serial)), Spot::Row(at))
+                        if pressed == Some(at) || opened_by_it(serial) =>
+                    {
+                        Some((setting, serial, at))
+                    }
                     _ => None,
                 };
-                // Rule 1: a press and release on one row chooses it.
-                if let (Some((setting, serial)), Some(row), Spot::Row(at)) = (open, pressed, spot)
-                    && row == at
+                if let Some((setting, serial, row)) = chosen
                     && state.close(serial)
                 {
                     publish(shell, Event::Choose(setting, row));

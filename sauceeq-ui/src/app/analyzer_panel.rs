@@ -83,6 +83,13 @@ impl SauceApp {
         look(self).list_open
     }
 
+    /// The setting whose choice list the app holds open, whether or not its drawer is live.
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn analyzer_list_held(&self) -> Option<crate::hoverpanel::controls::Setting> {
+        self.analyzer_list.setting()
+    }
+
     /// What the analyzer drawer's inside is drawn from ([`look`]).
     #[must_use]
     #[cfg(test)]
@@ -102,6 +109,17 @@ impl SauceApp {
                 });
             }
             list::Event::Choose(..) => {}
+        }
+    }
+
+    /// The open choice list closed once its drawer is not live (rule 2: it closes with its
+    /// drawer), so a drawer shown again shows none and nothing reads a list no one sees; run
+    /// after every message. The opening click's own frame (fading in at α 0, not live yet, but
+    /// opened: `sticky`) keeps it — the drawer is about to show, not gone.
+    pub(super) fn close_hidden_analyzer_list(&mut self) {
+        let opening = self.hover.panels().sticky(Which::Analyzer);
+        if !analyzer_live(self) && !opening {
+            self.analyzer_list.close();
         }
     }
 
@@ -241,12 +259,16 @@ fn analyzer_live(app: &SauceApp) -> bool {
     matches!(phase, Phase::Appearing | Phase::Shown)
 }
 
-/// The choice list's layer and its shield (`menus::analyzer::view`) for `SauceApp::view`, over
-/// the parameter box `shown_box`.
+/// The choice list's layer, its shield and the look at its per-press cell
+/// (`menus::analyzer::view`) for `SauceApp::view`, over the parameter box `shown_box`.
 pub(super) fn list_view(
     app: &SauceApp,
     shown_box: Option<crate::param_display::Model>,
-) -> (Element<'_, Message>, Element<'_, Message>) {
+) -> (
+    Element<'_, Message>,
+    Element<'_, Message>,
+    crate::menus::range::Passed,
+) {
     let live = analyzer_live(app);
     list::view(
         app.analyzer_list,
