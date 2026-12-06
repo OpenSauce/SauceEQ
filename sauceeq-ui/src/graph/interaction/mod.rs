@@ -215,6 +215,12 @@ pub enum Action {
     /// to move after a Ctrl change ([`drag::on_move`]). Not a new gesture: the app's
     /// undo gate keeps one undo state and the gesture's `EndGesture` ends them.
     ExtendGesture(Vec<ParamId>),
+    /// Names parameters of the open gesture, begun in an earlier batch, that this batch's
+    /// `SetBand`s of their bands write instead of [`CONTINUING`]'s (only the named ones), with no
+    /// host begin: the slope menu's drag
+    /// (`menus::Menus`), whose later moves and Escape set the slopes it began. The app's undo
+    /// gate takes it only from the open gesture's owner and for parameters that gesture holds.
+    ContinueGesture(Vec<ParamId>),
     /// Gives a band these values inside the open gesture; changed parameters reach the host.
     SetBand(BandId, BandParams),
     /// Closes the gesture opened on these parameters.
@@ -1000,6 +1006,8 @@ pub fn apply(actions: &[Action], eq: &mut EqState, backend: &dyn ParamBackend) {
             // host, it narrows nothing, so the batch's `SetBand` still writes every field that
             // gesture moves ([`CONTINUING`]) — a move that turns on Ctrl also moves the frequency.
             Action::ExtendGesture(ids) => ids.iter().for_each(|&p| backend.begin_edit(p)),
+            // Already begun on the host: names what this batch's `SetBand`s of those bands write.
+            Action::ContinueGesture(ids) => open.extend(ids),
             Action::SetBand(band, to) => set_band(eq, backend, band, &to, &open),
             Action::EndGesture(ids) => {
                 open.retain(|p| !ids.contains(p));

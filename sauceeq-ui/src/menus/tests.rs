@@ -91,9 +91,11 @@ fn slope_menu_rows_of_the_other_shapes_unverified() {
         assert_eq!(slopes(&rows), want, "{shape:?}");
     }
     assert_eq!(slope::rows(FlatTilt, DB(12.0)), None);
-    // A slope no row shows marks none (INFERRED).
+    // A slope in between marks its nearest row on the host index, which shows it (#21: the
+    // wheel's and the drag's live text; it marked none before).
     let rows = slope::rows(Bell, DB(14.3)).expect("menu");
-    assert!(rows.iter().all(|r| !r.current));
+    let marked: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].current).collect();
+    assert_eq!(marked, [7], "14.3 marks the 12 row");
     // One shown as a row's value marks that row.
     let rows = slope::rows(Bell, DB(12.04)).expect("menu");
     assert!(rows[7].current);

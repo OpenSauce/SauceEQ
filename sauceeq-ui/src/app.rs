@@ -705,6 +705,9 @@ enum Owner {
     ParamDisplay,
     /// The output drawer's Depth slider (`app::output_panel`; never [`Owner::Bar`]).
     OutputPanel,
+    /// The slope menu's drag on its current row (`menus::Event::Drag` … `DragEnd`): a gesture
+    /// held across batches, its own owner so no one-shot change joins or continues it.
+    Menu,
 }
 
 impl UndoGate {
@@ -774,6 +777,12 @@ impl UndoGate {
                     self.open.extend(ids);
                     chunk.push(action.clone());
                 }
+                // A continuing batch naming the slopes of the menu's drag
+                // (`Action::ContinueGesture`): taken only from the open gesture's owner and for
+                // parameters it holds; otherwise dropped, so its `SetBand`s write only what a
+                // continuing set may.
+                Action::ContinueGesture(ids)
+                    if self.owner != Some(owner) || !ids.iter().all(|p| self.open.contains(p)) => {}
                 // The wheel's Q joins the open dot drag's gesture. Not a new gesture
                 // (`starts` gives none, so no stale close): its parameters are held until the
                 // gesture's `EndGesture` and its changes join the gesture's one undo state. Taken
@@ -2144,14 +2153,16 @@ impl SauceApp {
                     .apply(Owner::OneShot, &actions, &mut self.state, backend);
             }
             // A chosen row is one gesture, so one undo state (none for the current row).
+            // The slope menu's drag is one gesture of its own owner across its messages.
             Message::Menu(event) => {
+                let owner = match event {
+                    menus::Event::Drag(_) | menus::Event::DragEnd | menus::Event::DragCancel => {
+                        Owner::Menu
+                    }
+                    _ => Owner::OneShot,
+                };
                 let actions = self.menus.on_event(&self.state, event);
-                self.undo.apply(
-                    Owner::OneShot,
-                    &actions,
-                    &mut self.state,
-                    self.backend.as_ref(),
-                );
+                (self.undo).apply(owner, &actions, &mut self.state, self.backend.as_ref());
             }
             Message::Resized(size) => {
                 // Caches re-run by themselves when the bounds change. The
@@ -4255,6 +4266,67 @@ mod tests {
             "a state of its own"
         );
         mock.assert_bracketed();
+    }
+
+    /// The guard on [`Action::ContinueGesture`]: a later batch may name only parameters its
+    /// owner's open gesture holds. One naming a slope the gesture never began (it holds the
+    /// frequency) writes no slope — its `SetBand` falls back to the continuing fields — and one
+    /// from another owner writes nothing of the menu drag's held slope.
+    #[test]
+    fn continue_gesture_names_only_what_the_open_gesture_holds() {
+        use crate::backend::{Call, EqSnapshot};
+        use sauceeq_dsp::band::Slope;
+        let b = BandId::new(0).expect("id");
+        let (freq, slope) = (
+            ParamId::Band(b, BandParam::Freq),
+            ParamId::Band(b, BandParam::Slope),
+        );
+        let mut snapshot = EqSnapshot::default();
+        snapshot.bands[0].used = true;
+        let steeper = |eq: &EqState| {
+            let mut p = eq.snapshot.band(b).params;
+            p.slope = Slope::DbPerOct(24.0);
+            Action::SetBand(b, p)
+        };
+        let slope_sets = |mock: &MockBackend| {
+            (mock.calls().into_iter())
+                .filter(|c| matches!(c, Call::Set(p, _) if *p == slope))
+                .count()
+        };
+        // The open gesture holds the frequency only.
+        let mock = MockBackend::new(snapshot.clone());
+        let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+        let before = eq.snapshot.band(b).params.slope;
+        gate.apply(
+            Owner::Menu,
+            &[Action::BeginGesture(vec![freq])],
+            &mut eq,
+            &mock,
+        );
+        let batch = [Action::ContinueGesture(vec![slope]), steeper(&eq)];
+        gate.apply(Owner::Menu, &batch, &mut eq, &mock);
+        assert_eq!(slope_sets(&mock), 0, "no slope set: {:?}", mock.calls());
+        assert_eq!(
+            eq.snapshot.band(b).params.slope,
+            before,
+            "the slope unchanged"
+        );
+        // The menu's drag holds the slope; the display's batch naming it writes nothing.
+        let mock = MockBackend::new(snapshot);
+        let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+        gate.apply(
+            Owner::Menu,
+            &[Action::BeginGesture(vec![slope])],
+            &mut eq,
+            &mock,
+        );
+        let batch = [Action::ContinueGesture(vec![slope]), steeper(&eq)];
+        gate.apply(Owner::Display, &batch, &mut eq, &mock);
+        assert_eq!(slope_sets(&mock), 0, "another owner: {:?}", mock.calls());
+        assert_eq!(eq.snapshot.band(b).params.slope, before);
+        // The owner's own batch writes it.
+        gate.apply(Owner::Menu, &batch, &mut eq, &mock);
+        assert_eq!(slope_sets(&mock), 1, "the drag's own batch");
     }
 }
 

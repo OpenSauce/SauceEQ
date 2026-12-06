@@ -52,6 +52,8 @@ pub mod window_size;
 #[cfg(test)]
 pub(crate) mod lists_product_tests;
 #[cfg(test)]
+mod slope_gesture_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use std::cell::RefCell;
@@ -67,7 +69,7 @@ use iced::widget::canvas::{self, Frame, Path, Stroke, Text};
 use iced::widget::text::{Alignment, LineHeight};
 use iced::{Color, Element, Event as IcedEvent, Font, Length, Pixels, Point, Rectangle, Renderer};
 use iced::{Size, Theme, keyboard, mouse, window};
-use sauceeq_dsp::band::{BandId, BandParams, Shape, Slope};
+use sauceeq_dsp::band::{BandId, BandParams, MAX_BANDS, Shape, Slope};
 
 use crate::app::Message;
 use crate::backend::{BandParam, ParamId};
@@ -186,6 +188,16 @@ pub enum Event {
     /// nothing opened or acted on) cut the closed menu's fade-out (`Fade::cut`): nothing of it
     /// is drawn from now on.
     FadeCut,
+    /// A wheel turn of this many notches (up positive) over the open slope menu: the band's
+    /// slope nudges ([`slope::nudged`]); the menu stays open (#21).
+    Wheel(f32),
+    /// The press on the slope menu's current row, past its dead zone, is this many row pitches
+    /// above the press (below negative): the band's slope follows ([`slope::dragged`]).
+    Drag(f32),
+    /// That drag's release: the value stays, the menu stays open.
+    DragEnd,
+    /// Escape during that drag: the slopes from before the press come back; the menu stays open.
+    DragCancel,
 }
 
 /// What an open menu hangs from.
@@ -273,6 +285,32 @@ pub struct Menus {
     /// The band of the box's slope menu a click on a row closed, while its fade-out may be drawn
     /// (to `fade_until`); cleared by the next menu opening ([`Menus::slope_shown_beside_box`]).
     chosen: Option<BandId>,
+    /// The drag on the slope menu's current row, once live ([`Event::Drag`]).
+    held: Option<Held>,
+}
+
+/// A live drag on the slope menu's current row (#21): the opening it belongs to and each band's
+/// slope at the press (the bands a row's click sets, [`choose`]), so every position is read
+/// from there and Escape can bring them back. Its gesture holds those bands' slopes from its
+/// first [`Event::Drag`] to [`Event::DragEnd`] or [`Event::DragCancel`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    serial: u64,
+    from: [Option<Slope>; MAX_BANDS],
+}
+
+impl Held {
+    /// The bands it holds and their slopes at the press.
+    fn bands(&self) -> impl Iterator<Item = (BandId, Slope)> + '_ {
+        (self.from.iter().enumerate()).filter_map(|(i, s)| Some((BandId::try_from(i).ok()?, (*s)?)))
+    }
+
+    /// The parameters its gesture holds.
+    fn ids(&self) -> Vec<ParamId> {
+        (self.bands())
+            .map(|(b, _)| ParamId::Band(b, BandParam::Slope))
+            .collect()
+    }
 }
 
 impl Menus {
@@ -304,6 +342,7 @@ impl Menus {
         let now = Instant::now();
         let ms = std::time::Duration::from_millis(FADE_IN_DELAY_MS + FADE_IN_MS);
         (self.fade_until, self.opened, self.chosen) = (Some(now + ms), Some(now), None);
+        self.held = None;
     }
 
     /// Whether `band`'s slope menu hung from the parameter box is drawn now:
@@ -394,6 +433,7 @@ impl Menus {
         // It opens at once: no fade-in to run frames for, and a fade-out of the menu a row
         // closed is cut, as by any opening.
         (self.fade_until, self.opened, self.chosen) = (None, Some(Instant::now()), None);
+        self.held = None;
     }
 
     /// Closes the open menu: another menu opened (one menu at a time).
@@ -461,7 +501,18 @@ impl Menus {
     /// A cut fade-out ([`Event::FadeCut`]) ends what [`Menus::animating`] and
     /// [`Menus::slope_shown_beside_box`] read for the closed menu, at once; with a menu open (a
     /// stale message) it does nothing.
+    ///
+    /// The slope menu's wheel and drag (#21) leave it open: [`Event::Wheel`] is one gesture
+    /// per wheel event, [`Event::Drag`] … [`Event::DragEnd`] one gesture, [`Event::DragCancel`]
+    /// sets the slopes back and ends it (so it records nothing).
     pub fn on_event(&mut self, eq: &EqState, event: Event) -> Vec<Action> {
+        match event {
+            Event::Wheel(notches) => return self.wheel(eq, notches),
+            Event::Drag(rows) => return self.drag(eq, rows),
+            Event::DragEnd => return self.end_drag(eq, false),
+            Event::DragCancel => return self.end_drag(eq, true),
+            _ => {}
+        }
         if event == Event::FadeCut {
             if self.open.is_none() {
                 (self.fade_until, self.chosen) = (None, None);
@@ -486,6 +537,98 @@ impl Menus {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The open slope menu, `None` with no slope menu open.
+    fn slope_menu(&self) -> Option<Open> {
+        self.open.filter(|o| o.kind == MenuKind::Slope)
+    }
+
+    /// [`Event::Wheel`]: each of [`targets`]' bands nudged by `notches` ([`slope::nudged`]), in
+    /// one host gesture on the slopes that change; nothing during a drag, at a clamp, or with no
+    /// slope menu open.
+    fn wheel(&self, eq: &EqState, notches: f32) -> Vec<Action> {
+        let Some(open) = self.slope_menu().filter(|_| self.held.is_none()) else {
+            return Vec::new();
+        };
+        let sets: Vec<(BandId, BandParams)> = (targets(eq, open.band))
+            .map(|b| (b, eq.snapshot.band(b).params))
+            .filter(|(_, p)| rows(MenuKind::Slope, p).is_some())
+            .map(|(b, p)| (b, p, slope::nudged(p.shape, p.slope, notches)))
+            .filter(|&(_, p, to)| to != p.slope)
+            .map(|(b, p, slope)| (b, BandParams { slope, ..p }))
+            .collect();
+        if sets.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<ParamId> = (sets.iter())
+            .map(|&(b, _)| ParamId::Band(b, BandParam::Slope))
+            .collect();
+        let mut actions = vec![Action::BeginGesture(ids.clone())];
+        actions.extend(sets.into_iter().map(|(b, p)| Action::SetBand(b, p)));
+        actions.push(Action::EndGesture(ids));
+        actions
+    }
+
+    /// [`Event::Drag`]: the first one of an opening holds [`targets`]' slopes and begins their
+    /// gesture; each sets every held band's slope `rows_up` row pitches from its slope at the
+    /// press ([`slope::dragged`]) where it differs. Nothing with no slope menu open.
+    fn drag(&mut self, eq: &EqState, rows_up: f32) -> Vec<Action> {
+        let Some(open) = self.slope_menu() else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        let held = match self.held.filter(|h| h.serial == open.serial) {
+            // A later batch of the gesture names the slopes it began, so its sets write them
+            // (`Action::ContinueGesture`).
+            Some(held) => {
+                actions.push(Action::ContinueGesture(held.ids()));
+                held
+            }
+            None => {
+                let mut from = [None; MAX_BANDS];
+                for b in targets(eq, open.band) {
+                    let p = eq.snapshot.band(b).params;
+                    if rows(MenuKind::Slope, &p).is_some() {
+                        from[b.index()] = Some(p.slope);
+                    }
+                }
+                let held = Held {
+                    serial: open.serial,
+                    from,
+                };
+                actions.push(Action::BeginGesture(held.ids()));
+                self.held = Some(held);
+                held
+            }
+        };
+        for (b, from) in held.bands() {
+            let p = eq.snapshot.band(b).params;
+            let slope = slope::dragged(p.shape, from, rows_up);
+            if eq.is_used(b) && slope != p.slope {
+                actions.push(Action::SetBand(b, BandParams { slope, ..p }));
+            }
+        }
+        actions
+    }
+
+    /// [`Event::DragEnd`] (`cancel` false) or [`Event::DragCancel`]: ends the drag's gesture,
+    /// first setting each band back to its slope at the press when cancelled. Nothing with no
+    /// drag held.
+    fn end_drag(&mut self, eq: &EqState, cancel: bool) -> Vec<Action> {
+        let Some(held) = self.held.take() else {
+            return Vec::new();
+        };
+        // A later batch of the gesture: Escape's restore writes the slopes it began.
+        let mut actions = vec![Action::ContinueGesture(held.ids())];
+        for (b, from) in held.bands().filter(|_| cancel) {
+            let p = eq.snapshot.band(b).params;
+            if eq.is_used(b) && p.slope != from {
+                actions.push(Action::SetBand(b, BandParams { slope: from, ..p }));
+            }
+        }
+        actions.push(Action::EndGesture(held.ids()));
+        actions
     }
 
     /// Whether the open menu takes the pointer at `p` in a `size` window on `regions` over `eq`
@@ -540,14 +683,8 @@ impl Menus {
 // (`param_display::edit::bands`): a box band outside the selection takes it alone.
 #[must_use]
 pub fn choose(eq: &EqState, band: BandId, item: Item) -> Vec<Action> {
-    if !eq.is_used(band) {
-        return Vec::new();
-    }
-    let others = eq.selection.bands().iter().copied();
-    let others = others.filter(|&b| b != band && eq.is_used(b) && eq.selection.contains(band));
-    let bands = std::iter::once(band).chain(others);
     let (mut ids, mut sets) = (Vec::new(), Vec::new());
-    for b in bands {
+    for b in targets(eq, band) {
         let from = eq.snapshot.band(b).params;
         let to = item.apply(from);
         let changed = [
@@ -570,6 +707,16 @@ pub fn choose(eq: &EqState, band: BandId, item: Item) -> Vec<Action> {
     actions.extend(sets);
     actions.push(Action::EndGesture(ids));
     actions
+}
+
+/// The bands a row of the menu opened for `band` sets ([`choose`]), and the slope menu's wheel
+/// and drag move: `band` first, then, if `band` is selected, every other selected used band;
+/// none when `band` is not used.
+fn targets(eq: &EqState, band: BandId) -> impl Iterator<Item = BandId> + '_ {
+    let used = eq.is_used(band);
+    let others = eq.selection.bands().iter().copied();
+    let others = others.filter(move |&b| b != band && eq.is_used(b) && eq.selection.contains(band));
+    std::iter::once(band).chain(others).filter(move |_| used)
 }
 
 /// A menu's box in panel-local cells (dx from P, dy from the panel's top border row): the dark
@@ -879,6 +1026,9 @@ pub struct Model {
     pub panel: Option<panel::Model>,
     /// Top to bottom.
     pub rows: Vec<Row>,
+    /// The band's slope now: the slope menu's current row shows it ([`slope::draw`]), a list
+    /// value or one in between.
+    pub slope: Slope,
     /// The layout the panel hangs on (the app's: `SauceApp::regions`).
     pub regions: &'static Regions,
 }
@@ -896,16 +1046,19 @@ impl Model {
                 open,
                 panel: None,
                 rows,
+                slope: p.slope,
                 regions,
             });
         }
         let panel = panel::Model::of(eq)?;
         let rows = rows(open.kind, &panel.shown)?;
+        let slope = panel.shown.slope;
         let panel = Some(panel);
         Some(Self {
             open,
             panel,
             rows,
+            slope,
             regions,
         })
     }
@@ -1345,6 +1498,57 @@ fn is_escape(event: &IcedEvent) -> bool {
     )
 }
 
+/// A wheel event's notches, up positive: a line is a notch, pixels by the display's
+/// `WHEEL_PX_PER_NOTCH` (the range drop-down's rule).
+fn wheel_notches(delta: mouse::ScrollDelta) -> f32 {
+    match delta {
+        mouse::ScrollDelta::Lines { y, .. } => y,
+        mouse::ScrollDelta::Pixels { y, .. } => {
+            y / crate::graph::interaction::constants::WHEEL_PX_PER_NOTCH as f32
+        }
+    }
+}
+
+/// The drag on the open slope menu's current row (`menu`, `None` with no slope menu open) for
+/// the pointer `event` at `at` (#21): a move of a held press past the dead zone publishes the
+/// travel ([`Event::Drag`]) and is taken (`true`); the left release of a live drag publishes
+/// [`Event::DragEnd`] and forgets the pressed row, so it chooses nothing; a new press ends a
+/// live drag whose release was lost. The press that starts a drag is the layer's, after routing.
+fn on_slope_drag(
+    state: &mut State,
+    menu: Option<&Model>,
+    event: &mouse::Event,
+    at: Option<Point>,
+    shell: &mut Shell<'_, Message>,
+) -> bool {
+    match event {
+        mouse::Event::ButtonPressed(_) => {
+            if state.drag.take().is_some_and(slope::RowDrag::live) {
+                shell.publish(Message::Menu(Event::DragEnd));
+            }
+            false
+        }
+        mouse::Event::CursorMoved { .. } => {
+            let (Some(d), Some(m), Some(p)) = (state.drag.as_mut(), menu, at) else {
+                return false;
+            };
+            let Some(rows) = d.moved(p.y, m.frame().pitch) else {
+                return false;
+            };
+            shell.publish(Message::Menu(Event::Drag(rows)));
+            true
+        }
+        mouse::Event::ButtonReleased(mouse::Button::Left) => {
+            if state.drag.take().is_some_and(slope::RowDrag::live) {
+                state.routing.pressed = None;
+                shell.publish(Message::Menu(Event::DragEnd));
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// The menu layer: closed, it draws and captures nothing.
 pub struct MenuLayer {
     model: Option<Model>,
@@ -1368,6 +1572,8 @@ struct State {
     hover: Hover,
     /// The row of the held left press after the last event ([`Routing::pressed_row`]).
     pressed: Option<usize>,
+    /// A held left press on the slope menu's current row ([`slope::RowDrag`], #21).
+    drag: Option<slope::RowDrag>,
     fade: Fade,
     /// The menu a click on a row closed, as it was drawn then: its model, origin and lit row,
     /// drawn while [`Fade::closing`] lasts.
@@ -1465,6 +1671,27 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         if state.hover.update(event, under) {
             shell.request_redraw();
         }
+        // A drag whose menu closed under it (rule 4, a key) ends there, its value kept.
+        if let Some(d) = state.drag
+            && open != Some(d.serial)
+        {
+            state.drag = None;
+            if d.live() {
+                shell.publish(Message::Menu(Event::DragEnd));
+            }
+        }
+        // Escape during the drag on the current row puts the slope back and ends the drag; the
+        // menu stays open, and the held press's release chooses nothing.
+        if is_escape(event)
+            && let Some(d) = state.drag.filter(|d| d.live())
+            && open == Some(d.serial)
+        {
+            state.drag = None;
+            state.routing.pressed = None;
+            shell.publish(Message::Menu(Event::DragCancel));
+            shell.capture_event();
+            return;
+        }
         // Escape closes the open menu with no change, taken here.
         // VERIFIED (pointer traces) for the box's
         // slope menu and for the shape menu.
@@ -1489,6 +1716,17 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             .zip(at)
             .map_or(Spot::Outside, |(pl, p)| pl.spot(p));
         let lit = serial.and_then(|s| state.hover.row(s));
+        let slope_menu = (self.model.as_ref())
+            .filter(|m| m.open.kind == MenuKind::Slope && open == Some(m.open.serial));
+        if on_slope_drag(state, slope_menu, event, at, shell) {
+            shell.capture_event();
+        }
+        // The wheel over the open slope menu nudges its band's slope (#21); the menu stays open.
+        if let (mouse::Event::WheelScrolled { delta }, Some(_)) = (event, slope_menu)
+            && spot.on_menu()
+        {
+            shell.publish(Message::Menu(Event::Wheel(wheel_notches(*delta))));
+        }
         let (routing, pairing) = (&mut state.routing, &mut state.pairing);
         let (out, capture) = route_paired(routing, pairing, event, at, serial, spot);
         // A row's click closes the menu with a fade-out of it as drawn; the second press of a
@@ -1506,6 +1744,14 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             state.fade.cut();
         }
         // The picker draws its held cell pressed: a change of it is a new frame.
+        // A left press on the slope menu's current row may become its drag.
+        if let (mouse::Event::ButtonPressed(mouse::Button::Left), Some(m), None, Some(p)) =
+            (event, slope_menu, out, at)
+            && let Spot::Row(row) = spot
+            && m.rows.get(row).is_some_and(|r| r.current)
+        {
+            state.drag = Some(slope::RowDrag::new(m.open.serial, p.y));
+        }
         let pressed = state.routing.pressed_row();
         if pressed != std::mem::replace(&mut state.pressed, pressed) {
             shell.request_redraw();
