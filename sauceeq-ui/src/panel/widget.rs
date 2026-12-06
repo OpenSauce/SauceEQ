@@ -636,7 +636,7 @@ impl Buttons {
 /// A wheel turn of `notches` (up positive, `fine` with Shift) on the panel's slope text, the
 /// menu `menu` open: the slope steps exactly as the parameter box's slope value does
 /// ([`edit::step_slopes`]: the shape's fixed list, up steeper, stopping at both ends, one host
-/// gesture per event, a touchpad's fraction nothing, Shift nothing yet) on the shown band and
+/// gesture per event, a touchpad's fraction nothing; Shift the fine step) on the shown band and
 /// every other selected used band — the bands a slope-menu choice takes (`menus::choose`).
 /// Nothing when no band is shown, when the shown band's slope text is dimmed (no slope: Flat
 /// Tilt), or with the slope menu open.

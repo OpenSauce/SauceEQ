@@ -6,8 +6,8 @@
 //! 0.004 × [`accel`] of its interval to the previous plain notch, so a fast
 //! spin moves Q further per notch. During a dot drag the wheel scales the dragged bands' Q inside
 //! the drag's gesture, up raising it ([`on_drag`]). On a Low / High
-//! Cut's dot the plain wheel steps its slope along the list instead, and on a cut's curve it does
-//! nothing ([`cut_dot`]); a cut selected with other bands takes
+//! Cut's dot the plain wheel steps its slope along the list instead and Shift by the fine slope
+//! step, and on a cut's curve it does nothing ([`cut_dot`]); a cut selected with other bands takes
 //! nothing, and on its dot their Q steps the other way.
 
 use sauceeq_dsp::band::{BandId, BandParams, Shape};
@@ -120,7 +120,8 @@ pub fn accel(dt_ms: Option<u64>) -> f64 {
 /// up 0.024 dB per notch (Shift a tenth, INFERRED) of that band, or of every selected band by
 /// the dot drag's gain law ([`drag::group_gain`]). Nothing off a band, nothing for Ctrl on a gainless
 /// band (INFERRED), and nothing at all for Alt without Ctrl. On a Low / High Cut's
-/// dot: its slope ([`cut_dot`]), or with other bands selected their Q the other way; on a cut's
+/// dot: its slope ([`cut_dot`]; Shift the fine step), or with other bands selected their Q the
+/// other way; on a cut's
 /// curve: nothing.
 ///
 /// `couple`: Proportional Q (the caller's `EqState::gain_q`). Each Bell band then moves its
@@ -263,13 +264,15 @@ fn is_cut(eq: &EqState, band: BandId) -> bool {
 /// selection of cuts only that it is in; with another band selected see [`q_bands`]): every cut
 /// steps its slope one entry per whole notch along its list
 /// (`param_display::edit::stepped_slope`), up steeper, stopping at Brickwall and at
-/// [`k::CUT_DOT_WHEEL_MIN_SLOPE_DB`]. One host gesture on the slopes that change; nothing, and
-/// no previous notch, if none does.
+/// [`k::CUT_DOT_WHEEL_MIN_SLOPE_DB`]; with Shift one fine step per whole notch instead
+/// (`param_display::edit::fine_slope`: ± 0.05 host index, 12 → 12.3 dB/oct), stopping at the
+/// same two ends. One host gesture on the slopes that change; nothing, and no previous notch, if
+/// none does.
 // VERIFIED for the Low Cut (
 // a selected Low Cut 100 Hz 12 dB/oct, notches ≥ 1.2 s apart): up 18, 24, 30, 36, 48,
 // 72, 96, Brickwall, then no change (no wrap); down 6, then no change; Q, frequency and gain
-// unchanged. Shift: the measured step is ±0.004 slope index per notch (a fractional
-// slope), which waits on a continuous slope: a Shift notch steps no cut here.
+// unchanged. Shift: the reference's measured step is ±0.004 normalised slope per notch;
+// SauceEQ's own (#21) is ± `SLOPE_FINE_STEP` (0.05) host index, 1/20 of a list step.
 // INFERRED: a High Cut as the Low Cut; the slope step not accelerated
 // (only notches ≥ 1.2 s apart measured) and no previous notch of the Q clock; with several cuts
 // selected (and nothing else) every one steps its slope, in one gesture (kept so
