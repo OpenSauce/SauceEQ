@@ -34,9 +34,9 @@ impl Solo {
     /// The solo picture of `bands`: the used band whose slot has Solo on, with its region. At
     /// most one band is soloed (the app holds one 🎧, the plugin keeps one soloed band); if
     /// several ever were, the lowest-numbered is the one shown. `None` with no band soloed, and
-    /// for a band the processor does not solo (a cut at 0 dB/oct or at a fractional slope: the
-    /// EQ keeps playing, [`solo_region`] gives no region): the display then draws exactly as
-    /// with Solo off.
+    /// for a band the processor does not solo (a cut at 0 dB/oct: the EQ keeps playing,
+    /// [`solo_region`] gives no region; a fractional slope is soloed): the display then draws
+    /// exactly as with Solo off.
     // INFERRED (nothing is soloed, so nothing is shown; unmeasured).
     #[must_use]
     pub fn of(bands: &Bands) -> Option<Self> {

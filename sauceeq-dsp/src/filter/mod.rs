@@ -400,12 +400,11 @@ mod tests {
 
     #[test]
     fn unsupported_is_reported() {
-        // Bell 15: a gain shape between the 6 dB/oct steps (the cuts, Notch and Band Pass
-        // design there; the gain shapes do not yet).
-        let mut b = band(Shape::Bell, 15.0, 1000.0, 6.0, 1.0);
+        // Bell 9: below the Bell's 12 dB/oct (every shape designs between the steps).
+        let mut b = band(Shape::Bell, 9.0, 1000.0, 6.0, 1.0);
         assert_eq!(
             design(&b, Design::Matched, 48e3),
-            Err(Unsupported::Slope(15.0))
+            Err(Unsupported::Slope(9.0))
         );
         // Brickwall designs on the cuts only (Even Tilt has no slope: it ignores it).
         b.slope = Slope::Brickwall;
@@ -422,12 +421,13 @@ mod tests {
             }
             assert_eq!(unsupported(&b).is_none(), cut || shape == Shape::FlatTilt);
         }
-        // Between the steps a gain shape is refused; a cut designs.
+        // Between the steps a gain shape designs with the upper step's sections (36: three),
+        // and so does a cut.
         b.shape = Shape::LowShelf;
         b.slope = Slope::DbPerOct(30.5);
         assert_eq!(
-            design(&b, Design::Matched, 48e3),
-            Err(Unsupported::Slope(30.5))
+            design(&b, Design::Matched, 48e3).map(|s| s.as_slice().len()),
+            Ok(3)
         );
         b.shape = Shape::LowCut;
         assert_eq!(

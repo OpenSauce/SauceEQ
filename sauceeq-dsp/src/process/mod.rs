@@ -609,9 +609,9 @@ impl EqProcessor {
     /// ([`solo_listen_band`]) can be designed; it is re-evaluated on every
     /// `set_band` of that slot, so a request that arrives before the band
     /// does takes effect when the band appears. INFERRED: a
-    /// disabled band can be soloed; a listen band that cannot be designed
-    /// or is flat (a fractional or 0 dB/oct cut) leaves the EQ's output
-    /// playing.
+    /// disabled band can be soloed; a listen band that is flat (a 0 dB/oct
+    /// cut) leaves the EQ's output playing (every listen band designs: a
+    /// fractional cut slope too).
     pub fn set_solo(&mut self, slot: Option<usize>) {
         self.solo.requested = slot;
         self.update_solo();
@@ -624,8 +624,9 @@ impl EqProcessor {
         // enabled (or designed itself): `target` ignores both.
         let band = self.bands.get(slot)?.target?;
         let listen = solo_listen_band(&band);
-        // INFERRED: a listen band without a design (fractional
-        // cut slope) or with no sections (0 dB/oct cut) is no solo.
+        // INFERRED: a listen band with no sections (0 dB/oct cut) is no
+        // solo. Defensive: no listen band is left without a design
+        // (`solo_listen_band` clamps; every clamped cut slope designs).
         let designed = filter::design(&listen, DESIGN, self.fs).ok()?;
         (!designed.as_slice().is_empty()).then_some((slot, listen))
     }

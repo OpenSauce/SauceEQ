@@ -127,7 +127,8 @@ mod tests {
     }
 
     // A 0 dB/oct or fractional cut keeps its slope (the processor then
-    // decides it cannot be soloed); out-of-range fields are clamped.
+    // solos the fractional one, and not the flat 0 dB/oct one); out-of-range
+    // fields are clamped.
     #[test]
     fn listen_band_keeps_cut_slope_and_clamps() {
         let lc0 = b(LowCut, s(0.0), 100.0, 0.0, 1.0, true);

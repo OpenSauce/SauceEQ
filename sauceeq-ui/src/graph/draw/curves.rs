@@ -609,10 +609,10 @@ pub(crate) mod tests {
 
     #[test]
     fn unsupported_and_disabled_bands_are_flat() {
-        // Bell 15: a gain shape between the 6 dB/oct steps, no design (cuts, Notch and Band
-        // Pass design there).
+        // Bell 9: below the Bell's 12 dB/oct, no design (every shape designs between the
+        // 6 dB/oct steps).
         let mut notch = BandParams::default_for(Shape::Bell);
-        notch.slope = Slope::DbPerOct(15.0);
+        notch.slope = Slope::DbPerOct(9.0);
         notch.gain_db = 6.0;
         let mut off = BandParams::default_for(Shape::Bell);
         off.gain_db = 6.0;

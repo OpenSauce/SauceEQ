@@ -494,136 +494,138 @@ impl Worst {
     }
 }
 
-/// The pinned digital step at each entry: `(shape, entry dB/oct, side, cascade dB)`, the
-/// largest over 44.1 / 48 / 96 kHz, f0 20 Hz … 0.45·fs (half octaves and 0.45·fs), Q 0.3 / 1 /
-/// 4 (Notch / Band Pass also 0.025), at N = m ± 1e-4, where the entry is above −40 dB: each
-/// the measured step + 10 % or + 1e-4 dB, the larger. The steps are static digital steps,
-/// crossed by a crossfade; these keep a later change from widening one.
-const ENTRY_STEP_PINS: &[(Shape, f32, f32, f64)] = &[
-    (Shape::LowCut, 0.0, 1.0, 1.021e-4),
-    (Shape::LowCut, 6.0, -1.0, 3.916e0),
-    (Shape::LowCut, 6.0, 1.0, 6.369e0),
-    (Shape::LowCut, 12.0, -1.0, 2.020e-4),
-    (Shape::LowCut, 12.0, 1.0, 1.002e-4),
-    (Shape::LowCut, 18.0, -1.0, 6.061e0),
-    (Shape::LowCut, 18.0, 1.0, 6.061e0),
-    (Shape::LowCut, 24.0, -1.0, 1.009e-4),
-    (Shape::LowCut, 24.0, 1.0, 1.002e-4),
-    (Shape::LowCut, 30.0, -1.0, 5.390e0),
-    (Shape::LowCut, 30.0, 1.0, 5.390e0),
-    (Shape::LowCut, 36.0, -1.0, 1.004e-4),
-    (Shape::LowCut, 36.0, 1.0, 1.001e-4),
-    (Shape::LowCut, 42.0, -1.0, 4.796e0),
-    (Shape::LowCut, 42.0, 1.0, 4.796e0),
-    (Shape::LowCut, 48.0, -1.0, 1.003e-4),
-    (Shape::LowCut, 48.0, 1.0, 1.001e-4),
-    (Shape::LowCut, 54.0, -1.0, 4.257e0),
-    (Shape::LowCut, 54.0, 1.0, 4.257e0),
-    (Shape::LowCut, 60.0, -1.0, 1.002e-4),
-    (Shape::LowCut, 60.0, 1.0, 1.001e-4),
-    (Shape::LowCut, 66.0, -1.0, 3.839e0),
-    (Shape::LowCut, 66.0, 1.0, 3.839e0),
-    (Shape::LowCut, 72.0, -1.0, 1.002e-4),
-    (Shape::LowCut, 72.0, 1.0, 1.001e-4),
-    (Shape::LowCut, 78.0, -1.0, 3.520e0),
-    (Shape::LowCut, 78.0, 1.0, 3.520e0),
-    (Shape::LowCut, 84.0, -1.0, 1.001e-4),
-    (Shape::LowCut, 84.0, 1.0, 1.001e-4),
-    (Shape::LowCut, 90.0, -1.0, 3.355e0),
-    (Shape::LowCut, 90.0, 1.0, 3.355e0),
-    (Shape::LowCut, 96.0, -1.0, 1.001e-4),
-    (Shape::HighCut, 0.0, 1.0, 1.021e-4),
-    (Shape::HighCut, 6.0, -1.0, 1.276e0),
-    (Shape::HighCut, 6.0, 1.0, 1.331e0),
-    (Shape::HighCut, 12.0, -1.0, 1.997e-4),
-    (Shape::HighCut, 12.0, 1.0, 1.002e-4),
-    (Shape::HighCut, 18.0, -1.0, 1.243e0),
-    (Shape::HighCut, 18.0, 1.0, 1.243e0),
-    (Shape::HighCut, 24.0, -1.0, 1.009e-4),
-    (Shape::HighCut, 24.0, 1.0, 1.002e-4),
-    (Shape::HighCut, 30.0, -1.0, 1.069e0),
-    (Shape::HighCut, 30.0, 1.0, 1.077e0),
-    (Shape::HighCut, 36.0, -1.0, 1.004e-4),
-    (Shape::HighCut, 36.0, 1.0, 1.001e-4),
-    (Shape::HighCut, 42.0, -1.0, 9.053e-1),
-    (Shape::HighCut, 42.0, 1.0, 9.218e-1),
-    (Shape::HighCut, 48.0, -1.0, 1.003e-4),
-    (Shape::HighCut, 48.0, 1.0, 1.001e-4),
-    (Shape::HighCut, 54.0, -1.0, 7.755e-1),
-    (Shape::HighCut, 54.0, 1.0, 7.997e-1),
-    (Shape::HighCut, 60.0, -1.0, 1.002e-4),
-    (Shape::HighCut, 60.0, 1.0, 1.001e-4),
-    (Shape::HighCut, 66.0, -1.0, 6.138e-1),
-    (Shape::HighCut, 66.0, 1.0, 6.402e-1),
-    (Shape::HighCut, 72.0, -1.0, 1.001e-4),
-    (Shape::HighCut, 72.0, 1.0, 1.001e-4),
-    (Shape::HighCut, 78.0, -1.0, 4.961e-1),
-    (Shape::HighCut, 78.0, 1.0, 5.225e-1),
-    (Shape::HighCut, 84.0, -1.0, 1.001e-4),
-    (Shape::HighCut, 84.0, 1.0, 1.001e-4),
-    (Shape::HighCut, 90.0, -1.0, 4.389e-1),
-    (Shape::HighCut, 90.0, 1.0, 4.642e-1),
-    (Shape::HighCut, 96.0, -1.0, 1.001e-4),
-    (Shape::Notch, 12.0, 1.0, 1.133e0),
-    (Shape::Notch, 18.0, -1.0, 1.002e-4),
-    (Shape::Notch, 18.0, 1.0, 1.002e-4),
-    (Shape::Notch, 24.0, -1.0, 4.169e-1),
-    (Shape::Notch, 24.0, 1.0, 1.002e-4),
-    (Shape::Notch, 30.0, -1.0, 1.002e-4),
-    (Shape::Notch, 30.0, 1.0, 1.002e-4),
-    (Shape::Notch, 36.0, -1.0, 1.276e0),
-    (Shape::Notch, 36.0, 1.0, 1.100e0),
-    (Shape::Notch, 42.0, -1.0, 1.002e-4),
-    (Shape::Notch, 42.0, 1.0, 1.001e-4),
-    (Shape::Notch, 48.0, -1.0, 7.942e-1),
-    (Shape::Notch, 48.0, 1.0, 1.001e-4),
-    (Shape::Notch, 54.0, -1.0, 1.001e-4),
-    (Shape::Notch, 54.0, 1.0, 1.002e-4),
-    (Shape::Notch, 60.0, -1.0, 1.254e0),
-    (Shape::Notch, 60.0, 1.0, 1.010e0),
-    (Shape::Notch, 66.0, -1.0, 1.003e-4),
-    (Shape::Notch, 66.0, 1.0, 1.003e-4),
-    (Shape::Notch, 72.0, -1.0, 9.460e-1),
-    (Shape::Notch, 72.0, 1.0, 1.002e-4),
-    (Shape::Notch, 78.0, -1.0, 1.002e-4),
-    (Shape::Notch, 78.0, 1.0, 1.002e-4),
-    (Shape::Notch, 84.0, -1.0, 1.133e0),
-    (Shape::Notch, 84.0, 1.0, 9.317e-1),
-    (Shape::Notch, 90.0, -1.0, 1.003e-4),
-    (Shape::Notch, 90.0, 1.0, 1.002e-4),
-    (Shape::Notch, 96.0, -1.0, 1.011e0),
-    (Shape::BandPass, 0.0, 1.0, 1.013e-4),
-    (Shape::BandPass, 6.0, -1.0, 1.012e-4),
-    (Shape::BandPass, 6.0, 1.0, 1.012e-4),
-    (Shape::BandPass, 12.0, -1.0, 6.369e0),
-    (Shape::BandPass, 12.0, 1.0, 6.369e0),
-    (Shape::BandPass, 18.0, -1.0, 1.002e-4),
-    (Shape::BandPass, 18.0, 1.0, 1.768e-4),
-    (Shape::BandPass, 24.0, -1.0, 1.276e1),
-    (Shape::BandPass, 24.0, 1.0, 1.001e-4),
-    (Shape::BandPass, 30.0, -1.0, 1.002e-4),
-    (Shape::BandPass, 30.0, 1.0, 1.002e-4),
-    (Shape::BandPass, 36.0, -1.0, 2.409e0),
-    (Shape::BandPass, 36.0, 1.0, 1.254e0),
-    (Shape::BandPass, 42.0, -1.0, 1.002e-4),
-    (Shape::BandPass, 42.0, 1.0, 1.002e-4),
-    (Shape::BandPass, 48.0, -1.0, 1.221e1),
-    (Shape::BandPass, 48.0, 1.0, 1.001e-4),
-    (Shape::BandPass, 54.0, -1.0, 1.001e-4),
-    (Shape::BandPass, 54.0, 1.0, 1.001e-4),
-    (Shape::BandPass, 60.0, -1.0, 2.123e0),
-    (Shape::BandPass, 60.0, 1.0, 1.166e0),
-    (Shape::BandPass, 66.0, -1.0, 1.001e-4),
-    (Shape::BandPass, 66.0, 1.0, 1.001e-4),
-    (Shape::BandPass, 72.0, -1.0, 1.144e1),
-    (Shape::BandPass, 72.0, 1.0, 1.001e-4),
-    (Shape::BandPass, 78.0, -1.0, 1.001e-4),
-    (Shape::BandPass, 78.0, 1.0, 1.001e-4),
-    (Shape::BandPass, 84.0, -1.0, 1.947e0),
-    (Shape::BandPass, 84.0, 1.0, 1.092e0),
-    (Shape::BandPass, 90.0, -1.0, 1.001e-4),
-    (Shape::BandPass, 90.0, 1.0, 1.001e-4),
-    (Shape::BandPass, 96.0, -1.0, 1.089e1),
+/// The pinned digital step at each entry: `(shape, entry dB/oct, side, cascade dB, cascade dB at
+/// f0 ≤ 0.1·fs)`, the largest over 44.1 / 48 / 96 kHz, f0 20 Hz … 0.45·fs (half octaves and
+/// 0.45·fs), Q 0.3 / 1 / 4 (Notch / Band Pass also 0.025), at N = m ± 1e-4, where the entry is
+/// above −40 dB: each the measured step + 10 % or + 1e-4 dB, the larger. The second pin holds
+/// the ordinary cutoffs on their own (a worst case near Nyquist would hide a step of several dB
+/// at 1 kHz). The steps are static digital steps, crossed by a crossfade; these keep a later
+/// change from widening one.
+const ENTRY_STEP_PINS: &[(Shape, f32, f32, f64, f64)] = &[
+    (Shape::LowCut, 0.0, 1.0, 1.021e-4, 1.020e-4),
+    (Shape::LowCut, 6.0, -1.0, 3.916e0, 1.010e-4),
+    (Shape::LowCut, 6.0, 1.0, 6.369e0, 1.056e-1),
+    (Shape::LowCut, 12.0, -1.0, 2.020e-4, 1.972e-4),
+    (Shape::LowCut, 12.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::LowCut, 18.0, -1.0, 6.061e0, 1.017e-4),
+    (Shape::LowCut, 18.0, 1.0, 6.061e0, 8.795e-2),
+    (Shape::LowCut, 24.0, -1.0, 1.009e-4, 1.009e-4),
+    (Shape::LowCut, 24.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::LowCut, 30.0, -1.0, 5.390e0, 1.005e-4),
+    (Shape::LowCut, 30.0, 1.0, 5.390e0, 6.046e-2),
+    (Shape::LowCut, 36.0, -1.0, 1.004e-4, 1.004e-4),
+    (Shape::LowCut, 36.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::LowCut, 42.0, -1.0, 4.796e0, 1.003e-4),
+    (Shape::LowCut, 42.0, 1.0, 4.796e0, 6.046e-2),
+    (Shape::LowCut, 48.0, -1.0, 1.003e-4, 1.003e-4),
+    (Shape::LowCut, 48.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::LowCut, 54.0, -1.0, 4.257e0, 1.002e-4),
+    (Shape::LowCut, 54.0, 1.0, 4.257e0, 6.046e-2),
+    (Shape::LowCut, 60.0, -1.0, 1.002e-4, 1.002e-4),
+    (Shape::LowCut, 60.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::LowCut, 66.0, -1.0, 3.839e0, 1.002e-4),
+    (Shape::LowCut, 66.0, 1.0, 3.839e0, 6.046e-2),
+    (Shape::LowCut, 72.0, -1.0, 1.002e-4, 1.001e-4),
+    (Shape::LowCut, 72.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::LowCut, 78.0, -1.0, 3.520e0, 1.001e-4),
+    (Shape::LowCut, 78.0, 1.0, 3.520e0, 6.046e-2),
+    (Shape::LowCut, 84.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::LowCut, 84.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::LowCut, 90.0, -1.0, 3.355e0, 1.001e-4),
+    (Shape::LowCut, 90.0, 1.0, 3.355e0, 6.046e-2),
+    (Shape::LowCut, 96.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::HighCut, 0.0, 1.0, 1.021e-4, 1.021e-4),
+    (Shape::HighCut, 6.0, -1.0, 1.276e0, 1.280e0),
+    (Shape::HighCut, 6.0, 1.0, 1.331e0, 1.336e0),
+    (Shape::HighCut, 12.0, -1.0, 1.997e-4, 1.997e-4),
+    (Shape::HighCut, 12.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::HighCut, 18.0, -1.0, 1.243e0, 1.248e0),
+    (Shape::HighCut, 18.0, 1.0, 1.243e0, 1.248e0),
+    (Shape::HighCut, 24.0, -1.0, 1.009e-4, 1.009e-4),
+    (Shape::HighCut, 24.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::HighCut, 30.0, -1.0, 1.069e0, 4.004e-1),
+    (Shape::HighCut, 30.0, 1.0, 1.077e0, 4.019e-1),
+    (Shape::HighCut, 36.0, -1.0, 1.004e-4, 1.004e-4),
+    (Shape::HighCut, 36.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::HighCut, 42.0, -1.0, 9.053e-1, 1.738e-1),
+    (Shape::HighCut, 42.0, 1.0, 9.218e-1, 1.750e-1),
+    (Shape::HighCut, 48.0, -1.0, 1.003e-4, 1.003e-4),
+    (Shape::HighCut, 48.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::HighCut, 54.0, -1.0, 7.755e-1, 1.055e-1),
+    (Shape::HighCut, 54.0, 1.0, 7.997e-1, 1.064e-1),
+    (Shape::HighCut, 60.0, -1.0, 1.002e-4, 1.002e-4),
+    (Shape::HighCut, 60.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::HighCut, 66.0, -1.0, 6.138e-1, 7.479e-2),
+    (Shape::HighCut, 66.0, 1.0, 6.402e-1, 7.554e-2),
+    (Shape::HighCut, 72.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::HighCut, 72.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::HighCut, 78.0, -1.0, 4.961e-1, 5.793e-2),
+    (Shape::HighCut, 78.0, 1.0, 5.225e-1, 5.857e-2),
+    (Shape::HighCut, 84.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::HighCut, 84.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::HighCut, 90.0, -1.0, 4.389e-1, 4.357e-2),
+    (Shape::HighCut, 90.0, 1.0, 4.642e-1, 4.409e-2),
+    (Shape::HighCut, 96.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::Notch, 12.0, 1.0, 1.133e0, 3.648e-1),
+    (Shape::Notch, 18.0, -1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 18.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 24.0, -1.0, 4.169e-1, 2.262e-2),
+    (Shape::Notch, 24.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 30.0, -1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 30.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 36.0, -1.0, 1.276e0, 1.277e-1),
+    (Shape::Notch, 36.0, 1.0, 1.100e0, 3.648e-1),
+    (Shape::Notch, 42.0, -1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 42.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::Notch, 48.0, -1.0, 7.942e-1, 7.954e-2),
+    (Shape::Notch, 48.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::Notch, 54.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::Notch, 54.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 60.0, -1.0, 1.254e0, 1.139e-1),
+    (Shape::Notch, 60.0, 1.0, 1.010e0, 3.648e-1),
+    (Shape::Notch, 66.0, -1.0, 1.003e-4, 1.003e-4),
+    (Shape::Notch, 66.0, 1.0, 1.003e-4, 1.001e-4),
+    (Shape::Notch, 72.0, -1.0, 9.460e-1, 9.512e-2),
+    (Shape::Notch, 72.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 78.0, -1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 78.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 84.0, -1.0, 1.133e0, 9.885e-2),
+    (Shape::Notch, 84.0, 1.0, 9.317e-1, 3.648e-1),
+    (Shape::Notch, 90.0, -1.0, 1.003e-4, 1.003e-4),
+    (Shape::Notch, 90.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::Notch, 96.0, -1.0, 1.011e0, 9.074e-2),
+    (Shape::BandPass, 0.0, 1.0, 1.013e-4, 1.012e-4),
+    (Shape::BandPass, 6.0, -1.0, 1.012e-4, 1.011e-4),
+    (Shape::BandPass, 6.0, 1.0, 1.012e-4, 1.012e-4),
+    (Shape::BandPass, 12.0, -1.0, 6.369e0, 1.647e0),
+    (Shape::BandPass, 12.0, 1.0, 6.369e0, 1.646e0),
+    (Shape::BandPass, 18.0, -1.0, 1.002e-4, 1.002e-4),
+    (Shape::BandPass, 18.0, 1.0, 1.768e-4, 1.398e-4),
+    (Shape::BandPass, 24.0, -1.0, 1.276e1, 1.051e-4),
+    (Shape::BandPass, 24.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 30.0, -1.0, 1.002e-4, 1.002e-4),
+    (Shape::BandPass, 30.0, 1.0, 1.002e-4, 1.002e-4),
+    (Shape::BandPass, 36.0, -1.0, 2.409e0, 1.008e-4),
+    (Shape::BandPass, 36.0, 1.0, 1.254e0, 3.069e-1),
+    (Shape::BandPass, 42.0, -1.0, 1.002e-4, 1.001e-4),
+    (Shape::BandPass, 42.0, 1.0, 1.002e-4, 1.001e-4),
+    (Shape::BandPass, 48.0, -1.0, 1.221e1, 1.005e-4),
+    (Shape::BandPass, 48.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 54.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 54.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 60.0, -1.0, 2.123e0, 1.003e-4),
+    (Shape::BandPass, 60.0, 1.0, 1.166e0, 3.069e-1),
+    (Shape::BandPass, 66.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 66.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 72.0, -1.0, 1.144e1, 1.002e-4),
+    (Shape::BandPass, 72.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 78.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 78.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 84.0, -1.0, 1.947e0, 1.002e-4),
+    (Shape::BandPass, 84.0, 1.0, 1.092e0, 3.069e-1),
+    (Shape::BandPass, 90.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 90.0, 1.0, 1.001e-4, 1.001e-4),
+    (Shape::BandPass, 96.0, -1.0, 1.089e1, 1.001e-4),
 ];
 
 /// The rows that take the high-pass solve on both sides (Low Cut, even steps from below: the
@@ -642,6 +644,7 @@ fn entry_steps_are_pinned() {
     println!("|---|---|---|---|---|---|---|");
     let mut bad = Vec::new();
     let mut rows = 0;
+    let mut table = String::new();
     for shape in SHAPES {
         let qs: &[f64] = if is_cut(shape) { &CUT_QS } else { &BAND_QS };
         for entry in entries(shape) {
@@ -671,13 +674,27 @@ fn entry_steps_are_pinned() {
                 rows += 1;
                 let pin = ENTRY_STEP_PINS
                     .iter()
-                    .find(|&&(s, e, d, _)| s == shape && e == entry && d == side);
+                    .find(|&&(s, e, d, ..)| s == shape && e == entry && d == side);
+                table.push_str(&format!(
+                    "    (Shape::{shape:?}, {entry:.1}, {side:.1}, {:.3e}, {:.3e}),\n",
+                    pin.map_or(wc.db, |p| p.3),
+                    (wl.db * 1.1).max(wl.db + 1e-4)
+                ));
                 match pin {
-                    Some(&(.., pin)) if wc.db > pin => bad.push(format!(
-                        "{shape:?} {entry}{sign}: {:.3e} dB over its pin {pin:e}",
-                        wc.db
-                    )),
-                    Some(_) => {}
+                    Some(&(.., pin, low)) => {
+                        if wc.db > pin {
+                            bad.push(format!(
+                                "{shape:?} {entry}{sign}: {:.3e} dB over its pin {pin:e}",
+                                wc.db
+                            ));
+                        }
+                        if wl.db > low {
+                            bad.push(format!(
+                                "{shape:?} {entry}{sign}: {:.3e} dB at f0 ≤ 0.1·fs over its pin {low:e}",
+                                wl.db
+                            ));
+                        }
+                    }
                     None => bad.push(format!(
                         "{shape:?} {entry}{sign}: no pin ({:.3e} dB)",
                         wc.db
@@ -692,6 +709,7 @@ fn entry_steps_are_pinned() {
             }
         }
     }
+    println!("{table}");
     assert_eq!(rows, ENTRY_STEP_PINS.len(), "one pin per row");
     assert!(bad.is_empty(), "{bad:#?}");
 }
@@ -824,4 +842,109 @@ fn mid_step_glide_notch() {
 #[test]
 fn mid_step_glide_band_pass() {
     mid_step_glide(Shape::BandPass);
+}
+
+/// The largest |digital − analog| in dB of `shape` at `slope` over 44.1 / 48 / 96 kHz, f0 20 Hz
+/// … 0.1·fs (half octaves), Q 0.3 / 1 / 4, 10 Hz … 0.4999·fs at 24 points per octave, where the
+/// analog is above −40 dB.
+fn digital_error(shape: Shape, slope: f32) -> f64 {
+    let mut worst = 0.0f64;
+    for fs in RATES {
+        let grid = w_grid(fs, 24.0);
+        for f0 in f0_grid(fs, 0.5).into_iter().filter(|&f| f <= 0.1 * fs) {
+            for q in CUT_QS {
+                let b = band(shape, slope, f0, q);
+                let d = design(&b, Design::Matched, fs).unwrap();
+                let p = sections(&b).unwrap();
+                for &(f, w) in &grid {
+                    let ana = analog_db_of(p.as_slice(), f / f0);
+                    if ana > FLOOR_DB {
+                        worst = worst.max((cascade_db(d.as_slice(), w) - ana).abs());
+                    }
+                }
+            }
+        }
+    }
+    worst
+}
+
+/// **The in-between designs further from their analog design than their steps**, at f0 ≤
+/// 0.1·fs: `(shape, the step below dB/oct, dB)`, the largest [`digital_error`] of the segment's
+/// in-between slopes, measured + 10 % (+ 1e-3 dB). They may not grow; a segment that meets its
+/// steps' bound must leave the list.
+const BETWEEN_ERRORS: &[(Shape, f32, f64)] = &[
+    (Shape::LowCut, 18.0, 0.3768),
+    (Shape::LowCut, 30.0, 0.2050),
+    (Shape::HighCut, 0.0, 1.0009),
+    (Shape::HighCut, 12.0, 1.9273),
+    (Shape::HighCut, 18.0, 1.9987),
+    (Shape::HighCut, 30.0, 0.5736),
+    (Shape::HighCut, 36.0, 0.2751),
+    (Shape::HighCut, 42.0, 0.2514),
+    (Shape::HighCut, 48.0, 0.1655),
+    (Shape::HighCut, 54.0, 0.1582),
+    (Shape::HighCut, 60.0, 0.1158),
+    (Shape::HighCut, 66.0, 0.1172),
+    (Shape::HighCut, 72.0, 0.0938),
+    (Shape::HighCut, 78.0, 0.0949),
+    (Shape::HighCut, 84.0, 0.0732),
+    (Shape::HighCut, 90.0, 0.0740),
+];
+
+// The digital design between the steps stays as close to its analog design as the steps do: at
+// f0 ≤ 0.1·fs ([`digital_error`]), each in-between slope 0.25, 0.75 … 5.75 dB/oct above a step
+// (every 0.5 dB/oct) within the larger error of its two neighbouring steps + 10 % (+ 1e-3 dB),
+// or within its segment's recorded error ([`BETWEEN_ERRORS`]). A wrong but smooth realisation
+// between the steps fails it (a 10 % error in where the high-pass family's second zero lands:
+// Low Cut).
+#[test]
+fn digital_matches_analog_between_the_steps() {
+    let mut bad = Vec::new();
+    let mut table = String::new();
+    for shape in SHAPES {
+        let first = if shape == Shape::Notch { 2 } else { 0 };
+        let at_steps: Vec<f64> = entries(shape).map(|e| digital_error(shape, e)).collect();
+        for (k, m) in (first..16u8).enumerate() {
+            let entry = 6.0 * f32::from(m);
+            let steps = at_steps[k].max(at_steps[k + 1]) * 1.1 + 1e-3;
+            let (mut worst, mut at) = (0.0f64, 0.0f32);
+            for j in 0..12u8 {
+                let slope = entry + 0.25 + 0.5 * f32::from(j);
+                let e = digital_error(shape, slope);
+                if e > worst {
+                    (worst, at) = (e, slope);
+                }
+            }
+            let rec = BETWEEN_ERRORS
+                .iter()
+                .find(|r| r.0 == shape && r.1 == entry)
+                .map(|r| r.2);
+            if worst > steps {
+                table.push_str(&format!(
+                    "    (Shape::{shape:?}, {entry:.1}, {:.4}),\n",
+                    worst * 1.1 + 1e-3
+                ));
+            }
+            println!(
+                "{shape:?} {entry} → {}: digital − analog {worst:.4} dB (at {at}), steps {:.4} / \
+                 {:.4}, recorded {rec:?}",
+                entry + 6.0,
+                at_steps[k],
+                at_steps[k + 1]
+            );
+            match rec {
+                Some(r) if worst > r => bad.push(format!("{shape:?} {entry}: {worst:.4} over {r}")),
+                Some(_) if worst <= steps => bad.push(format!(
+                    "{shape:?} {entry}: meets its steps, leave BETWEEN_ERRORS"
+                )),
+                Some(_) => {}
+                None if worst > steps => bad.push(format!(
+                    "{shape:?} {entry}: {worst:.4} at {at} over {steps:.4}"
+                )),
+                None => {}
+            }
+        }
+    }
+    println!("{table}");
+    assert!(bad.is_empty(), "{bad:#?}");
 }

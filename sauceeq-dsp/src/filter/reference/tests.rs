@@ -14,7 +14,9 @@
 // Tests may index and unwrap: a panic is a failed test, not an audio-path bug.
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
 
-use crate::band::Shape::{BandPass, Bell, HighCut, HighShelf, LowCut, Notch, TiltShelf};
+use crate::band::Shape::{
+    AllPass, BandPass, Bell, HighCut, HighShelf, LowCut, LowShelf, Notch, TiltShelf,
+};
 use crate::band::{BandParams, Shape, Slope};
 use crate::filter::{self, Design, Sections, Unsupported, prototype};
 
@@ -102,18 +104,24 @@ const EXCLUDED_BRICKWALL: &[Shape] = &[LowCut, HighCut];
 /// there (`Err(Slope)`), and none for Notch / Band Pass at the odd LP orders 42, 54 … 90; the
 /// in-between designs are new, pinned by `tests/fractional_cuts.rs`. Notch 0 (below its
 /// minimum, unreachable) now runs the 12 like Notch 6. Every list entry keeps its bits
-/// ([`entries_are_bit_identical_to_24c0fbd`]); the gain shapes stay `Err` at fractions and stay
-/// compared. Notch / Band Pass 30 move again (their zero on the newborn real pole):
-/// already on [`EXCLUDED`] for odd-slopes.
-const EXCLUDED_FRACTIONAL: &[Shape] = &[LowCut, HighCut, Notch, BandPass];
+/// ([`entries_are_bit_identical_to_24c0fbd`]). Notch / Band Pass 30 move again (their zero on
+/// the newborn real pole): already on [`EXCLUDED`] for odd-slopes. The gain shapes (Bell from
+/// 12 dB/oct, shelves, Tilt Shelf, All Pass) design between the steps too, pinned by
+/// `tests/fractional_gain_shapes.rs`; a Bell below 12 dB/oct still fails as at 24c0fbd and stays
+/// compared.
+const EXCLUDED_FRACTIONAL: &[Shape] = &[
+    LowCut, HighCut, Notch, BandPass, Bell, LowShelf, HighShelf, TiltShelf, AllPass,
+];
 
 /// `true` for a band [`EXCLUDED_FRACTIONAL`] skips: one of its shapes at a slope off the
-/// 6 dB/oct steps, Notch / Band Pass at an odd LP order from 42 dB/oct, or Notch 0.
+/// 6 dB/oct steps (a Bell from 12 dB/oct), Notch / Band Pass at an odd LP order from 42 dB/oct,
+/// or Notch 0.
 fn fractional(b: &BandParams) -> bool {
     let Slope::DbPerOct(s) = b.slope else {
         return false;
     };
     EXCLUDED_FRACTIONAL.contains(&b.shape)
+        && !(b.shape == Bell && s < 12.0)
         && ((s / 6.0).fract() != 0.0
             || (b.shape == Notch && s == 0.0)
             || (matches!(b.shape, Notch | BandPass) && s >= 42.0 && (s / 6.0) % 2.0 == 1.0))
@@ -389,7 +397,8 @@ fn design_errors_on_the_slope_sweep_are_24c0fbds() {
             }
         }
     });
-    assert!(errors > 2000, "{errors}");
+    // The failures that remain (sub-12 Bell, above 96 dB/oct, Brickwall on a shape that is no cut).
+    assert!(errors >= 264, "{errors}");
 }
 
 // ---- live against live, on every pair ----
@@ -409,8 +418,9 @@ fn unsupported_is_the_live_designs_err() {
             }
         }
     });
-    // Both kinds of failure ran (fractional, odd-order Notch / Band Pass, sub-12 Bell, Brickwall).
-    assert!(errors > 2000, "{errors}");
+    // Both kinds of failure ran (sub-12 Bell, above 96 dB/oct, Brickwall on a shape that is no
+    // cut: 41 bands × 8; every shape designs between the steps).
+    assert!(errors >= 328, "{errors}");
     let mut count = 0usize;
     grid(|b| {
         let status = filter::unsupported(&b);

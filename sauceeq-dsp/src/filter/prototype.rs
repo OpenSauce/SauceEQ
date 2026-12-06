@@ -17,6 +17,10 @@
 //! Low Cuts at 2–10 kHz incl. 6/18/30 dB/oct and Q 0.3–2.
 
 use super::{Cache, MAX_SECTIONS, Unsupported};
+
+/// The gain shapes between the steps (a child module: it builds sections as this one does).
+#[path = "between.rs"]
+mod between;
 use crate::band::{BandParams, Shape, Slope};
 use std::f64::consts::{FRAC_1_SQRT_2, LOG10_2, PI, SQRT_2};
 
@@ -245,9 +249,9 @@ const _: () = assert!(BP6_STEP_GAIN > 0.421_696 && BP6_STEP_GAIN < 0.421_697);
 
 /// The prototype order of `band`'s slope (6 dB/oct per order; 0 for Even Tilt, which has no
 /// slope), or why it has no design. These are the only ways [`sections`] fails, so a band's
-/// [`Unsupported`] status depends on its shape and slope alone. Low / High Cut, Notch and Band
-/// Pass design at every slope from 0 to 96 dB/oct; Bell, the shelves, Tilt Shelf and All Pass at
-/// the 6 dB/oct steps only (a slope between two steps has no design for them yet).
+/// [`Unsupported`] status depends on its shape and slope alone. Every shape designs at every
+/// slope from 0 to 96 dB/oct, the Bell from 12 (between two steps the gain shapes interpolate the
+/// two steps' designs, `between`).
 pub fn slope_order(band: &BandParams) -> Result<f64, Unsupported> {
     let slope_err = || match band.slope {
         Slope::Brickwall => Unsupported::Brickwall,
@@ -267,13 +271,6 @@ pub fn slope_order(band: &BandParams) -> Result<f64, Unsupported> {
     match band.shape {
         // A Bell needs order 2 (12 dB/oct) at least (`sections`).
         Shape::Bell if n < 2.0 => Err(slope_err()),
-        // The gain shapes design at the 6 dB/oct steps only: a fraction never reaches their
-        // integer-order designs through a truncated order.
-        Shape::Bell | Shape::LowShelf | Shape::HighShelf | Shape::TiltShelf | Shape::AllPass
-            if n.fract() != 0.0 =>
-        {
-            Err(slope_err())
-        }
         _ => Ok(n),
     }
 }
@@ -290,20 +287,35 @@ pub(super) fn sections_cached(
     cache: &mut Cache,
 ) -> Result<Prototype, Unsupported> {
     let order = slope_order(band)?;
-    // Integral for every shape but the cuts, Notch and Band Pass (`slope_order`).
-    let n = order as usize;
     let mut p = Prototype {
         len: 0,
         s: [Analog::UNITY; MAX_SECTIONS],
     };
+    let gain_shape = matches!(
+        band.shape,
+        Shape::Bell | Shape::LowShelf | Shape::HighShelf | Shape::TiltShelf | Shape::AllPass
+    );
+    // The gain shapes between two steps: the two steps' designs interpolated at the eased
+    // position (`between`); a step runs its own design below, bit for bit.
+    let order = if gain_shape {
+        eased_order(order, 1.0)
+    } else {
+        order
+    };
+    if gain_shape && order.fract() != 0.0 {
+        between::sections(&mut p, band, order, cache);
+        return Ok(p);
+    }
+    // Integral for every shape but the cuts, Notch and Band Pass (`slope_order`, above).
+    let n = order as usize;
     match band.shape {
         Shape::Bell => {
             // Slope S → an Orfanidis Butterworth
             // equaliser of order N = S/12 (`bell`); fitted at 24, 48 and
             // 96, 36 and 72 INFERRED from the family. A half-integer N (18,
             // 30 dB/oct) is the same construction at the fractional order
-            // (`half_order_bell`). A slope that is
-            // not a multiple of 6 has no design.
+            // (`half_order_bell`). A slope between two steps interpolates
+            // their designs (`between`).
             let qa = bell_section_q(band.q);
             if n == 2 {
                 // One section with its own digital rule
@@ -1020,13 +1032,13 @@ mod tests {
 
     // Exactly which Notch / Band Pass slopes design: every slope from 0 to 96 dB/oct, the odd
     // LP orders 42…90 and the fractions included (Band Pass 6 the ladder); above 96 and below 0
-    // they are refused. The gain shapes design at the 6 dB/oct steps only (Bell from 12).
+    // they are refused. The gain shapes design at every slope too (Bell from 12: below, a step or
+    // not, it is refused).
     #[test]
     fn which_odd_slopes_design() {
         let mut slopes: Vec<f32> = (0..=16u8).map(|n| 6.0 * f32::from(n)).collect();
-        slopes.extend([0.5, 7.7, 15.0, 30.25, 42.0, 89.9, 95.9]);
+        slopes.extend([0.5, 7.7, 11.9, 15.0, 30.25, 42.0, 89.9, 95.9]);
         for slope in slopes {
-            let off_step = (slope / 6.0).fract() != 0.0;
             for shape in [Shape::Notch, Shape::BandPass] {
                 let got = slope_order(&band_at(shape, slope, 1000.0, 1.0));
                 assert_eq!(got, Ok(f64::from(slope) / 6.0), "{shape:?} {slope}");
@@ -1035,10 +1047,11 @@ mod tests {
                 Shape::Bell,
                 Shape::LowShelf,
                 Shape::HighShelf,
+                Shape::TiltShelf,
                 Shape::AllPass,
             ] {
                 let got = slope_order(&band_at(shape, slope, 1000.0, 1.0));
-                let refused = off_step || (shape == Shape::Bell && slope < 12.0);
+                let refused = shape == Shape::Bell && slope < 12.0;
                 assert_eq!(got.is_err(), refused, "{shape:?} {slope}: {got:?}");
                 if refused {
                     assert_eq!(got, Err(Unsupported::Slope(slope)));

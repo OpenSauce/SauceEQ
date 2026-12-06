@@ -140,12 +140,12 @@ impl SelectedFill {
 
 /// The fill a selected band with `params` draws, from its parameters alone (the curve only
 /// bounds the area). A Low / High Cut or Band Pass always has the cut fill, down to the plot
-/// bottom: when it is disabled or not designable (a fractional slope) its curve is flat at
+/// bottom: when it is disabled or not designable (a slope out of range) its curve is flat at
 /// 0 dB, so the fill covers the whole plot below 0 dB; a brickwall cut's curve bounds it as any
 /// cut's does (how a bypassed cut is filled is UNVERIFIED; the bypass looks are their own rule).
 /// A bell or shelf fills
 /// between its curve and 0 dB, on its gain's side; with a flat curve (disabled, or a bell slope
-/// not designable yet) that area is empty, as a flat Notch's or tilt's is. A bypassed All Pass
+/// below 12 dB/oct) that area is empty, as a flat Notch's or tilt's is. A bypassed All Pass
 /// has none: its phase trace is drawn, its area is not (as measured).
 #[must_use]
 pub fn selected_fill(params: &BandParams, layout: &Layout) -> Option<SelectedFill> {
