@@ -246,8 +246,7 @@ dependencies = [
 [[package]]
 name = "baseview"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d74c34d835411d7fcc30896cd37d28f0f6f11415ac116898546c6e019762a7d"
+source = "git+https://github.com/OpenSauce/baseview?rev=ba7e065115cc828068b76294a996cffe35206d39#ba7e065115cc828068b76294a996cffe35206d39"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",

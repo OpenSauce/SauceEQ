@@ -47,6 +47,7 @@ mod editor_close;
 pub(crate) mod help_menu;
 mod hover_readout;
 pub(crate) mod hoverpanel;
+mod key_layout;
 mod menu_look;
 mod modifiers_focus;
 mod output_panel;

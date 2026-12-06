@@ -726,7 +726,7 @@ impl canvas::Program<Message> for Graph<'_> {
                     // layer as before.
                     return Some(Action::publish(Message::Arrow(event)));
                 }
-                let command = crate::keys::command(key, *modifiers, repeat)?;
+                let command = crate::keys::command(key, *physical_key, *modifiers, repeat)?;
                 return Some(Action::publish(Message::Key(command)).and_capture());
             }
             Event::Window(window::Event::RedrawRequested(_)) => {

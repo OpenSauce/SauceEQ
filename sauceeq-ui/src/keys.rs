@@ -20,7 +20,8 @@
 
 use std::time::{Duration, Instant};
 
-use iced::keyboard::{Key, Modifiers, key::Named};
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Key, Modifiers};
 use sauceeq_dsp::band::{BandId, BandParams};
 use sauceeq_dsp::units::{freq, gain};
 
@@ -68,13 +69,20 @@ pub fn held_after(event: &iced::Event) -> Option<Modifiers> {
 /// Delete / Backspace with no Ctrl, Alt, Shift or Super → [`KeyCommand::Delete`]; Ctrl+Z →
 /// [`KeyCommand::Undo`]; Ctrl+Shift+Z or Ctrl+Y → [`KeyCommand::Redo`]; Ctrl+A →
 /// [`KeyCommand::SelectAll`]; Ctrl+C → [`KeyCommand::Copy`]; Ctrl+V → [`KeyCommand::Paste`];
-/// with Alt or Super held, or anything else, nothing. Letters in either case (with Ctrl held
-/// baseview on X11 reports the US-QWERTY letter of the key's position, for these as for the
-/// others). A repeated Delete gives nothing: ✕ selects the next band, so a held key would delete
-/// band after band. A repeated Ctrl+A, Ctrl+C or Ctrl+V gives nothing either; repeated Undo /
-/// Redo keys step.
+/// with Alt or Super held, or anything else, nothing. The letter is the one printed on the key
+/// ([`shortcut_letter`], issue #30): `key`'s letter a–z in either case (German: the key printed Z
+/// undoes), else, for a letter of a non-Latin script (Cyrillic, Greek, …), the US letter of
+/// `physical`'s position; a key printing anything else (a digit, punctuation such as Dvorak's
+/// ";", a Latin letter outside a–z) gives nothing. A repeated Delete gives nothing: ✕ selects the
+/// next band, so a held key would delete band after band. A repeated Ctrl+A, Ctrl+C or Ctrl+V
+/// gives nothing either; repeated Undo / Redo keys step.
 #[must_use]
-pub fn command(key: &Key, modifiers: Modifiers, repeat: bool) -> Option<KeyCommand> {
+pub fn command(
+    key: &Key,
+    physical: Physical,
+    modifiers: Modifiers,
+    repeat: bool,
+) -> Option<KeyCommand> {
     let (ctrl, shift) = (modifiers.command(), modifiers.shift());
     // The platform's other key excludes the shortcuts as Alt does: Super (logo) on Linux and
     // Windows, where the command key is Ctrl; Control on macOS, where it is Cmd (logo).
@@ -89,22 +97,92 @@ pub fn command(key: &Key, modifiers: Modifiers, repeat: bool) -> Option<KeyComma
             let plain = !(ctrl || modifiers.control() || shift || alt);
             return (plain && !repeat).then_some(KeyCommand::Delete);
         }
-        Key::Character(letter) if ctrl && !alt => letter,
+        Key::Character(printed) if ctrl && !alt => shortcut_letter(printed, physical)?,
         _ => return None,
     };
-    let is = |l: &str| letter.eq_ignore_ascii_case(l);
+    let is = |l: char| letter == l;
     match shift {
-        false if is("z") => Some(KeyCommand::Undo),
-        true if is("z") => Some(KeyCommand::Redo),
-        false if is("y") => Some(KeyCommand::Redo),
-        false if is("a") && !repeat => Some(KeyCommand::SelectAll),
+        false if is('z') => Some(KeyCommand::Undo),
+        true if is('z') => Some(KeyCommand::Redo),
+        false if is('y') => Some(KeyCommand::Redo),
+        false if is('a') && !repeat => Some(KeyCommand::SelectAll),
         // SauceEQ's own keys. SauceEQ's choice: one copy
         // and one paste per press, so a held Ctrl+V pastes once (each paste would add bands).
-        false if is("c") && !repeat => Some(KeyCommand::Copy),
-        false if is("v") && !repeat => Some(KeyCommand::Paste),
+        false if is('c') && !repeat => Some(KeyCommand::Copy),
+        false if is('v') && !repeat => Some(KeyCommand::Paste),
         _ => None,
     }
 }
+
+/// The lower-case letter a–z a Ctrl shortcut reads from a key printing `printed` at `physical`
+/// (issue #30): the printed letter when it is a–z in either case; for one letter of a non-Latin
+/// script, the US letter of the key's position (`Code::KeyA` … `Code::KeyZ`), so shortcuts keep
+/// working on Cyrillic or Greek layouts; anything else (a digit, punctuation, a Latin letter
+/// outside a–z, more than one character, a non-Latin letter off the letter block) nothing. The
+/// shells report the printed character with Ctrl held: baseview on X11 through SauceEQ's patch,
+/// Windows and macOS from the layout.
+#[must_use]
+pub(crate) fn shortcut_letter(printed: &str, physical: Physical) -> Option<char> {
+    let mut chars = printed.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    if c.is_ascii_alphabetic() {
+        return Some(c.to_ascii_lowercase());
+    }
+    if !c.is_alphabetic() || is_latin(c) {
+        return None;
+    }
+    let Physical::Code(code) = physical else {
+        return None;
+    };
+    US_LETTERS
+        .iter()
+        .find(|(at, _)| *at == code)
+        .map(|(_, l)| *l)
+}
+
+/// Whether `c` lies in one of Unicode's Latin blocks (Basic Latin to IPA Extensions, Latin
+/// Extended Additional, Latin Extended-C, -D and -E, the fullwidth Latin letters).
+fn is_latin(c: char) -> bool {
+    // Code points, not char literals: the glyph check reads every char literal as drawn text.
+    matches!(
+        u32::from(c),
+        0..=0x2AF | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xAB30..=0xAB6F
+            | 0xFF21..=0xFF5A
+    )
+}
+
+/// The US letter of each letter key's position.
+const US_LETTERS: [(Code, char); 26] = [
+    (Code::KeyA, 'a'),
+    (Code::KeyB, 'b'),
+    (Code::KeyC, 'c'),
+    (Code::KeyD, 'd'),
+    (Code::KeyE, 'e'),
+    (Code::KeyF, 'f'),
+    (Code::KeyG, 'g'),
+    (Code::KeyH, 'h'),
+    (Code::KeyI, 'i'),
+    (Code::KeyJ, 'j'),
+    (Code::KeyK, 'k'),
+    (Code::KeyL, 'l'),
+    (Code::KeyM, 'm'),
+    (Code::KeyN, 'n'),
+    (Code::KeyO, 'o'),
+    (Code::KeyP, 'p'),
+    (Code::KeyQ, 'q'),
+    (Code::KeyR, 'r'),
+    (Code::KeyS, 's'),
+    (Code::KeyT, 't'),
+    (Code::KeyU, 'u'),
+    (Code::KeyV, 'v'),
+    (Code::KeyW, 'w'),
+    (Code::KeyX, 'x'),
+    (Code::KeyY, 'y'),
+    (Code::KeyZ, 'z'),
+];
 
 /// The longest gap between a key's release and its next press that still counts as one
 /// auto-repeat ([`Repeats`]). An X11 server repeat is a release and a press with the same
@@ -497,11 +575,113 @@ mod tests {
         ];
         for (key, m, repeat, want) in table {
             assert_eq!(
-                command(key, m, repeat),
+                command(key, us_position(key), m, repeat),
                 want,
                 "{key:?} {m:?} repeat {repeat}"
             );
         }
+    }
+
+    /// Where a US layout has `key`: the letter keys the table above uses, Delete, Backspace and
+    /// Escape.
+    fn us_position(key: &Key) -> Physical {
+        let code = match key.as_ref() {
+            Key::Named(Named::Delete) => Code::Delete,
+            Key::Named(Named::Backspace) => Code::Backspace,
+            Key::Named(Named::Escape) => Code::Escape,
+            Key::Character("z" | "Z") => Code::KeyZ,
+            Key::Character("y" | "Y") => Code::KeyY,
+            Key::Character("a" | "A") => Code::KeyA,
+            Key::Character("c" | "C") => Code::KeyC,
+            Key::Character("v" | "V") => Code::KeyV,
+            Key::Character("x" | "X") => Code::KeyX,
+            other => panic!("no US position for {other:?}"),
+        };
+        Physical::Code(code)
+    }
+
+    /// Issue #30: the letter printed on the key, on every layout. German:
+    /// the key printed Z (US Y position) undoes, the key printed Y redoes; French: the keys
+    /// printed Z and A undo and select all, the key printed Q at the US A does nothing; Russian
+    /// (no Latin letters): by position; US as before; Ctrl+Shift + the key printed Z redoes on
+    /// each; repeats and Alt / Super as for US keys; a key printing a non-letter (Dvorak's ";"
+    /// at the US Z) or a Latin letter outside a–z keeps its printed meaning: nothing.
+    #[test]
+    fn row_30_ctrl_shortcuts_follow_the_printed_letter() {
+        use Code::{
+            BracketLeft, Digit2, KeyA, KeyC, KeyI, KeyQ, KeyV, KeyW, KeyY, KeyZ, Minus, Semicolon,
+            Slash,
+        };
+        let ctrl = Modifiers::COMMAND;
+        let (shift, alt) = (Modifiers::SHIFT, Modifiers::ALT);
+        let logo = if cfg!(target_os = "macos") {
+            Modifiers::CTRL
+        } else {
+            Modifiers::LOGO
+        };
+        let table: [(&str, Code, Modifiers, bool, Option<KeyCommand>); 39] = [
+            // German (QWERTZ).
+            ("z", KeyY, ctrl, false, Some(Undo)),
+            ("y", KeyZ, ctrl, false, Some(Redo)),
+            ("Z", KeyY, ctrl | shift, false, Some(Redo)),
+            ("z", KeyY, ctrl, true, Some(Undo)),
+            ("z", KeyY, ctrl | alt, false, None),
+            ("z", KeyY, ctrl | logo, false, None),
+            ("ü", BracketLeft, ctrl, false, None),
+            ("ß", Minus, ctrl, false, None),
+            // French (AZERTY).
+            ("z", KeyW, ctrl, false, Some(Undo)),
+            ("a", KeyQ, ctrl, false, Some(SelectAll)),
+            ("q", KeyA, ctrl, false, None),
+            ("Z", KeyW, ctrl | shift, false, Some(Redo)),
+            ("a", KeyQ, ctrl, true, None),
+            ("é", Digit2, ctrl, false, None),
+            // Russian (ЙЦУКЕН): by position.
+            ("я", KeyZ, ctrl, false, Some(Undo)),
+            ("ф", KeyA, ctrl, false, Some(SelectAll)),
+            ("с", KeyC, ctrl, false, Some(Copy)),
+            ("м", KeyV, ctrl, false, Some(Paste)),
+            ("н", KeyY, ctrl, false, Some(Redo)),
+            ("Я", KeyZ, ctrl | shift, false, Some(Redo)),
+            ("я", KeyZ, ctrl, true, Some(Undo)),
+            ("н", KeyY, ctrl, true, Some(Redo)),
+            ("ф", KeyA, ctrl, true, None),
+            ("с", KeyC, ctrl, true, None),
+            ("м", KeyV, ctrl, true, None),
+            ("ф", KeyA, ctrl | shift, false, None),
+            ("я", KeyZ, ctrl | alt, false, None),
+            ("я", KeyZ, ctrl | logo, false, None),
+            ("я", KeyZ, Modifiers::empty(), false, None),
+            ("х", BracketLeft, ctrl, false, None),
+            // Greek: by position too.
+            ("ζ", KeyZ, ctrl, false, Some(Undo)),
+            // US unchanged.
+            ("z", KeyZ, ctrl, false, Some(Undo)),
+            ("Z", KeyZ, ctrl | shift, false, Some(Redo)),
+            // Dvorak: the key printed Z sits at the US slash; the US Z position prints ";".
+            ("z", Slash, ctrl, false, Some(Undo)),
+            (";", KeyZ, ctrl, false, None),
+            ("s", Semicolon, ctrl, false, None),
+            ("a", KeyA, ctrl, false, Some(SelectAll)),
+            // A Latin letter outside a–z on a letter key keeps its printed meaning, never the
+            // position: Esperanto's ŭ at the US Y, Turkish dotless ı at the US I.
+            ("ŭ", KeyY, ctrl, false, None),
+            ("ı", KeyI, ctrl, false, None),
+        ];
+        for (printed, at, m, repeat, want) in table {
+            let key = Key::Character(printed.into());
+            assert_eq!(
+                command(&key, Physical::Code(at), m, repeat),
+                want,
+                "{printed:?} at {at:?} {m:?} repeat {repeat}"
+            );
+        }
+        // A non-Latin letter on a key the shell could not place gives nothing.
+        let unplaced = Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified);
+        assert_eq!(
+            command(&Key::Character("я".into()), unplaced, ctrl, false),
+            None
+        );
     }
 
     /// The X11 repeat pair: a press of the key just released (same batch) is a repeat; a press

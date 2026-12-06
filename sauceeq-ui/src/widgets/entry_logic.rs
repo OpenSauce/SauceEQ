@@ -257,6 +257,20 @@ pub fn drops_chord(chord: Chord, latin: Option<char>, text: &str, macos: bool) -
     !text_input_acts
 }
 
+/// The letter an open field reads a command chord's key `key` as (issue #30): with the command
+/// modifier held (`command`), a single upper-case ASCII letter lowered, so Shift or Caps Lock
+/// does not hide command+A / C / V / X from `text_input` (which matches lower case only).
+/// baseview reports the shifted letter with Ctrl held on Windows, and on X11 with SauceEQ's
+/// patch. Anything else: `None`, the key as it came.
+#[must_use]
+pub fn lowered_command_letter(key: &str, command: bool) -> Option<char> {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if command && c.is_ascii_uppercase() => Some(c.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 /// The event for a click outside the open entry (click-away):
 /// [`EntryEvent::FocusLost`]; [`EntrySession::handle`] applies
 /// [`CLICK_AWAY_COMMITS`].
@@ -1074,6 +1088,34 @@ mod tests {
                 drops_chord(chord, latin, text, macos),
                 want,
                 "{chord:?} {latin:?} {text:?} macos={macos}"
+            );
+        }
+    }
+
+    /// Issue #30: with the command modifier, an upper-case ASCII letter (Shift or Caps Lock
+    /// held) is read lower-case; lower case, other characters, more than one character, or no
+    /// command modifier: unchanged.
+    #[test]
+    fn row_30_command_letters_read_lower_case() {
+        let table = [
+            ("A", true, Some('a')),
+            ("C", true, Some('c')),
+            ("V", true, Some('v')),
+            ("X", true, Some('x')),
+            ("Z", true, Some('z')),
+            ("a", true, None),
+            ("A", false, None),
+            ("Я", true, None),
+            ("É", true, None),
+            ("1", true, None),
+            ("AB", true, None),
+            ("", true, None),
+        ];
+        for (key, command, want) in table {
+            assert_eq!(
+                lowered_command_letter(key, command),
+                want,
+                "{key:?} command={command}"
             );
         }
     }
