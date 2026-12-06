@@ -1,5 +1,6 @@
 //! Knob widget: speed-sensitive drag, arc from the default marker, hover glow,
-//! Shift fine, Ctrl reset, wheel, double-click → entry request.
+//! Shift fine, Ctrl+click or double-click reset, wheel, double-click on the value
+//! text → entry request.
 //!
 //! - [`interaction`]: the pure gesture state machine (no iced), tested by
 //!   event sequences.

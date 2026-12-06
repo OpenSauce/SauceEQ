@@ -1978,7 +1978,8 @@ mod drawn {
 
         /// The press tint also shows while a Ctrl+click or either press of
         /// a double-click is held, and goes on its release (the pointer over the knob: the
-        /// hover). The Ctrl+click resets on the press, drawn at once: frequency
+        /// hover). The Ctrl+click and the double-click's second press reset on the press, drawn
+        /// at once: frequency
         /// 1000.0 Hz — the head at 21.05° (v 0.5752); gain 0.00 dB and Q 1.000 on their origins —
         /// no arc (the track at ± 40°), the head on the default dot at 0°. A dimmed Q (a
         /// 6 dB/oct Low Cut, Q 2) shows nothing on a Ctrl+click: no reset, its 70 × 70 pixels as
@@ -2020,8 +2021,8 @@ mod drawn {
                     let want = if k == KnobId::Freq { well(mode) } else { hover };
                     assert_near(px(&img, middle(c)), want, 1.0, &what("released"));
                     // Either press of a double-click on a fresh knob, the pointer on it (the
-                    // second press opens the entry field over the pointer: after its release the
-                    // knob shows no press tint).
+                    // second press resets, as the Ctrl+click: the frequency's moves the block,
+                    // and after the release the knob shows the same as after the Ctrl+click).
                     let mut rig = app(&[bell_at(3_000.0, 6.0, 4.0)], 1, mode);
                     let c = knob_at(&rig, k);
                     rig.move_to(c);
@@ -2034,22 +2035,22 @@ mod drawn {
                     );
                     rig.release();
                     rig.press();
+                    let c = knob_at(&rig, k);
                     assert_near(
                         px(&rig.frame(), middle(c)),
                         pressed,
                         1.0,
                         &what("2nd press"),
                     );
-                    rig.release();
-                    assert!(rig.host.entry().is_some(), "{}", what("the field opens"));
-                    let img = rig.frame();
-                    let got = px(&img, middle(c));
-                    let still = (0..3).all(|i| (got[i] - pressed[i]).abs() <= 1.0);
                     assert!(
-                        !still,
-                        "{}: {got:?}",
-                        what("no press tint after the release")
+                        (angle_in(&rig, k) - deg).abs() < 0.01,
+                        "{}",
+                        what("2nd: angle")
                     );
+                    rig.release();
+                    assert!(rig.host.entry().is_none(), "{}", what("no field opens"));
+                    let img = rig.frame();
+                    assert_near(px(&img, middle(c)), want, 1.0, &what("2nd released"));
                 }
                 let cut = BandParams {
                     slope: Slope::DbPerOct(6.0),

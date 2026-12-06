@@ -323,6 +323,19 @@ pub fn size(regions: &Regions, field: FieldId) -> Size {
     }
 }
 
+/// Where `knob`'s typed field lies on `regions`, from the knob's centre: [`Regions::panel_field`]'s
+/// size centred at its knob offset, over the knob's value text. A double-click there opens the
+/// field (`knob::Knob::value_area`); [`rect`] draws the field there, at whole pixels.
+#[must_use]
+pub fn value_area(regions: &Regions, knob: KnobId) -> Rectangle {
+    let size = size(regions, field_of(knob));
+    let mid = Point::ORIGIN + regions.panel_field.knob_offset;
+    Rectangle::new(
+        Point::new(mid.x - size.width / 2.0, mid.y - size.height / 2.0),
+        size,
+    )
+}
+
 /// Where `open`'s field is drawn in a `window`-sized window on `regions`: its
 /// [`Regions::panel_field`] (on the reference today's `second_layout::FIELD_WIDTH` ×
 /// `FIELD_HEIGHT`, on the product the block's 68 × 21, c6) centred on its knob by
@@ -345,7 +358,10 @@ pub fn rect(
             let model = crate::panel::Model::of(eq)?;
             let o = origin(&model, window, regions)?;
             match (knob(open.session.field()), field.slope_rect) {
-                (Some(k), _) => k.centre_on(o, regions) + field.knob_offset,
+                (Some(k), _) => {
+                    let area = value_area(regions, k);
+                    k.centre_on(o, regions) + (area.center() - Point::ORIGIN)
+                }
                 (None, Some(r)) => r.center() + (o - Point::ORIGIN),
                 (None, None) => {
                     let mut cells = regions.panel_cells.iter();

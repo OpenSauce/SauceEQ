@@ -3,16 +3,15 @@
 //! and its owners without making them public.
 //!
 //! - **The output knob**: the band knobs' pure machine (`knob::interaction`:
-//!   drag, Shift fine, Ctrl+click, wheel) on the output gain through [`knob`]'s map (C21: 0 dB
+//!   drag, Shift fine, Ctrl+click or double-click, wheel) on the output gain through [`knob`]'s map (C21: 0 dB
 //!   at the centre, silence to +36 dB), its own owner [`Owner::OutputPanel`]. A drag is one host
 //!   gesture and one undo state (begun at its first change, ended on its release, also through a
-//!   window leave, C1); Ctrl+press: 0 dB as one whole gesture, nothing when already there; the
+//!   window leave, C1); Ctrl+press or a double-click's second press: 0 dB as one whole gesture,
+//!   nothing when already there, and no turn until the release; the
 //!   wheel: one gesture and one undo state per event, as the band knobs (C20, decided). Each knob
 //!   or Depth press first ends whatever drawer gesture is still open (its release lost, C2 / C19:
 //!   the knob's turn and Depth share the owner, so neither may run into the other), and a
-//!   gesture another source has closed (the bar's drag, Undo) takes no more values. A
-//!   double-click (the machine's typed-entry request) does nothing: typed entry of the output
-//!   value is not 0.3 (answers 2, C21).
+//!   gesture another source has closed (the bar's drag, Undo) takes no more values.
 //! - **Phase invert, Auto gain:** a click (a left press and its release on the same toggle,
 //!   `controls::Acts::OnClick`) flips the host parameter as one bracketed gesture and one undo
 //!   state ([`UndoGate::change`]; H-PANELS 7, #13).
@@ -24,9 +23,15 @@
 //!   begins at the drag threshold, each move's value is recorded into the open gesture, the
 //!   release ends it — one undo state per drag; a value whose gesture another source has closed
 //!   is dropped. A window leave does not end it (C1: the layer keeps the press); a lost release
-//!   is ended by the next press (C2: `Input::Cancel` first). Ctrl+press: any lost gesture
+//!   is ended by the next press (C2: `Input::Cancel` first). Ctrl+press, or the second press of
+//!   a double-click (the knob's window, `knob::constants::DOUBLE_CLICK_MS`): any lost gesture
 //!   ended first, then 100 % as one whole gesture, nothing when already there (the bar's
-//!   `Reset` pattern; Ctrl+click resets a knob to its default). A press without a drag changes
+//!   `Reset` pattern, as a knob's reset); that press starts no drag. A press is the second of a
+//!   double-click by the app's one rule (`widgets::pairing`: under 500 ms, at most 1 px from the
+//!   first on each axis); a press whose drag changed the value (the knob's turn began, Depth
+//!   passed its threshold) never starts a pair, so a quick press after a drag is a fresh press.
+//!   The knob and Depth pair their presses apart: a press on one breaks a double-click on the
+//!   other. A press without a drag changes
 //!   nothing (our own rule, not the reference's;
 //!   call 2). The wheel: 2 % a notch (our own rule; call 2), one gesture and one undo
 //!   state per event (C18's default, as the band knobs; kept by C20's decision).
@@ -36,7 +41,7 @@
 
 use std::time::Instant;
 
-use iced::{keyboard, mouse};
+use iced::{Point, keyboard, mouse};
 
 use super::{Owner, SauceApp};
 use crate::backend::{OutputParam, ParamId, ParamValue};
@@ -46,22 +51,23 @@ use crate::hoverpanel::output::OutputLook;
 use crate::hoverpanel::output::knob;
 use crate::hoverpanel::output::slider::{self, DepthDrag, DepthStep};
 use crate::hoverpanel::{Control, Input};
-use crate::knob::interaction::{self as machine, ClickCounter};
+use crate::knob::interaction as machine;
 use crate::knob::{KnobAction, KnobConstants, KnobEvent, KnobState, Modifiers};
+use crate::widgets::pairing::Pairing;
 
 /// The Depth host parameter.
 const DEPTH: ParamId = ParamId::Output(OutputParam::GainScale);
 /// The output gain host parameter.
 const GAIN: ParamId = ParamId::Output(OutputParam::Gain);
 
-/// The output drawer's app-side state: the Depth press held, if any; the knob's machine, its
-/// click counter and the counter's time origin (the first knob press).
+/// The output drawer's app-side state: the Depth press held, if any; the knob's machine, the
+/// knob's and Depth's press pairings (`widgets::pairing`).
 #[derive(Debug)]
 pub(super) struct OutputPanel {
     depth: Option<DepthDrag>,
     knob: KnobState,
-    clicks: ClickCounter,
-    epoch: Option<Instant>,
+    clicks: Pairing,
+    depth_clicks: Pairing,
 }
 
 impl Default for OutputPanel {
@@ -69,8 +75,8 @@ impl Default for OutputPanel {
         Self {
             depth: None,
             knob: KnobState::new(knob::ZERO_DB_AT),
-            clicks: ClickCounter::default(),
-            epoch: None,
+            clicks: Pairing::default(),
+            depth_clicks: Pairing::default(),
         }
     }
 }
@@ -93,7 +99,7 @@ impl SauceApp {
                 pos,
                 mods,
                 ..
-            } => self.knob_press(at, pos.y, knob_mods(mods)),
+            } => self.knob_press(at, pos, knob_mods(mods)),
             // No speed term: the speed curve is the identity until it is measured
             // (`knob::constants::speed_gain`), and a move carries no time.
             Input::Move {
@@ -129,10 +135,11 @@ impl SauceApp {
             }
             Input::Press {
                 control: Control::Depth,
+                at,
                 pos,
                 mods,
                 ..
-            } => self.depth_press(pos.x, mods.command()),
+            } => self.depth_press(at, pos, mods.command()),
             Input::Move {
                 control: Control::Depth,
                 pos,
@@ -170,16 +177,19 @@ impl SauceApp {
         self.output_panel.depth.is_some() || self.output_panel.knob.dragging.is_some()
     }
 
-    /// A left press on the slider: a knob turn and any Depth gesture still open are ended (their
-    /// release lost; C2, C19); Ctrl resets to 100 %, otherwise the press may become a drag.
-    fn depth_press(&mut self, x: f32, ctrl: bool) {
+    /// A left press on the slider at `pos` at `at`: a knob turn and any Depth gesture still open
+    /// are ended (their release lost; C2, C19); Ctrl or a double-click's second press resets to
+    /// 100 %, otherwise the press may become a drag.
+    fn depth_press(&mut self, at: Instant, pos: Point, ctrl: bool) {
         self.knob_event(KnobEvent::Release);
         self.depth_end();
-        if ctrl {
+        self.output_panel.clicks = Pairing::default();
+        let double = (self.output_panel.depth_clicks).press(mouse::Button::Left, pos, at);
+        if ctrl || double {
             self.depth_whole(slider::DEPTH_RESET);
         } else {
             let scale = self.state.snapshot.output.gain_scale;
-            self.output_panel.depth = Some(DepthDrag::press(x, scale));
+            self.output_panel.depth = Some(DepthDrag::press(pos.x, scale));
         }
     }
 
@@ -192,6 +202,8 @@ impl SauceApp {
         let v = match drag.moved(x, fine) {
             None => return,
             Some(DepthStep::Start(v)) => {
+                // A press that drags is no first click of a double-click.
+                self.output_panel.depth_clicks = Pairing::default();
                 let begin = [Action::BeginGesture(vec![DEPTH])];
                 let backend = self.backend.as_ref();
                 self.undo
@@ -220,17 +232,17 @@ impl SauceApp {
         self.drawer_whole(DEPTH, v);
     }
 
-    /// A left press on the knob at `at`, row `y`: a knob turn still open (its release lost) and
+    /// A left press on the knob at `pos` at `at`: a knob turn still open (its release lost) and
     /// any Depth gesture are ended first (C2, C19), the machine takes the gain's travel as it is
-    /// now, then the press with its click count.
-    fn knob_press(&mut self, at: Instant, y: f32, mods: Modifiers) {
+    /// now, then the press with its click count (2 when it pairs with the knob's last press).
+    fn knob_press(&mut self, at: Instant, pos: Point, mods: Modifiers) {
         self.knob_event(KnobEvent::Release);
         self.depth_end();
         self.knob_sync();
-        let epoch = *self.output_panel.epoch.get_or_insert(at);
-        let t_ms = at.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-        let consts = KnobConstants::default();
-        let clicks = self.output_panel.clicks.press(t_ms, &consts);
+        self.output_panel.depth_clicks = Pairing::default();
+        let paired = self.output_panel.clicks.press(mouse::Button::Left, pos, at);
+        let clicks = if paired { 2 } else { 1 };
+        let y = pos.y;
         self.knob_event(KnobEvent::Press { y, mods, clicks });
     }
 
@@ -256,9 +268,13 @@ impl SauceApp {
                         .apply(Owner::OutputPanel, &begin, &mut self.state, backend);
                 }
                 KnobAction::Set(n) => self.drawer_value(GAIN, knob::written_db(n)),
-                KnobAction::EndEdit => self.drawer_end(GAIN),
+                KnobAction::EndEdit => {
+                    // A turn that changed the gain is no first click of a double-click.
+                    self.output_panel.clicks = Pairing::default();
+                    self.drawer_end(GAIN);
+                }
                 KnobAction::ResetToDefault => self.drawer_whole(GAIN, OUTPUT_GAIN_RESET_DB),
-                // Typed entry of the output value is not 0.3 (answers 2); the knob shows no
+                // The machine never asks for entry (a double-click resets); the knob shows no
                 // hover readout (its tooltip belongs to the planned tooltips work).
                 KnobAction::RequestTextEntry | KnobAction::Hover(_) => {}
             }

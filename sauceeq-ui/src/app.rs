@@ -2086,7 +2086,7 @@ impl SauceApp {
                     self.state.hover = None;
                 }
             }
-            // A double-click on a knob opens its typed entry.
+            // A double-click on a knob's value text opens its typed entry.
             Message::Panel {
                 knob,
                 action: crate::knob::KnobAction::RequestTextEntry,

@@ -1043,22 +1043,125 @@ fn shift_taken_mid_turn_reaches_the_next_knob_move() {
     assert_eq!(undo_depth(&rig), 1);
 }
 
-// C21 and answers 2: typed entry of the output value is not 0.3 — a double-click on the knob
-// (the machine's typed-entry request) does nothing: no field, no call, no state; the second
-// press of the pair turns nothing.
+/// A double-click on the knob: 0 dB on the second press as one whole gesture and one undo
+/// state, no typed field; the second press held and dragged turns nothing; at 0 dB the same
+/// double-click changes nothing (no call, no state).
 #[test]
-fn a_double_click_on_the_output_knob_does_nothing() {
+fn a_double_click_on_the_output_knob_resets_to_0_db() {
     let mut rig = rig_open();
+    knob_drag(&mut rig, &[20.0]);
+    rig.release();
+    gain_is(&rig, 7.2);
+    rig.mock.clear_calls();
+    // At once on the drag's press point: the drag started no pair, so this is a first click.
     let c = knob_centre(&rig);
     click(&mut rig, c);
+    assert!(rig.mock.calls().is_empty(), "the first press: a click");
     rig.press();
+    gain_is(&rig, 0.0);
+    assert_eq!(on(&rig, GAIN), ['b', 's', 'e'], "reset on the second press");
     rig.move_to(c.0, c.1 - 20.0);
     rig.release();
-    assert!(rig.app.entry().is_none(), "no typed entry");
-    assert!(rig.mock.calls().is_empty(), "{:?}", rig.mock.calls());
     gain_is(&rig, 0.0);
-    assert_eq!(undo_depth(&rig), 0);
+    assert_eq!(rig.mock.calls().len(), 3, "the held press turns nothing");
+    rig.mock.assert_bracketed();
+    assert_eq!(undo_depth(&rig), 2, "the drag and the reset");
+    assert!(rig.app.entry().is_none(), "no typed entry");
     assert!(rig.app.hover.panels().sticky(Which::Output), "kept open");
+    past_double_click();
+    rig.mock.clear_calls();
+    click(&mut rig, c);
+    click(&mut rig, c);
+    assert!(rig.mock.calls().is_empty(), "already at 0 dB");
+    assert_eq!(undo_depth(&rig), 2);
+    undo(&mut rig);
+    gain_is(&rig, 7.2);
+}
+
+/// A knob drag, then a press at once on the drag's press point (under 500 ms, the same spot): a
+/// fresh turn, never a reset — a press that turned the knob starts no double-click. Then the
+/// same on Depth: a drag past its threshold, a press at once where it began, a second drag.
+#[test]
+fn a_press_at_once_after_a_drag_is_no_double_click() {
+    let mut rig = rig_open();
+    let start = std::time::Instant::now();
+    knob_drag(&mut rig, &[20.0]);
+    rig.release();
+    gain_is(&rig, 7.2);
+    knob_drag(&mut rig, &[10.0]);
+    rig.release();
+    gain_is(&rig, 10.8);
+    assert_eq!(
+        on(&rig, GAIN),
+        ['b', 's', 'e', 'b', 's', 'e'],
+        "two turns, no reset"
+    );
+    assert_eq!(undo_depth(&rig), 2);
+    rig.mock.clear_calls();
+    let r = area(&rig, Control::Depth);
+    let (x, y) = (r.center_x(), r.center_y());
+    for _ in 0..2 {
+        rig.move_to(x, y);
+        rig.press();
+        rig.move_to(x + 10.0, y);
+        rig.release();
+    }
+    let took = start.elapsed().as_secs_f64() * 1000.0;
+    assert!(took < crate::widgets::pairing::DOUBLE_CLICK_MS, "{took} ms");
+    let want = 1.0 + 20.0 * PER_PX;
+    assert!(
+        (output(&rig).gain_scale - want).abs() < 1e-6,
+        "two Depth drags, no reset"
+    );
+    assert_eq!(on(&rig, DEPTH), ['b', 's', 'e', 'b', 's', 'e']);
+    assert_eq!(undo_depth(&rig), 4);
+}
+
+/// A double-click on Depth: 100 % on the second press as one whole gesture and one undo state;
+/// the second press held and dragged moves nothing; at 100 % nothing at all. The knob and Depth
+/// count their presses apart: a knob click, then a Depth press, is no double-click.
+#[test]
+fn a_double_click_on_depth_resets_to_100() {
+    let mut rig = rig_open();
+    depth_drag(&mut rig, &[]);
+    depth_drag_moves(&mut rig);
+    rig.release();
+    assert!((output(&rig).gain_scale - 1.5).abs() < 1e-6);
+    rig.mock.clear_calls();
+    let r = area(&rig, Control::Depth);
+    click(&mut rig, (r.x + 15.0, r.center_y()));
+    assert!(rig.mock.calls().is_empty(), "the first press: a click");
+    rig.press();
+    assert_eq!(output(&rig).gain_scale, 1.0, "reset on the second press");
+    assert_eq!(on(&rig, DEPTH), ['b', 's', 'e']);
+    rig.move_to(r.x + 90.0, r.center_y());
+    rig.release();
+    assert_eq!(output(&rig).gain_scale, 1.0, "the held press drags nothing");
+    assert_eq!(rig.mock.calls().len(), 3, "nothing more");
+    rig.mock.assert_bracketed();
+    assert_eq!(undo_depth(&rig), 2, "the drag and the reset");
+    past_double_click();
+    rig.mock.clear_calls();
+    click_on(&mut rig, Control::Depth);
+    click_on(&mut rig, Control::Depth);
+    assert!(rig.mock.calls().is_empty(), "already at 100 %");
+    assert_eq!(undo_depth(&rig), 2);
+    undo(&mut rig);
+    assert!(
+        (output(&rig).gain_scale - 1.5).abs() < 1e-6,
+        "Undo: the drag's value"
+    );
+    // A knob click, then a Depth press at once: no reset.
+    past_double_click();
+    rig.mock.clear_calls();
+    let c = knob_centre(&rig);
+    click(&mut rig, c);
+    click_on(&mut rig, Control::Depth);
+    assert!(
+        (output(&rig).gain_scale - 1.5).abs() < 1e-6,
+        "no double-click across controls"
+    );
+    assert!(rig.mock.calls().is_empty());
 }
 
 /// The knob's place: the disc 50 × 50 at (8, 8) of the drawer (its press area), its label

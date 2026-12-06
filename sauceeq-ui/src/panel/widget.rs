@@ -82,7 +82,9 @@ impl Panel {
     /// The panel showing `model` on `regions`.
     #[must_use]
     pub fn new(model: Option<Model>, regions: &'static Regions) -> Self {
-        let knobs = model.map_or_else(Vec::new, |m| KnobId::ALL.map(|k| knob(k, &m)).into());
+        let knobs = model.map_or_else(Vec::new, |m| {
+            KnobId::ALL.map(|k| knob(k, &m, regions)).into()
+        });
         Self {
             model,
             knobs,
@@ -166,8 +168,9 @@ fn origin_at(c: f32, h: f32, regions: &Regions) -> Point {
 }
 
 /// One knob; its label is the panel's (SemiBold, measured rows, dimming). The hover readout
-///  is not wired yet, so no value format is set.
-fn knob(id: KnobId, m: &Model) -> Element<'static, KnobMsg> {
+///  is not wired yet, so no value format is set. Its value area is where its typed field opens
+/// on `regions` (`entry::value_area`), from the knob's top-left.
+fn knob(id: KnobId, m: &Model, regions: &Regions) -> Element<'static, KnobMsg> {
     let value = gesture::normalised(id, &m.shown);
     let origin = match id {
         KnobId::Freq => ArcOrigin::Min,
@@ -181,6 +184,7 @@ fn knob(id: KnobId, m: &Model) -> Element<'static, KnobMsg> {
         .bypassed(m.dims.bypassed)
         .ground(ground(m))
         .arc_origin(origin)
+        .value_area(crate::entry::value_area(regions, id) + (id.geometry().centre - Point::ORIGIN))
         .into()
 }
 
