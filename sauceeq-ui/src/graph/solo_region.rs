@@ -240,14 +240,12 @@ mod tests {
     }
 
     /// As the processor (`EqProcessor::solo_listen`): a 0 dB/oct cut's listen filter has no
-    /// sections and a fractional one no design; neither is a solo, so neither has a region.
+    /// sections, so it is no solo and has no region (a fractional slope designs and is heard).
     #[test]
     fn unheard_listen_filters_have_no_region() {
         for shape in [Shape::LowCut, Shape::HighCut] {
-            for slope in [s(0.0), s(30.5)] {
-                let b = band(shape, slope, 1000.0, 0.0, 1.0);
-                assert_eq!(solo_region(&b), None, "{shape:?} {slope:?}");
-            }
+            let b = band(shape, s(0.0), 1000.0, 0.0, 1.0);
+            assert_eq!(solo_region(&b), None, "{shape:?}");
         }
         // A Brickwall cut listens through the opposite brickwall: its half-power edge lies
         // 0.022854 octave past f0 (the table's response, f0 the passband edge), 304.790 Hz.

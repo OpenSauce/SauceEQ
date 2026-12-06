@@ -151,13 +151,11 @@ pub enum Unsupported {
     /// A Brickwall slope on a shape other than Low / High Cut (the brickwall is a cut only:
     /// [`brickwall`]).
     Brickwall,
-    /// A slope that is not a multiple of 6 dB/oct or above 96, a Bell slope
-    /// below 12, or a Notch / Band Pass slope that is an odd multiple of 6
-    /// from 42 (not a list entry; fractional slopes have no design). Notch and
-    /// Band Pass 6 / 18 / 30 design (Band Pass 6 the ladder;
-    /// `prototype::slope_order`). Every Bell slope from 12 to 96 in
-    /// steps of 6 has a design within [`MAX_SECTIONS`] (the half orders 42…90
-    /// included).
+    /// A slope below 0 or above 96 dB/oct, a Bell slope below 12, or a slope that is not a
+    /// multiple of 6 dB/oct on a gain shape (Bell, the shelves, Tilt, All Pass). Low / High Cut,
+    /// Notch and Band Pass design at every slope from 0 to 96 (Band Pass 6 the ladder;
+    /// `prototype::slope_order`). Every Bell slope from 12 to 96 in steps of 6 has a design
+    /// within [`MAX_SECTIONS`] (the half orders 42…90 included).
     Slope(f32),
 }
 
@@ -402,12 +400,12 @@ mod tests {
 
     #[test]
     fn unsupported_is_reported() {
-        // Notch 42: an odd multiple of 6 that is not a list entry (Notch 18 designs:
-        // the half-order design).
-        let mut b = band(Shape::Notch, 42.0, 1000.0, 0.0, 1.0);
+        // Bell 15: a gain shape between the 6 dB/oct steps (the cuts, Notch and Band Pass
+        // design there; the gain shapes do not yet).
+        let mut b = band(Shape::Bell, 15.0, 1000.0, 6.0, 1.0);
         assert_eq!(
             design(&b, Design::Matched, 48e3),
-            Err(Unsupported::Slope(42.0))
+            Err(Unsupported::Slope(15.0))
         );
         // Brickwall designs on the cuts only (Even Tilt has no slope: it ignores it).
         b.slope = Slope::Brickwall;
@@ -424,11 +422,17 @@ mod tests {
             }
             assert_eq!(unsupported(&b).is_none(), cut || shape == Shape::FlatTilt);
         }
-        b.shape = Shape::LowCut;
+        // Between the steps a gain shape is refused; a cut designs.
+        b.shape = Shape::LowShelf;
         b.slope = Slope::DbPerOct(30.5);
         assert_eq!(
             design(&b, Design::Matched, 48e3),
             Err(Unsupported::Slope(30.5))
+        );
+        b.shape = Shape::LowCut;
+        assert_eq!(
+            design(&b, Design::Matched, 48e3).map(|s| s.as_slice().len()),
+            Ok(3)
         );
     }
 }

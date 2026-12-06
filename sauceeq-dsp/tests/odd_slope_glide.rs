@@ -317,6 +317,10 @@ const C6_MISSES: &[(Shape, f32, Glide, f64, usize)] = &[
     (Shape::Notch, 48.0, Glide::F0, 1.4280, 329),
     (Shape::Notch, 72.0, Glide::F0, 1.3111, 216),
     (Shape::Notch, 96.0, Glide::F0, 1.3482, 532),
+    // Notch 30 Q: recorded when its zero moved from the first pair's section to the newborn
+    // real pole's (the in-between design's zero rule, continuous from 24 to 36 dB/oct): one
+    // chunk over at 30 kHz of 96 kHz (0.3125·fs), Q 0.42. Before that move it met the measure.
+    (Shape::Notch, 30.0, Glide::Q, 1.0119, 1),
     (Shape::BandPass, 6.0, Glide::F0, 4.7279, 5297),
     (Shape::BandPass, 6.0, Glide::Q, 2.3130, 10),
     (Shape::BandPass, 18.0, Glide::F0, 3.5498, 1963),

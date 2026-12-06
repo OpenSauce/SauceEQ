@@ -138,15 +138,41 @@ pub fn shelf_q_factor(q: f64) -> f64 {
     q.powf(SHELF_Q_EXPONENT)
 }
 
-/// Cut order for a slope: 6 dB/oct per order, `None` for a slope that is
-/// not a multiple of 6 (fractional slopes are outside S5).
+/// The real order of a slope, 6 dB/oct per order (0…16), snapped to the 6 dB/oct step within
+/// 1e-6 of an order (so a step is exactly an integer and runs the step's design); `None` below 0
+/// or above 96 dB/oct.
 // Fitted on curve-lc-80-slope{6..96}: Butterworth of order
 // slope/6, −3.01 dB at f0. 30 dB/oct (order 5):
 // curve-lc-80-slope30, curve-lc-8k-30-q1; UNVERIFIED for shelves.
-pub fn order_for_slope(db_per_oct: f32) -> Option<usize> {
+pub fn order_for_slope(db_per_oct: f32) -> Option<f64> {
     let n = f64::from(db_per_oct) / 6.0;
     let r = n.round();
-    ((n - r).abs() < 1e-6 && (0.0..=16.0).contains(&r)).then_some(r as usize)
+    let n = if (n - r).abs() < 1e-6 { r } else { n };
+    (0.0..=16.0).contains(&n).then_some(n)
+}
+
+/// The in-between position eased inside each step of `step` orders: `⌊n⌋ + s(t)` in steps,
+/// `s(t) = 3t² − 2t³` (`s(0) = 0`, `s(½) = ½`, `s(1) = 1`, flat at both ends). A step and a
+/// midpoint are unchanged; the design approaches every step quadratically, not linearly (no
+/// cliff in the stop band just below a step). The cuts' steps are 1 (6 dB/oct), Notch and Band
+/// Pass ½ (6 dB/oct of N = slope/12).
+pub fn eased_order(n: f64, step: f64) -> f64 {
+    let u = n / step;
+    let k = u.floor();
+    let t = u - k;
+    (k + t * t * (3.0 - 2.0 * t)) * step
+}
+
+/// The cut's Q factor on its first root pair at the real order `n` (eased): `1 + (Q − 1)(n − 1)`
+/// between 6 and 12 dB/oct, `Q` from 12 (the integer orders' rule), 1 at and below 6 (no Q).
+pub fn cut_q_factor(q: f64, n: f64) -> f64 {
+    if n <= 1.0 {
+        1.0
+    } else if n < 2.0 {
+        1.0 + (q - 1.0) * (n - 1.0)
+    } else {
+        q
+    }
 }
 
 /// Q of Butterworth section `k` (0 = highest Q) of an order-`n` filter.
@@ -219,43 +245,36 @@ const _: () = assert!(BP6_STEP_GAIN > 0.421_696 && BP6_STEP_GAIN < 0.421_697);
 
 /// The prototype order of `band`'s slope (6 dB/oct per order; 0 for Even Tilt, which has no
 /// slope), or why it has no design. These are the only ways [`sections`] fails, so a band's
-/// [`Unsupported`] status depends on its shape and slope alone.
-pub fn slope_order(band: &BandParams) -> Result<usize, Unsupported> {
+/// [`Unsupported`] status depends on its shape and slope alone. Low / High Cut, Notch and Band
+/// Pass design at every slope from 0 to 96 dB/oct; Bell, the shelves, Tilt Shelf and All Pass at
+/// the 6 dB/oct steps only (a slope between two steps has no design for them yet).
+pub fn slope_order(band: &BandParams) -> Result<f64, Unsupported> {
     let slope_err = || match band.slope {
         Slope::Brickwall => Unsupported::Brickwall,
         Slope::DbPerOct(s) => Unsupported::Slope(s),
     };
     if band.shape == Shape::FlatTilt {
-        return Ok(0);
+        return Ok(0.0);
     }
     let n = match band.slope {
         Slope::DbPerOct(s) => order_for_slope(s).ok_or_else(slope_err)?,
         // The elliptic brickwall, a cut only (`super::brickwall`).
         Slope::Brickwall if matches!(band.shape, Shape::LowCut | Shape::HighCut) => {
-            return Ok(super::brickwall::ORDER);
+            return Ok(super::brickwall::ORDER as f64);
         }
         Slope::Brickwall => return Err(slope_err()),
     };
     match band.shape {
         // A Bell needs order 2 (12 dB/oct) at least (`sections`).
-        Shape::Bell if n < 2 => Err(slope_err()),
-        // The odd list entries: Notch 6 runs the 12 dB/oct Notch, Notch and
-        // Band Pass 18 / 30 the half orders N = 1.5 / 2.5 (`half_order_band`), Band Pass 6 the
-        // ladder (`band_pass_ladder`). The odd multiples 42…90 (not list entries,
-        // fractional orders) have no design.
-        Shape::Notch | Shape::BandPass if n % 2 == 1 && !half_order_band_slope(band.shape, n) => {
+        Shape::Bell if n < 2.0 => Err(slope_err()),
+        // The gain shapes design at the 6 dB/oct steps only: a fraction never reaches their
+        // integer-order designs through a truncated order.
+        Shape::Bell | Shape::LowShelf | Shape::HighShelf | Shape::TiltShelf | Shape::AllPass
+            if n.fract() != 0.0 =>
+        {
             Err(slope_err())
         }
         _ => Ok(n),
-    }
-}
-
-/// The odd orders `n` (slope `6·n`) a Notch or Band Pass designs: Notch 6, 18, 30 and Band Pass
-/// 18, 30; Band Pass 6, the ladder.
-const fn half_order_band_slope(shape: Shape, n: usize) -> bool {
-    match shape {
-        Shape::Notch | Shape::BandPass => matches!(n, 1 | 3 | 5),
-        _ => false,
     }
 }
 
@@ -270,7 +289,9 @@ pub(super) fn sections_cached(
     band: &BandParams,
     cache: &mut Cache,
 ) -> Result<Prototype, Unsupported> {
-    let n = slope_order(band)?;
+    let order = slope_order(band)?;
+    // Integral for every shape but the cuts, Notch and Band Pass (`slope_order`).
+    let n = order as usize;
     let mut p = Prototype {
         len: 0,
         s: [Analog::UNITY; MAX_SECTIONS],
@@ -288,7 +309,7 @@ pub(super) fn sections_cached(
                 // One section with its own digital rule
                 bell(&mut p, 1, band.gain_db, qa, cache);
                 p.s[0].kind = Kind::Bell;
-            } else if n % 2 == 0 {
+            } else if n.is_multiple_of(2) {
                 // n/2 biquads: 96 dB/oct is MAX_SECTIONS.
                 bell(&mut p, n / 2, band.gain_db, qa, cache);
             } else {
@@ -306,6 +327,14 @@ pub(super) fn sections_cached(
                     .for_each(|a| p.push(a));
                 return Ok(p);
             }
+            // Between two steps: rule (e) from 6 dB/oct, the ladder below (`cut_between`); a
+            // step runs the Butterworth below, bit for bit.
+            let order = eased_order(order, 1.0);
+            if order.fract() != 0.0 {
+                cut_between(&mut p, order, band.q, high, cache);
+                return Ok(p);
+            }
+            let n = order as usize;
             for k in 0..n / 2 {
                 // Fitted on curve-lc-80-24-q{0.5,2,5}: Q
                 // scales the highest-Q stage only; ≤ 0.0012 dB; other orders
@@ -355,17 +384,26 @@ pub(super) fn sections_cached(
             // clamps": curve-notch-1k-q1-slope6 / -q4-slope6 from the
             // impulse), 18 and 30 the half orders (`half_order_band`), Band Pass 6 the ladder
             // (`band_pass_ladder`).
+            // Between two steps (the LP order N = slope/12, eased in steps of ½): the ladder
+            // below N = 1 (`band_ladder_between`), rule (e) above (`half_order_band`). A Notch
+            // below 12 dB/oct runs the 12.
             let notch = band.shape == Shape::Notch;
-            let n = if notch && n == 1 { 2 } else { n };
+            let lp = eased_order(order / 2.0, 0.5);
+            let lp = if notch { lp.max(1.0) } else { lp };
             let bw = 1.0 / band_q(band.q);
-            if n == 1 {
+            if lp == 0.5 {
                 band_pass_ladder(&mut p, bw);
                 return Ok(p);
             }
-            if n % 2 == 1 {
-                half_order_band(&mut p, n, bw, notch, cache);
+            if lp > 0.0 && lp < 1.0 {
+                band_ladder_between(&mut p, lp, bw);
                 return Ok(p);
             }
+            if lp.fract() != 0.0 {
+                half_order_band(&mut p, lp, bw, notch, cache);
+                return Ok(p);
+            }
+            let n = 2 * lp as usize;
             band_transform(n / 2, bw, 1.0, cache, |den| {
                 p.push(if notch {
                     // Zeros at ±j (f0), unity at DC.
@@ -486,37 +524,41 @@ fn band_pair((pi, pr): (f64, f64), bw: f64, r: f64, push: &mut impl FnMut([f64; 
     }
 }
 
-/// Notch (`notch`) or Band Pass at the half-integer order `N = n/2` (`n` odd: 18 and 30 dB/oct),
-/// LP prototype (e) through the band transform:
-/// - poles: the pairs `−e^{±jθk}`, `θk = π/2 + π·(2k + 1)/n` from the positive real axis (150° at
-///   18, 126° at 30), for every `2k + 1 < N`, and a real pole at −1 when `⌈N⌉` is odd (30), all on
-///   `|p| = 1`;
+/// Notch (`notch`) or Band Pass at a real LP order `N > 1` off the integers (`2N` the slope in
+/// 6 dB/oct steps: 18 and 30 dB/oct are N = 1.5 / 2.5; between the steps eased), LP prototype
+/// (e) through the band transform:
+/// - poles: the pairs `−e^{±jθk}`, `θk = π/2 + π·(2k + 1)/(2N)` from the positive real axis
+///   (150° at 18, 126° at 30), for every `2k + 1 < N`, and a real pole at −1 when `⌈N⌉` is odd
+///   (30), all on `|p| = 1`;
 /// - one real zero `−z0` with `|H(j)|² = ½`: `1/z0² = |D(j)|²/2 − 1`, `|D(j)|² = ∏ 4·cos²θk`
 ///   (× 2 for the real pole) — `z0 = √2` at 18, `φ` at 30; `H(0) = 1`.
 ///
 /// Band Pass (`p = Qₐ(s + 1/s)`): `[0, bw, 0]` over each section, `[1/z0, bw, 1/z0]` over the
-/// first; unity at f0. Notch (`p = 1/(Qₐ(s + 1/s))`): `[1, 0, 1]` over each section (zeros at
-/// f0, `Kind::Notch`), `[1, bw/z0, 1]` over the first (`Kind::Matched`); every numerator scaled
+/// zero's; unity at f0. Notch (`p = 1/(Qₐ(s + 1/s))`): `[1, 0, 1]` over each section (zeros at
+/// f0, `Kind::Notch`), `[1, bw/z0, 1]` over the zero's (`Kind::Matched`); every numerator scaled
 /// by its section's `den[2]` (unity at DC per section, as the integer orders' notch sections).
-/// The zero takes the first section pushed (`band_pair`'s `+` branch of the first pair, the root
-/// inside `|s| = 1` for every `bw > 0`), never chosen by comparing radii at run time
-/// (the pairing cannot flip with Q or f0). Pairing measured (
-/// Notch 3k 30 0.0717 dB this way, 0.1723 / 0.1138 the other two; Band Pass within
-/// 0.002 dB).
+/// The zero takes the newborn slot's section, never chosen by comparing radii at run time (the
+/// pairing cannot flip with Q or f0): the real pole's for `N ∈ (2j, 2j + 1)` (30 dB/oct), else
+/// the last pair's first pushed (`band_pair`'s `+` branch, the root inside `|s| = 1` for every
+/// `bw > 0`; 18 dB/oct). At its birth (`z0 → 1`) that section is the identity where `bw < 2`.
+/// Measured with the zero on the first pair (Notch 3k 30 0.0717 dB, 0.1723 / 0.1138 the other
+/// two placements; Band Pass within 0.002 dB); 30's zero moved to the real pole so the design
+/// is continuous above 24 dB/oct.
 // The rule found on curve-notch-1k-q4-slope30 2.4e-4 dB and six
 // Notch / Band Pass 18 / 30 renders up to f0; the digital realisation above f0 is not found.
-fn half_order_band(p: &mut Prototype, n: usize, bw: f64, notch: bool, cache: &mut Cache) {
-    let (pairs, real) = half_order_sections(n);
+fn half_order_band(p: &mut Prototype, lp: f64, bw: f64, notch: bool, cache: &mut Cache) {
+    let (pairs, real) = e_sections(lp);
+    let m = 2.0 * lp;
     let mut d_sq = if real { 2.0 } else { 1.0 };
     let mut angles = [(0.0, 0.0); MAX_SECTIONS / 2];
     for (k, slot) in angles.iter_mut().enumerate().take(pairs) {
-        let theta = 0.5 * PI + PI * (2 * k + 1) as f64 / n as f64;
+        let theta = 0.5 * PI + PI * (2 * k + 1) as f64 / m;
         *slot = cache.sin_cos(k, theta);
         d_sq *= 4.0 * slot.1 * slot.1;
     }
-    let inv_z0 = (0.5 * d_sq - 1.0).sqrt();
-    let mut zero = true;
-    let mut push = |den: [f64; 3]| {
+    // Clamped at 0: at a step (never reached here) the zero is at infinity.
+    let inv_z0 = (0.5 * d_sq - 1.0).max(0.0).sqrt();
+    let section = |zero: bool, den: [f64; 3]| {
         let (num, kind) = match (notch, zero) {
             (true, true) => ([1.0, bw * inv_z0, 1.0], Kind::Matched),
             (true, false) => ([1.0, 0.0, 1.0], Kind::Notch),
@@ -524,14 +566,127 @@ fn half_order_band(p: &mut Prototype, n: usize, bw: f64, notch: bool, cache: &mu
             (false, false) => ([0.0, bw, 0.0], Kind::Matched),
         };
         let num = if notch { num.map(|c| c * den[2]) } else { num };
-        p.push(Analog { num, den, kind });
-        zero = false;
+        Analog { num, den, kind }
     };
-    for &sin_cos in angles.iter().take(pairs) {
-        band_pair(sin_cos, bw, 1.0, &mut push);
+    for (k, &sin_cos) in angles.iter().enumerate().take(pairs) {
+        // The newborn pair (the last, when there is no real pole) carries the zero on its first
+        // pushed section.
+        let mut zero = !real && k + 1 == pairs;
+        band_pair(sin_cos, bw, 1.0, &mut |den| {
+            p.push(section(zero, den));
+            zero = false;
+        });
     }
     if real {
-        push([1.0, bw, 1.0]);
+        p.push(section(true, [1.0, bw, 1.0]));
+    }
+}
+
+/// Rule (e)'s LP sections at the real order `n ≥ 1`: `(pairs, real)` — a root pair for every
+/// `2k + 1 < n`, and a real root when `⌈n⌉` is odd.
+fn e_sections(n: f64) -> (usize, bool) {
+    let pairs = (0..MAX_SECTIONS)
+        .take_while(|&k| ((2 * k + 1) as f64) < n)
+        .count();
+    (pairs, n.ceil() as usize % 2 == 1)
+}
+
+/// Low Cut (`high`) or High Cut at a real order `n` between two steps (eased, `n` not an
+/// integer), from the LP prototype:
+/// - `n > 1`, rule (e): the pairs `−e^{±jφk}`, `φk = (π/2)(1 − (2k + 1)/n)` from the negative
+///   real axis, for every `2k + 1 < n`, a real pole at −1 when `⌈n⌉` is odd, and one real zero
+///   `−z0` with `|H(j)|² = ½` at Q 1: `1/z0² = |D(j)|²/2 − 1`, `|D(j)|² = ∏ 4·cos²φk` (× 2 for
+///   the real pole), from the Q 1 poles. At an integer `n` this is the Butterworth exactly. The
+///   first pair's Q is multiplied by [`cut_q_factor`]; while `n < 2` (the first pair is the
+///   newborn one) the zero moves with it, to `−c·z0`. The zero sits in the newborn slot's
+///   section: the real pole for `n ∈ (2j, 2j + 1)`, the last pair for `n ∈ (2j + 1, 2j + 2)`;
+///   at its birth that section is `(1 + s/z0)/(1 + s)` with `z0 → 1`, the identity. Sections in
+///   the integer orders' order: pairs by `k`, then the real pole.
+/// - `n < 1`, the ladder (`cut_ladder`).
+fn cut_between(p: &mut Prototype, n: f64, q: f64, high: bool, cache: &mut Cache) {
+    if n < 1.0 {
+        cut_ladder(p, n, high);
+        return;
+    }
+    let (pairs, real) = e_sections(n);
+    let mut d_sq = if real { 2.0 } else { 1.0 };
+    let mut damping = [0.0; MAX_SECTIONS];
+    for (k, slot) in damping.iter_mut().enumerate().take(pairs) {
+        let phi = 0.5 * PI * (1.0 - (2 * k + 1) as f64 / n);
+        let cos = cache.sin_cos(k, phi).1;
+        *slot = 2.0 * cos;
+        d_sq *= 4.0 * cos * cos;
+    }
+    let c = cut_q_factor(q, n);
+    let inv_z0 = (0.5 * d_sq - 1.0).max(0.0).sqrt();
+    let a = if n < 2.0 { inv_z0 / c } else { inv_z0 };
+    for (k, &d1) in damping.iter().enumerate().take(pairs) {
+        let d1 = if k == 0 { d1 / c } else { d1 };
+        let zero = !real && k + 1 == pairs;
+        let num = match (high, zero) {
+            (true, false) => [1.0, 0.0, 0.0],
+            (true, true) => [1.0, a, 0.0],
+            (false, false) => [0.0, 0.0, 1.0],
+            (false, true) => [0.0, a, 1.0],
+        };
+        p.push(Analog::new(num, [1.0, d1, 1.0]));
+    }
+    if real {
+        let num = if high { [0.0, 1.0, a] } else { [0.0, a, 1.0] };
+        p.push(Analog::new(num, [0.0, 1.0, 1.0]));
+    }
+}
+
+/// The cut ladder's steps (`cut_ladder`).
+pub const CUT_LADDER_STEPS: usize = 4;
+const _: () = assert!(CUT_LADDER_STEPS == 4 && CUT_LADDER_STEPS <= MAX_SECTIONS);
+
+/// The ladders' zero offset at the real order `n ∈ [0, 1]` in periods: `δ(n) = n − a·n(1 − n)`,
+/// `a = (½ − δ₆)/¼` so `δ(0) = 0` (every zero on its pole: flat), `δ(½) = δ₆` =
+/// [`BP6_ZERO_OFFSET`] (Band Pass 6) and `δ(1) = 1` (zero `k` on pole `k + 1`).
+pub fn ladder_offset(n: f64) -> f64 {
+    let a = (0.5 - BP6_ZERO_OFFSET) / 0.25;
+    n - a * n * (1.0 - n)
+}
+
+/// Low Cut (`high`) or High Cut below 6 dB/oct (`n ∈ (0, 1)`, eased): the LP ladder
+/// `H(s) = ∏ₖ (1 + s/zₖ)/(1 + s/pₖ)`, `pₖ = 2^(BP6_PERIOD_OCT·k)` from f0 up,
+/// `zₖ = pₖ·2^(BP6_PERIOD_OCT·δ)` ([`ladder_offset`]), [`CUT_LADDER_STEPS`] first-order
+/// sections, the last zero × `1/(1 − n)` (at `n → 1` it leaves for infinity and the ladder ends
+/// as the 6 dB/oct cut). No Q.
+fn cut_ladder(p: &mut Prototype, n: f64, high: bool) {
+    let ratio = (BP6_PERIOD_OCT * ladder_offset(n)).exp2();
+    for k in 0..CUT_LADDER_STEPS {
+        let pole = (BP6_PERIOD_OCT * k as f64).exp2();
+        let end = if k + 1 == CUT_LADDER_STEPS {
+            1.0 - n
+        } else {
+            1.0
+        };
+        let (inv_p, inv_z) = (1.0 / pole, end / (pole * ratio));
+        p.push(if high {
+            Analog::new([0.0, 1.0, inv_z], [0.0, 1.0, inv_p])
+        } else {
+            Analog::new([0.0, inv_z, 1.0], [0.0, inv_p, 1.0])
+        });
+    }
+}
+
+/// Band Pass below 12 dB/oct off the 6 (`lp ∈ (0, 1)`, `lp ≠ ½`, eased): `band_pass_ladder`'s
+/// sections with the offset [`ladder_offset`]`(lp)` (step gain `2^(−BP6_PERIOD_OCT·δ)`) and, above
+/// ½, the last zero × `1/(1 − t)`, `t = (lp − ½)/½`: at `lp → 1` it leaves for infinity and the
+/// ladder ends as the 12 dB/oct Band Pass `1/(1 + P)`.
+fn band_ladder_between(p: &mut Prototype, lp: f64, bw: f64) {
+    let gain = (-BP6_PERIOD_OCT * ladder_offset(lp)).exp2();
+    let end = if lp > 0.5 {
+        1.0 - (lp - 0.5) / 0.5
+    } else {
+        1.0
+    };
+    for (k, pole) in BP6_POLES.into_iter().enumerate() {
+        let g = if k + 1 == BP6_STEPS { gain * end } else { gain };
+        let d1 = pole * bw;
+        p.push(Analog::new([g, d1, g], [1.0, d1, 1.0]));
     }
 }
 
@@ -752,11 +907,35 @@ mod tests {
 
     #[test]
     fn slope_orders() {
-        assert_eq!(order_for_slope(6.0), Some(1));
-        assert_eq!(order_for_slope(96.0), Some(16));
-        assert_eq!(order_for_slope(0.0), Some(0));
-        assert_eq!(order_for_slope(30.0), Some(5));
-        assert_eq!(order_for_slope(7.7), None);
+        assert_eq!(order_for_slope(6.0), Some(1.0));
+        assert_eq!(order_for_slope(96.0), Some(16.0));
+        assert_eq!(order_for_slope(0.0), Some(0.0));
+        assert_eq!(order_for_slope(30.0), Some(5.0));
+        // A real order between the steps; snapped to the step within 1e-6 of an order.
+        assert_eq!(order_for_slope(7.7), Some(f64::from(7.7f32) / 6.0));
+        assert_eq!(order_for_slope(12.000_004), Some(2.0));
+        assert_eq!(order_for_slope(12.0001), Some(f64::from(12.0001f32) / 6.0));
+        assert_eq!(order_for_slope(-0.1), None);
+        assert_eq!(order_for_slope(96.001), None);
+    }
+
+    // The ease: steps and midpoints unchanged, flat at both ends of a step (literals: s(¼) =
+    // 0.15625, s(¾) = 0.84375).
+    #[test]
+    fn eased_order_steps_and_midpoints() {
+        for (n, step, want) in [
+            (2.0, 1.0, 2.0),
+            (2.5, 1.0, 2.5),
+            (2.25, 1.0, 2.15625),
+            (2.75, 1.0, 2.84375),
+            (1.25, 0.5, 1.25),
+            (1.125, 0.5, 1.078125),
+            (0.0, 0.5, 0.0),
+        ] {
+            assert_eq!(eased_order(n, step), want, "{n} in steps of {step}");
+        }
+        // Quadratic approach: 1e-4 below a step lands 3e-8 below it.
+        assert!((eased_order(2.0 - 1e-4, 1.0) - (2.0 - 3e-8)).abs() < 1e-11);
     }
 
     fn analog_db(shape: Shape, slope: f32, db: f64, q: f64, x: f64) -> f64 {
@@ -839,20 +1018,37 @@ mod tests {
         }
     }
 
-    // Exactly which Notch / Band Pass
-    // slopes design. Even orders 0…16 all do; of the odd, 6 / 18 / 30 for both shapes (Band
-    // Pass 6 the ladder); 42…90 (not list entries) are refused.
+    // Exactly which Notch / Band Pass slopes design: every slope from 0 to 96 dB/oct, the odd
+    // LP orders 42…90 and the fractions included (Band Pass 6 the ladder); above 96 and below 0
+    // they are refused. The gain shapes design at the 6 dB/oct steps only (Bell from 12).
     #[test]
     fn which_odd_slopes_design() {
-        for n in 0..=16usize {
-            let slope = 6.0 * n as f32;
+        let mut slopes: Vec<f32> = (0..=16u8).map(|n| 6.0 * f32::from(n)).collect();
+        slopes.extend([0.5, 7.7, 15.0, 30.25, 42.0, 89.9, 95.9]);
+        for slope in slopes {
+            let off_step = (slope / 6.0).fract() != 0.0;
             for shape in [Shape::Notch, Shape::BandPass] {
-                let want = n % 2 == 0 || matches!(n, 1 | 3 | 5);
                 let got = slope_order(&band_at(shape, slope, 1000.0, 1.0));
-                assert_eq!(got.is_ok(), want, "{shape:?} {slope}: {got:?}");
-                if !want {
+                assert_eq!(got, Ok(f64::from(slope) / 6.0), "{shape:?} {slope}");
+            }
+            for shape in [
+                Shape::Bell,
+                Shape::LowShelf,
+                Shape::HighShelf,
+                Shape::AllPass,
+            ] {
+                let got = slope_order(&band_at(shape, slope, 1000.0, 1.0));
+                let refused = off_step || (shape == Shape::Bell && slope < 12.0);
+                assert_eq!(got.is_err(), refused, "{shape:?} {slope}: {got:?}");
+                if refused {
                     assert_eq!(got, Err(Unsupported::Slope(slope)));
                 }
+            }
+        }
+        for slope in [-0.5, 96.5, 100.0] {
+            for shape in [Shape::Notch, Shape::BandPass, Shape::LowCut] {
+                let got = slope_order(&band_at(shape, slope, 1000.0, 1.0));
+                assert_eq!(got, Err(Unsupported::Slope(slope)), "{shape:?} {slope}");
             }
         }
     }
@@ -891,13 +1087,15 @@ mod tests {
     // denominator root of Notch / Band Pass 18 and 30, mapped back through the band transform
     // (Band Pass p = Qₐ(s + 1/s), Notch p = 1/(Qₐ(s + 1/s))), lands on |p| = 1 at ±150° (18),
     // ±126° or −1 (30), within 1e-12 (`tolerance`); the zero section's two zeros land on −√2 (18) / −φ (30)
-    // (z0² = 1/(|D(j)|²/2 − 1)), and only the first section carries it.
+    // (z0² = 1/(|D(j)|²/2 − 1)), and only the newborn slot's section carries it: the pair's
+    // first section at 18, the real pole's (the last) at 30, where the zero moved to the
+    // newborn real pole.
     #[test]
     fn half_order_roots_map_to_the_lp_prototype() {
         let deg = PI / 180.0;
-        for (slope, angles, z0) in [
-            (18.0, &[150.0][..], std::f64::consts::SQRT_2),
-            (30.0, &[126.0, 180.0][..], 1.618_033_988_749_895),
+        for (slope, angles, z0, zi) in [
+            (18.0, &[150.0][..], std::f64::consts::SQRT_2, 0),
+            (30.0, &[126.0, 180.0][..], 1.618_033_988_749_895, 2),
         ] {
             for shape in [Shape::Notch, Shape::BandPass] {
                 for q in [0.025, 0.1, 0.3, 0.707, 1.0, 4.0, 10.0, 40.0] {
@@ -934,9 +1132,9 @@ mod tests {
                         } else {
                             a.num[0] == 0.0 && a.num[2] == 0.0
                         };
-                        assert_eq!(plain, i > 0, "{shape:?} {slope} Q {q}: section {i}");
+                        assert_eq!(plain, i != zi, "{shape:?} {slope} Q {q}: section {i}");
                     }
-                    for s in roots(secs[0].num) {
+                    for s in roots(secs[zi].num) {
                         let (re, im) = to_p(s);
                         assert!(
                             (re + z0).abs() < tol && im.abs() < tol,

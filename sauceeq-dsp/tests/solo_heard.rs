@@ -448,7 +448,7 @@ fn disabled_band_can_be_soloed() {
 fn unheard_requests_leave_the_eq_output_unchanged() {
     let bell = b(Bell, 700.0, 6.0, 2.0, 12.0);
     let x = noise(3000, 8);
-    let cases: [(&str, BandParams, Option<usize>); 5] = [
+    let cases: [(&str, BandParams, Option<usize>); 4] = [
         ("slot 24", b(LowCut, 100.0, 0.0, 1.0, 12.0), Some(24)),
         (
             "slot usize::MAX",
@@ -457,11 +457,6 @@ fn unheard_requests_leave_the_eq_output_unchanged() {
         ),
         ("unused slot 9", b(LowCut, 100.0, 0.0, 1.0, 12.0), Some(9)),
         ("Low Cut 0 dB/oct", b(LowCut, 100.0, 0.0, 1.0, 0.0), Some(1)),
-        (
-            "High Cut 30.5 dB/oct",
-            b(HighCut, 3000.0, 0.0, 1.0, 30.5),
-            Some(1),
-        ),
     ];
     for (name, band, slot) in cases {
         let bands = [(0, bell), (1, band)];
@@ -487,6 +482,17 @@ fn unheard_requests_leave_the_eq_output_unchanged() {
         &out,
         &listen,
         "Brickwall heard through the opposite brickwall",
+    );
+    assert_ne!(bits(&out), bits(&x));
+    // Control: a cut between the slope steps is heard through its own slope (it was unheard
+    // while fractional slopes had no design).
+    let hc = b(HighCut, 3000.0, 0.0, 1.0, 30.5);
+    let out = run_all(&[(0, bell), (1, hc)], &events, &x);
+    let listen = listen_from(solo_listen_band(&hc), &x, 0);
+    same(
+        &out,
+        &listen,
+        "High Cut 30.5 dB/oct heard through Low Cut 30.5",
     );
     assert_ne!(bits(&out), bits(&x));
 }

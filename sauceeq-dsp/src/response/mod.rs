@@ -41,9 +41,9 @@ mod tests {
         }
     }
 
-    // Rev2 item 7: SET5 plus one Notch band
-    // (42 dB/oct, a fractional order: unsupported; Notch 18 designs
-    // now) gives the same composite as SET5.
+    // Rev2 item 7: SET5 plus one Bell band
+    // (15 dB/oct, a gain shape between the 6 dB/oct steps: unsupported; the cuts, Notch and
+    // Band Pass design there) gives the same composite as SET5.
     #[test]
     fn unsupported_band_adds_zero_db_to_the_composite() {
         let set5 = [
@@ -53,7 +53,7 @@ mod tests {
             band(Shape::Bell, 12.0, 3000.0, 2.0, 1.0),
             band(Shape::HighShelf, 12.0, 10_000.0, 2.0, 1.0),
         ];
-        let notch = band(Shape::Notch, 42.0, 3000.0, 0.0, 1.0);
+        let notch = band(Shape::Bell, 15.0, 3000.0, 6.0, 1.0);
         assert!(filter::design(&notch, Design::Matched, 48e3).is_err());
         let mut with_notch = set5.to_vec();
         with_notch.push(notch);

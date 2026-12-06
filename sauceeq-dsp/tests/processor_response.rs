@@ -153,8 +153,8 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 // Bell boosts at 30 and 96 dB/oct (the half-order and 8-section
 // designs), Notch and Band Pass at 18 and 30 dB/oct (the half orders),
 // Band Pass 6 (the ladder's six sections, whose later steps
-// take `digital::poles`' closed form) and an unsupported Notch slope
-// (42 dB/oct).
+// take `digital::poles`' closed form), cuts and Notch / Band Pass between the steps
+// (31.5 and 42 dB/oct) and an unsupported Bell slope (15 dB/oct).
 #[test]
 fn set_band_and_process_do_not_allocate() {
     const SHAPES: [Shape; 10] = Shape::ALL;
@@ -164,14 +164,16 @@ fn set_band_and_process_do_not_allocate() {
     for block in 0..100usize {
         for i in 0..MAX_BANDS {
             let shape = if i == MAX_BANDS - 1 {
-                Notch
+                Bell
             } else {
                 SHAPES[(i + block / 10) % SHAPES.len()]
             };
             let slope = match shape {
+                _ if i == MAX_BANDS - 1 => 15.0,
                 Bell if i % 2 == 0 => 30.0,
                 Bell => 96.0,
-                Notch if i == MAX_BANDS - 1 => 42.0,
+                LowCut | HighCut if i % 2 == 0 => 31.5,
+                Notch | BandPass if i % 4 == 3 => 42.0,
                 Notch | BandPass if i % 4 == 0 => 30.0,
                 Notch | BandPass if i % 4 == 1 => 18.0,
                 BandPass if i % 4 == 2 => 6.0,
@@ -192,11 +194,11 @@ fn set_band_and_process_do_not_allocate() {
         0,
         "allocator calls on the audio path"
     );
-    // 23 designed bands, one 42 dB/oct Notch: real cascades were exercised.
+    // 23 designed bands, one 15 dB/oct Bell: real cascades were exercised.
     for i in 0..MAX_BANDS - 1 {
         assert_eq!(p.band_status(i), None, "band {i}");
     }
-    assert_eq!(p.band_status(MAX_BANDS - 1), Some(Unsupported::Slope(42.0)));
+    assert_eq!(p.band_status(MAX_BANDS - 1), Some(Unsupported::Slope(15.0)));
     assert!(l.iter().chain(&r).all(|v| v.is_finite()));
 }
 
@@ -285,11 +287,12 @@ fn smoothing_and_crossfade_do_not_click() {
 #[test]
 fn unsupported_band_is_bit_exact_pass_through() {
     let mut p = EqProcessor::new(48_000.0, 2);
-    // Notch 42: not a list entry (Notch 18 designs: the half order).
-    p.set_band(3, Some(b(Notch, 1000.0, 0.0, 1.0, 42.0)));
+    // High Shelf 15: a gain shape between the 6 dB/oct steps (the cuts, Notch and Band Pass
+    // design there).
+    p.set_band(3, Some(b(HighShelf, 1000.0, 6.0, 1.0, 15.0)));
     // A fractional Bell slope; Bell 24 dB/oct is designed.
     p.set_band(4, Some(b(Bell, 1000.0, 6.0, 1.0, 13.5)));
-    assert_eq!(p.band_status(3), Some(Unsupported::Slope(42.0)));
+    assert_eq!(p.band_status(3), Some(Unsupported::Slope(15.0)));
     assert_eq!(p.band_status(4), Some(Unsupported::Slope(13.5)));
     assert_eq!(p.band_status(0), None);
     let input: Vec<f32> = (0..1000).map(|n| (n as f32 * 0.37).sin() * 0.8).collect();

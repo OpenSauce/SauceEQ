@@ -237,18 +237,16 @@ pub(crate) mod tests {
         assert_eq!(Some(two.region), solo_region(&b.slots[1].params));
     }
 
-    /// Continuation ruling 1: a cut the processor does not solo (0 dB/oct, fractional slope)
-    /// shows no picture — and nothing is dimmed.
+    /// Continuation ruling 1: a cut the processor does not solo (0 dB/oct; a fractional slope
+    /// designs and is heard) shows no picture — and nothing is dimmed.
     #[test]
     fn a_band_the_processor_does_not_solo_shows_nothing() {
-        for slope in [0.0, 30.5] {
-            let mut b = three(false);
-            b.slots[0] = slot(Shape::LowCut, slope, 100.0, 0.0, true);
-            let solo = Solo::of(&b);
-            assert_eq!(solo, None, "{slope} dB/oct");
-            let dim = Dim::of(solo.as_ref());
-            assert_eq!((dim.band(1), dim.overall()), (1.0, 1.0));
-        }
+        let mut b = three(false);
+        b.slots[0] = slot(Shape::LowCut, 0.0, 100.0, 0.0, true);
+        let solo = Solo::of(&b);
+        assert_eq!(solo, None, "0 dB/oct");
+        let dim = Dim::of(solo.as_ref());
+        assert_eq!((dim.band(1), dim.overall()), (1.0, 1.0));
     }
 
     /// The dimming: with no solo everything at 1; with a band soloed

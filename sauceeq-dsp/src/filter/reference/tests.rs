@@ -98,10 +98,32 @@ const EXCLUDED: &[(&str, Shape, f32)] = &[
 /// fails as at 24c0fbd and stays compared.
 const EXCLUDED_BRICKWALL: &[Shape] = &[LowCut, HighCut];
 
-/// `true` when the frozen pins skip `b` (its shape and slope are on [`EXCLUDED`], or it is a
-/// brickwall on [`EXCLUDED_BRICKWALL`]).
+/// The shapes that design between the 6 dB/oct steps (fractional-slopes): 24c0fbd had no design
+/// there (`Err(Slope)`), and none for Notch / Band Pass at the odd LP orders 42, 54 … 90; the
+/// in-between designs are new, pinned by `tests/fractional_cuts.rs`. Notch 0 (below its
+/// minimum, unreachable) now runs the 12 like Notch 6. Every list entry keeps its bits
+/// ([`entries_are_bit_identical_to_24c0fbd`]); the gain shapes stay `Err` at fractions and stay
+/// compared. Notch / Band Pass 30 move again (their zero on the newborn real pole):
+/// already on [`EXCLUDED`] for odd-slopes.
+const EXCLUDED_FRACTIONAL: &[Shape] = &[LowCut, HighCut, Notch, BandPass];
+
+/// `true` for a band [`EXCLUDED_FRACTIONAL`] skips: one of its shapes at a slope off the
+/// 6 dB/oct steps, Notch / Band Pass at an odd LP order from 42 dB/oct, or Notch 0.
+fn fractional(b: &BandParams) -> bool {
+    let Slope::DbPerOct(s) = b.slope else {
+        return false;
+    };
+    EXCLUDED_FRACTIONAL.contains(&b.shape)
+        && ((s / 6.0).fract() != 0.0
+            || (b.shape == Notch && s == 0.0)
+            || (matches!(b.shape, Notch | BandPass) && s >= 42.0 && (s / 6.0) % 2.0 == 1.0))
+}
+
+/// `true` when the frozen pins skip `b` (its shape and slope are on [`EXCLUDED`], it is a
+/// brickwall on [`EXCLUDED_BRICKWALL`], or [`fractional`]).
 fn excluded(b: &BandParams) -> bool {
     (b.slope == Slope::Brickwall && EXCLUDED_BRICKWALL.contains(&b.shape))
+        || fractional(b)
         || EXCLUDED
             .iter()
             .any(|&(_, shape, db)| b.shape == shape && b.slope == Slope::DbPerOct(db))
@@ -293,6 +315,32 @@ fn design_is_bit_identical_to_24c0fbd() {
         }
     });
     assert!(count > 300_000, "{count} ({skipped} bands excluded)");
+}
+
+// The same comparison on the list entries only (every slope a multiple of 6 dB/oct, and
+// Brickwall): the in-between designs are new, the entries keep their bits (only Notch / Band
+// Pass 30 change, their zero moved to the newborn real pole, and they are on `EXCLUDED`).
+#[test]
+fn entries_are_bit_identical_to_24c0fbd() {
+    let (mut count, mut skipped) = (0usize, 0usize);
+    grid(|b| {
+        let off_step = matches!(b.slope, Slope::DbPerOct(s) if (s / 6.0).fract() != 0.0);
+        if excluded(&b) || off_step {
+            skipped += 1;
+            return;
+        }
+        for fs in RATES {
+            for d in Design::ALL {
+                let (live, frozen) = (filter::design(&b, d, fs), super::design(&b, d, fs));
+                assert!(
+                    same(&live, &frozen),
+                    "{b:?} {d:?} @ {fs}: {live:?} vs {frozen:?}"
+                );
+                count += 1;
+            }
+        }
+    });
+    assert!(count > 100_000, "{count} ({skipped} bands skipped)");
 }
 
 // `prototype::sections` (the UI's analog curves) equals the frozen prototype on the grid.
