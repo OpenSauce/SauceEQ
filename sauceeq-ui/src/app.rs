@@ -671,7 +671,9 @@ impl OpenNotch {
     // notch on another band of the selection begins the same set and joins; a notch beginning a
     // subset joins (the slope wheels begin only the slopes that change, so a band at its end drops
     // out mid-burst), one beginning another parameter (another band or field, Ctrl's gain, a
-    // cut's slope) starts a new state; Shift on the same parameters joins.
+    // cut's slope) starts a new state; Shift on the same parameters joins. Under Proportional Q a
+    // Bell's plain (Q) and Ctrl (gain) notches both begin [Gain, Q], so within the gap they join
+    // one state.
     fn joins(&self, undo: &UndoStack) -> bool {
         let Some(group) = undo.wheel_group() else {
             return false;
@@ -1469,6 +1471,8 @@ impl SauceApp {
         // `EqState::slot_transition` changes; a re-read would have to clear the history first).
         state.ab = pair;
         state.switches = backend.display_switches();
+        // Proportional Q is the instance's (off in a new one): a reopened editor shows it as left.
+        state.gain_q = backend.gain_q();
         let metering_seen = state.snapshot.output.metering;
         let mut app = Self {
             backend: Arc::clone(&backend),
@@ -1906,6 +1910,14 @@ impl SauceApp {
         &mut self.state
     }
 
+    /// The Proportional Q well's click (on any shape: the dimmed well toggles too): the switch
+    /// flips and the instance records it ([`ParamBackend::set_gain_q`]). No host parameter, no
+    /// gesture, no undo state, no generation; an open gesture keeps the coupling its press read.
+    fn toggle_gain_q(&mut self) {
+        self.state.gain_q = !self.state.gain_q;
+        self.backend.set_gain_q(self.state.gain_q);
+    }
+
     /// The backend.
     #[must_use]
     pub fn backend(&self) -> &dyn ParamBackend {
@@ -2081,6 +2093,8 @@ impl SauceApp {
                     self.range_menu.close();
                     self.context.close();
                     self.menus.toggle(&self.state, kind);
+                } else if button == panel::PanelButton::ProportionalQ {
+                    self.toggle_gain_q();
                 } else {
                     // ⏻'s release on it ends its press's gesture: one undo state.
                     let (owner, actions) = if button.acts_on_press() {

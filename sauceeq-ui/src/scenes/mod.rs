@@ -1170,6 +1170,17 @@ pub fn panel_bell_1k() -> Scene {
     }
 }
 
+/// `panel-link-on`: [`panel_bell_1k`] with Proportional Q switched on by a click on its link
+/// well: the well drawn engaged.
+#[must_use]
+pub fn panel_link_on() -> Scene {
+    let mut scene = panel_bell_1k();
+    let link = crate::panel::PanelButton::ProportionalQ;
+    scene.id = "panel-link-on";
+    scene.state.steps = vec![Step::PanelButton(link)];
+    scene
+}
+
 /// `band-bypassed`: `SET5` at the default 12 dB range with B2 bypassed (Alt+clicked) and
 /// selected, mouse outside; rendered through the app.
 #[must_use]
@@ -2133,6 +2144,7 @@ pub fn all() -> Vec<Scene> {
         hover_preview_far_left(),
         bell1_hover(),
         panel_bell_1k(),
+        panel_link_on(),
         band_bypassed(),
         bypassed_1k,
         bypass_restored,

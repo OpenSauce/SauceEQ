@@ -1718,7 +1718,7 @@ mod c4 {
             drawn,
             [
                 (PanelButton::Bypass, (60.0, 8.0, 85.0, 33.0)),
-                (PanelButton::Gear, (309.0, 8.0, 334.0, 33.0)),
+                (PanelButton::ProportionalQ, (309.0, 8.0, 334.0, 33.0)),
                 (PanelButton::Delete, (407.0, 8.0, 432.0, 33.0)),
             ]
         );
@@ -1749,18 +1749,22 @@ mod c4 {
     /// press held elsewhere — on a knob or from the display — or an open menu: none.
     #[test]
     fn well_looks_follow_the_pointer_and_the_press() {
-        use PanelButton::{Bypass, Delete, Gear};
+        use PanelButton::{Bypass, Delete, ProportionalQ};
         use mouse::Event::{ButtonPressed, ButtonReleased};
         let left = mouse::Button::Left;
         let rest = Buttons::default();
-        for b in [Bypass, Gear, Delete] {
+        for b in [Bypass, ProportionalQ, Delete] {
             let got = button_lit(&rest, None, Some(b), false);
             assert_eq!(got, Some(Lit::Pointed(b)), "{b:?}");
             let got = button_lit(&rest, Some(MenuKind::Slope), Some(b), false);
             assert_eq!(got, None, "{b:?}: a menu open");
         }
-        assert_eq!(button_lit(&rest, None, Some(Gear), true), None, "dimmed");
-        for b in [Delete, Gear] {
+        assert_eq!(
+            button_lit(&rest, None, Some(ProportionalQ), true),
+            None,
+            "dimmed"
+        );
+        for b in [Delete, ProportionalQ] {
             let mut held = Buttons::default();
             let _ = held.route_button(&ButtonPressed(left), true, Some(b));
             let got = button_lit(&held, None, Some(b), false);
@@ -1773,8 +1777,8 @@ mod c4 {
             assert_eq!(got, Some(Lit::Pointed(b)), "{b:?} released");
         }
         let mut dimmed = Buttons::default();
-        let _ = dimmed.route_button(&ButtonPressed(left), true, Some(Gear));
-        let got = button_lit(&dimmed, None, Some(Gear), true);
+        let _ = dimmed.route_button(&ButtonPressed(left), true, Some(ProportionalQ));
+        let got = button_lit(&dimmed, None, Some(ProportionalQ), true);
         assert_eq!(got, None, "a dimmed link pressed");
         let mut power = Buttons::default();
         let _ = power.route_button(&ButtonPressed(left), true, Some(Bypass));
@@ -1819,7 +1823,7 @@ mod c4 {
     }
 
     /// The seven states and the off rule, on the link (A-17's on states built here
-    /// from a state set directly, `link_on` — main has no switch): a Bell's link off
+    /// from `link_on`, the value `Model::gain_q` passes): a Bell's link off
     /// is the well `--c-well` with its rest ink; pointed at / pressed lay band 1's pop `#5B8CFF`
     /// over it at `--op-well-hover` (0.18 D / 0.22 L) / `--op-well-press` (0.32 / 0.40); on is
     /// engaged — `--c-chip-on` (`#F2F2F2` D / `#1D1524` L), glyph `--c-chip-on-text` (`#0B0B0B` /
@@ -1831,8 +1835,8 @@ mod c4 {
         let bell = Model::of(&eq_with(band(Shape::Bell, 1000.0))).expect("a panel");
         let cut = Model::of(&eq_with(band(Shape::LowCut, 1000.0))).expect("a panel");
         let (pointed, pressed) = (
-            Some(Lit::Pointed(PanelButton::Gear)),
-            Some(Lit::Pressed(PanelButton::Gear)),
+            Some(Lit::Pointed(PanelButton::ProportionalQ)),
+            Some(Lit::Pressed(PanelButton::ProportionalQ)),
         );
         let state = |m: &Model, lit, on| well_state(Well::Link, m, lit, on);
         let s = |engaged, dimmed, tint| WellState {
@@ -2815,7 +2819,7 @@ mod c5 {
             B::Bypass,
             B::Shape,
             B::Slope,
-            B::Gear,
+            B::ProportionalQ,
             B::Delete,
         ] {
             assert_eq!(press_acts_at_once(b), at_once.contains(&b), "{b:?}");
@@ -4660,7 +4664,7 @@ mod c7 {
             PanelButton::Bypass,
             PanelButton::Shape,
             PanelButton::Slope,
-            PanelButton::Gear,
+            PanelButton::ProportionalQ,
             PanelButton::Previous,
             PanelButton::Next,
             PanelButton::Delete,

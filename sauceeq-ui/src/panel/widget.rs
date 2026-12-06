@@ -284,11 +284,11 @@ pub fn button_lit(
     let wells = |b: &B| {
         matches!(
             b,
-            B::Previous | B::Next | B::Bypass | B::Shape | B::Slope | B::Gear | B::Delete
+            B::Previous | B::Next | B::Bypass | B::Shape | B::Slope | B::ProportionalQ | B::Delete
         )
     };
     let b = on.filter(wells)?;
-    if b == B::Gear && link_dimmed {
+    if b == B::ProportionalQ && link_dimmed {
         None
     } else if buttons.pressed == Some(b) && !press_acts_at_once(b) {
         Some(Lit::Pressed(b))
@@ -308,11 +308,6 @@ pub fn button_lit(
 pub fn press_acts_at_once(b: PanelButton) -> bool {
     b.acts_on_press() || matches!(b, PanelButton::Shape | PanelButton::Slope)
 }
-
-/// Proportional Q's on state for the shown band ("on"): main has no
-/// switch for it yet, so it is off. The on states are drawn from
-/// [`well_state`]'s `link_on` and tested with it set.
-const LINK_ON: bool = false;
 
 /// Whether the Proportional Q well of `m` is dimmed: it is available for a Bell
 /// only (`Dims::gear`, every slope), and dims with the knob group while the band is bypassed.
@@ -340,7 +335,7 @@ impl Well {
     pub fn button(self) -> PanelButton {
         match self {
             Self::Bypass => PanelButton::Bypass,
-            Self::Link => PanelButton::Gear,
+            Self::Link => PanelButton::ProportionalQ,
             Self::Delete => PanelButton::Delete,
         }
     }
@@ -998,7 +993,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
             m.multi,
             m.menu,
             lit,
-            LINK_ON,
+            m.gain_q,
             theme::palette(),
         );
         if state.drawn.replace(Some(face)) != Some(face) {
@@ -1075,7 +1070,7 @@ fn draw_under(
         label(frame, k.label(), k.label_line(o, regions), colour);
     }
     if regions.panel_body == PanelBody::Block {
-        draw_wells(frame, o, m, lit, LINK_ON);
+        draw_wells(frame, o, m, lit, m.gain_q);
         draw_wide_wells(frame, o, m, lit);
         draw_number_block(frame, o, m, lit);
     }

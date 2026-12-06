@@ -50,6 +50,7 @@ mod output_panel;
 mod panel_look;
 mod panel_routing;
 mod plot_look;
+mod proportional_q;
 pub(crate) mod reset_and_slope_wheel;
 pub(crate) mod scale_zoom;
 mod solo_view;
