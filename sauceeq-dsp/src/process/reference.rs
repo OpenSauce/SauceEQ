@@ -3,7 +3,12 @@
 //! the old processor logic `bit_exact` compares the live processor with. Verbatim below the
 //! `// ---- frozen` line except this mechanical edit:
 //! - lines 41-45 (`mod solo;`, `#[cfg(test)] mod tests;`, `pub use solo::solo_listen_band;`)
-//!   read `use super::solo_listen_band;` (`solo.rs` is unchanged since).
+//!   read `use super::solo_listen_band;` (`solo.rs` changed since only in what a Brickwall
+//!   cut listens through, its own slope instead of 96 dB/oct: a listen rule, not logic).
+//!
+//! **Re-frozen once, on purpose (#22, the brickwall cut offered):** `start_fade` also zeroes
+//! the incoming set's state when either set is a brickwall cut (the two `Slope::Brickwall`
+//! lines below, the live `start_fade`'s), so the copy keeps pinning the live logic.
 //!
 //! **Designs are live:** line 48,
 //! `use crate::filter::{self, Design, MAX_SECTIONS, Sections, Unsupported};`, is 24c0fbd's own
@@ -300,6 +305,8 @@ impl Band {
         if std::mem::take(&mut self.restart)
             || self.active.topology == Topology::Off
             || sections.as_slice().len() != self.active.count()
+            || matches!(self.active.topology, Topology::On(_, Slope::Brickwall))
+            || matches!(topology, Topology::On(_, Slope::Brickwall))
         {
             self.active.state = Path::OFF.state;
         }

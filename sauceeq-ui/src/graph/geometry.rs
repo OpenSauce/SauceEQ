@@ -2,7 +2,7 @@
 //! so a dot is hit exactly where it is drawn. Pure math over [`Layout`], in its
 //! pixel-index convention (`graph/layout` module docs).
 
-use sauceeq_dsp::band::{BandParams, Shape};
+use sauceeq_dsp::band::{BandParams, Shape, Slope};
 use sauceeq_dsp::filter::Design;
 use sauceeq_dsp::filter::prototype::{self, Prototype};
 
@@ -58,7 +58,8 @@ impl Point {
 
 /// dB at which a band's node sits: bells and tilts at their gain, shelves at half gain, shapes
 /// without gain (cuts, notch, band pass, all pass) on 0 dB, except a Low/High Cut whose Q is
-/// above 1: its node rises with Q, so a vertical drag keeps it at the pointer.
+/// above 1: its node rises with Q, so a vertical drag keeps it at the pointer. A brickwall cut
+/// has no Q (its design ignores it) and stays on 0 dB at any Q.
 // /CURVE rows.2, §5] shelf nodes at half gain (B23: −3.89 dB
 // for a −7.78 dB click), cut nodes on the 0 dB line. A High Cut
 // raised to Q 1.490 by a 60 px drag has its node at the drag point; the law is the drag's
@@ -67,6 +68,7 @@ impl Point {
 pub fn node_db(band: &BandParams) -> f64 {
     match band.shape {
         Shape::LowShelf | Shape::HighShelf => band.gain_db / 2.0,
+        Shape::LowCut | Shape::HighCut if band.slope == Slope::Brickwall => 0.0,
         Shape::LowCut | Shape::HighCut => (GAINLESS_Q_DB_PER_DECADE * band.q.log10()).max(0.0),
         shape if shape.has_gain() => band.gain_db,
         _ => 0.0,
@@ -661,5 +663,27 @@ mod tests {
             ..BandParams::default_for(Shape::HighCut)
         };
         assert!((node_db(&cut) - db).abs() <= 1e-5, "{}", node_db(&cut));
+    }
+
+    // A brickwall cut's node sits on 0 dB at every Q (it has no Q); the same cut at 96 dB/oct
+    // and Q 1.490033 stands at +3.243243 dB.
+    #[test]
+    fn a_brickwall_cut_node_stays_on_0_db() {
+        for shape in [Shape::LowCut, Shape::HighCut] {
+            for q in [0.025, 0.5, 1.0, 1.490_033, 40.0] {
+                let wall = BandParams {
+                    slope: Slope::Brickwall,
+                    q,
+                    ..BandParams::default_for(shape)
+                };
+                assert_eq!(node_db(&wall), 0.0, "{shape:?} Q {q}");
+            }
+            let steep = BandParams {
+                slope: Slope::DbPerOct(96.0),
+                q: 1.490_033,
+                ..BandParams::default_for(shape)
+            };
+            assert!((node_db(&steep) - 3.243_243).abs() <= 1e-5, "{shape:?}");
+        }
     }
 }

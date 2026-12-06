@@ -307,8 +307,10 @@ impl Band {
     /// Starts a crossfade from the active set to `wanted()`, designed from
     /// `target` when it is on. The new set starts at the target with its
     /// smoothers snapped; its state is zeroed when the band was off (no
-    /// replay of old audio), the section count changed or a restart was
-    /// asked for, else kept.
+    /// replay of old audio), the section count changed, either set is a
+    /// brickwall cut (its Q-34 sections started from another filter's state
+    /// ring up to +16 dB re the signal: `tests/brickwall.rs`, C4) or a
+    /// restart was asked for, else kept.
     fn start_fade(&mut self, fs: f64, fade_len: usize) {
         let topology = self.wanted();
         let sections = match topology {
@@ -322,6 +324,8 @@ impl Band {
         if std::mem::take(&mut self.restart)
             || self.active.topology == Topology::Off
             || sections.as_slice().len() != self.active.count()
+            || matches!(self.active.topology, Topology::On(_, Slope::Brickwall))
+            || matches!(topology, Topology::On(_, Slope::Brickwall))
         {
             self.active.state = Path::OFF.state;
         }

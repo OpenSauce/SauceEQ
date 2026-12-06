@@ -2885,8 +2885,8 @@ mod tests {
     }
 
     /// `slope-menu-hover-12` opens a Low Cut's slope menu at
-    /// 18 dB/oct (row 6 of 10 current) and the menu's row rects put its pointer
-    /// ([`slope_row_12_at`]) on the "12 dB/oct" row (row 7, two rows above the last; on the
+    /// 18 dB/oct (row 7 of 11 current) and the menu's row rects put its pointer
+    /// ([`slope_row_12_at`]) on the "12 dB/oct" row (row 8, two rows above the last; on the
     /// product's slope menu since the list form); the display beneath gets no hover there
     /// (the layer takes the pointer), with no undo state.
     #[test]
@@ -2898,10 +2898,10 @@ mod tests {
         let m = Model::of(app.state(), &Regions::PRODUCT, app.menus()).expect("menu open");
         let place = m.place(s.size).expect("the panel fits");
         let at = s.state.cursor.expect("a pointer");
-        assert_eq!(place.spot(at), Spot::Row(7));
-        let interior = place.frame.row(7).dy;
+        assert_eq!(place.spot(at), Spot::Row(8));
+        let interior = place.frame.row(8).dy;
         let ys = (place.origin.y + interior.0, place.origin.y + interior.1);
-        // Row 7 of 10 lies two 21 px rows and the 6 px pad (block 4 + well 2) above the menu
+        // Row 8 of 11 lies two 21 px rows and the 6 px pad (block 4 + well 2) above the menu
         // block's last row (68 … 48 rows above it: rows from block y 6, no
         // line between them), which stands on the slope menu anchor's bottom row below the
         // band controls' top; their top is H − 157 and the anchor's bottom
@@ -2909,7 +2909,7 @@ mod tests {
         let top = crate::panel::buttons::top_row_on(s.size.height, &Regions::PRODUCT);
         let bottom = top + Regions::PRODUCT.panel_slope_menu.bottom;
         assert_eq!(ys, (bottom - 68.0, bottom - 48.0));
-        assert_eq!(m.rows[7].item, Item::Slope(Slope::DbPerOct(12.0)));
+        assert_eq!(m.rows[8].item, Item::Slope(Slope::DbPerOct(12.0)));
         let current: Vec<Item> = m
             .rows
             .iter()
@@ -2917,7 +2917,7 @@ mod tests {
             .map(|r| r.item)
             .collect();
         assert_eq!(current, [Item::Slope(Slope::DbPerOct(18.0))]);
-        assert!(m.rows[6].current);
+        assert!(m.rows[7].current);
         assert_eq!(app.state().hover, None, "the menu takes the pointer");
         assert!(!app.state().undo.can_undo());
         assert_eq!(by_id(s.id).as_ref(), Some(&s));

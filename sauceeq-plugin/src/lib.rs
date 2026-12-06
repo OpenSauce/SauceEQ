@@ -1371,6 +1371,44 @@ mod tests {
         assert_eq!(plugin.auto_gain.hold, 254 - 64);
     }
 
+    // A saved session that asked for Brickwall holds `"band_slope_<n>": {"i32": 10}` (what 0.1 –
+    // 0.3 stored; 0.2 / 0.3 read it as 96 dB/oct and never rewrote it). Loaded now — the JSON,
+    // `filter_state` (an int stays an int), the int as the host parameter's plain value — it is
+    // Brickwall on a Low Cut and on a High Cut, and 96 dB/oct on a Bell.
+    #[test]
+    fn a_saved_brickwall_loads_as_brickwall_on_a_cut_and_96_on_a_bell() {
+        use nice_plug::params::persist::deserialize_field;
+        use nice_plug::prelude::{IntParam, IntRange};
+        use sauceeq_dsp::band::Slope;
+        let json = r#"{"version": "0.3.0", "params": {
+            "band_used_1": {"bool": true}, "band_shape_1": {"i32": 2}, "band_slope_1": {"i32": 10},
+            "band_used_2": {"bool": true}, "band_shape_2": {"i32": 4}, "band_slope_2": {"i32": 10},
+            "band_used_3": {"bool": true}, "band_shape_3": {"i32": 0}, "band_slope_3": {"i32": 10}
+        }, "fields": {}}"#;
+        let mut state: PluginState = deserialize_field(json).expect("a state");
+        <SauceEq as Plugin>::filter_state(&mut state);
+        let int = |id: &str| match state.params[id] {
+            ParamValue::I32(v) => v,
+            ref other => panic!("{id}: {other:?}"),
+        };
+        let mut params = SauceEqParams::default();
+        for i in 0..3 {
+            let n = i + 1;
+            let (shape, slope) = (
+                int(&format!("band_shape_{n}")),
+                int(&format!("band_slope_{n}")),
+            );
+            assert_eq!(slope, 10, "band {n}: the stored int is kept");
+            let band = &mut params.bands[i];
+            band.shape = IntParam::new("s", shape, IntRange::Linear { min: 0, max: 9 });
+            band.slope = IntParam::new("l", slope, IntRange::Linear { min: 0, max: 10 });
+        }
+        let read = |i: usize| (params.band(i).shape, params.band(i).slope);
+        assert_eq!(read(0), (Shape::LowCut, Slope::Brickwall));
+        assert_eq!(read(1), (Shape::HighCut, Slope::Brickwall));
+        assert_eq!(read(2), (Shape::Bell, Slope::DbPerOct(96.0)));
+    }
+
     fn state(params: &[(&str, ParamValue)]) -> PluginState {
         PluginState {
             version: String::new(),

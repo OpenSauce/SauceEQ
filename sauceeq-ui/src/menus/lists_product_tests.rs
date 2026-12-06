@@ -1401,7 +1401,7 @@ mod b {
                 (
                     BandParams::default_for(Shape::LowCut),
                     items::SLOPE,
-                    Size::new(124.0, 222.0),
+                    Size::new(124.0, 243.0),
                 ),
             ] {
                 let mut shell = Shell::with(params, Mode::Dark);
@@ -1973,17 +1973,17 @@ mod b {
         }
 
         /// The slope submenu is the shape's slope list steepest first — a Bell's eight
-        /// rows `96 dB/oct` … `12 dB/oct`, a Low Cut's ten from `96 dB/oct` (no Brickwall row
-        /// until its filter exists) — the current slope checked; no marks.
+        /// rows `96 dB/oct` … `12 dB/oct`, a Low Cut's eleven from `Brickwall` — the current slope
+        /// checked; no marks.
         #[test]
         fn slope_submenu_list() {
             for (params, first, last, n) in [
                 (bell(), "96 dB/oct", "12 dB/oct", 8),
                 (
                     BandParams::default_for(Shape::LowCut),
-                    "96 dB/oct",
+                    "Brickwall",
                     "0 dB/oct",
-                    10,
+                    11,
                 ),
             ] {
                 let eq = eq_with(params);
@@ -3506,7 +3506,7 @@ mod d2 {
     }
 
     /// The slope menu 120 × (21 · rows + 12) (`--sz-mn-slope-w`; Bell's 8: 180, a cut's
-    /// 10: 222, no Brickwall row until its filter exists) at block x 219, its bottom edge at block y 4; each row the marker (row x 4 … 18,
+    /// 11: 243) at block x 219, its bottom edge at block y 4; each row the marker (row x 4 … 18,
     /// y 4 … 17) and the text from row x 24, both `--c-ink-2` at rest; the current row and the
     /// row pointed at alike — the text `--c-ink`, the marker `--b-line` — and the row pointed at
     /// gets no fill. Both modes.
@@ -3515,7 +3515,7 @@ mod d2 {
         crate::theme::load_fonts();
         for (mode, p) in MODES {
             let what = |s: &str| format!("{mode:?}: {s}");
-            for (shape, rows, height) in [(Shape::Bell, 8, 180.0), (Shape::LowCut, 10, 222.0)] {
+            for (shape, rows, height) in [(Shape::Bell, 8, 180.0), (Shape::LowCut, 11, 243.0)] {
                 let mut sh = Shell::with(BandParams::default_for(shape), mode);
                 let _ = sh.open_settled(PanelButton::Slope, Instant::now());
                 let (m, pl) = sh.menu();

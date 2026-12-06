@@ -249,9 +249,12 @@ mod tests {
                 assert_eq!(solo_region(&b), None, "{shape:?} {slope:?}");
             }
         }
+        // A Brickwall cut listens through the opposite brickwall: its half-power edge lies
+        // 0.022854 octave past f0 (the table's response, f0 the passband edge), 304.790 Hz.
         let brick = band(Shape::LowCut, Slope::Brickwall, 300.0, 0.0, 1.0);
-        let r = solo_region(&brick).expect("Brickwall listens through 96 dB/oct");
-        near(r.high_hz, 300.0, "Brickwall high");
+        let r = solo_region(&brick).expect("Brickwall listens through the opposite brickwall");
+        near(r.high_hz, 304.790_198, "Brickwall high");
+        assert_eq!(r.low_hz, None);
     }
 
     /// Every shape at every fixed slope, at the frequency and Q limits, returns without panicking:

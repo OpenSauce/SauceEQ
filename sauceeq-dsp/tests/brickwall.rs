@@ -13,7 +13,7 @@
 
 use sauceeq_dsp::band::{BandParams, Shape, Slope};
 use sauceeq_dsp::filter::{Biquad, Design, MAX_SECTIONS, brickwall, design, prototype};
-use sauceeq_dsp::process::{CHUNK, SMOOTH_TAU_S};
+use sauceeq_dsp::process::{CHUNK, EqProcessor, FADE_S, SMOOTH_TAU_S};
 use std::f64::consts::{PI, TAU};
 
 const _: () = assert!(brickwall::SECTIONS == 6 && brickwall::SECTIONS <= MAX_SECTIONS);
@@ -311,7 +311,9 @@ fn glide(from: f64, to: f64, fs: f64) -> Vec<f64> {
 }
 
 /// A rate's 512 comparison frequencies (10 Hz … 0.499·fs, log) with each one's
-/// `(cos w, sin w, cos 2w, sin 2w)`.
+/// `(cos w, sin w, cos 2w, sin 2w)`. The spacing (≈ 0.0217 oct at 44.1 kHz) is coarser than the
+/// digital transition near fd (≈ 0.009 oct at 0.48·fs): there the step is under-sampled, so a
+/// small `worst` near the top is partly a grid figure, not margin.
 struct Grid {
     fs: f64,
     f: Vec<f64>,
@@ -377,13 +379,14 @@ fn warp(f0: f64, fs: f64) -> f64 {
 }
 
 /// One glide's figures: chunks, jumps under the warp-scaled bound, jumps under the unscaled
-/// bound (C9 as the other designs run it), and the largest sub-step over its scaled bound, at
-/// which f0.
+/// bound (C9 as the other designs run it) and the lowest f0 (the chunk's higher end) where the
+/// unscaled bound counted one, and the largest sub-step over its scaled bound, at which f0.
 #[derive(Debug, Default)]
 struct Jumps {
     chunks: usize,
     jumps: usize,
     unscaled_jumps: usize,
+    unscaled_lowest: Option<f64>,
     worst: f64,
     worst_at: f64,
 }
@@ -420,7 +423,11 @@ fn jumps(shape: Shape, from: f64, to: f64, g: &Grid) -> Jumps {
                 last = cur;
             }
             out.jumps += usize::from(l > bound && most > bound);
-            out.unscaled_jumps += usize::from(most > unscaled);
+            if most > unscaled {
+                out.unscaled_jumps += 1;
+                let f0 = pair[0].max(pair[1]);
+                out.unscaled_lowest = Some(out.unscaled_lowest.map_or(f0, |f| f.min(f0)));
+            }
             if most / bound > out.worst {
                 (out.worst, out.worst_at) = (most / bound, pair[1]);
             }
@@ -431,9 +438,8 @@ fn jumps(shape: Shape, from: f64, to: f64, g: &Grid) -> Jumps {
     out
 }
 
-/// The 10 Hz → 30 kHz → 10 Hz glide at `fs`, both cuts: zero jumps under the scaled bound.
-/// `unscaled` is how many chunks the unscaled bound counts on the way up and down (all within
-/// f0 > 0.48·fs, the warp's steep end).
+/// The 10 Hz → 30 kHz → 10 Hz glide at `fs`, both cuts: zero jumps under the scaled bound, and
+/// every chunk the unscaled bound counts lies at f0 > 0.48·fs (the warp's steep end).
 fn glide_group(fs: f64) -> Vec<(Shape, Jumps, Jumps)> {
     let g = Grid::new(fs);
     [Shape::LowCut, Shape::HighCut]
@@ -446,6 +452,10 @@ fn glide_group(fs: f64) -> Vec<(Shape, Jumps, Jumps)> {
             for j in [&up, &down] {
                 assert!(j.chunks > 500, "{shape:?} @ {fs}: {j:?}");
                 assert_eq!(j.jumps, 0, "{shape:?} @ {fs}: {j:?}");
+                assert!(
+                    j.unscaled_lowest.is_none_or(|f| f > 0.48 * fs),
+                    "{shape:?} @ {fs}: {j:?}"
+                );
             }
             (shape, up, down)
         })
@@ -468,4 +478,378 @@ fn c9_glide_48k() {
 fn c9_glide_96k() {
     let r = glide_group(96_000.0);
     println!("{r:?}");
+}
+
+// The C9 glides above move fast through the mid band, where the bound is set by the analog's
+// large steps; slow glides inside one decade, 4 → 6 kHz and 15 → 25 Hz (≈ 0.01 oct per chunk
+// at the start, less after), each way, at 44.1 / 48 / 96 kHz: zero jumps and none counted
+// even by the unscaled bound.
+#[test]
+fn c9_slow_glides_in_the_mid_band_and_at_the_bottom() {
+    for fs in [44_100.0, 48_000.0, 96_000.0] {
+        let g = Grid::new(fs);
+        for shape in [Shape::LowCut, Shape::HighCut] {
+            for (from, to) in [
+                (4000.0, 6000.0),
+                (6000.0, 4000.0),
+                (15.0, 25.0),
+                (25.0, 15.0),
+            ] {
+                let j = jumps(shape, from, to, &g);
+                println!("{shape:?} {from} → {to} @ {fs}: {j:?}");
+                assert!(j.chunks > 100, "{shape:?} {from} → {to} @ {fs}: {j:?}");
+                assert_eq!(j.jumps, 0, "{shape:?} {from} → {to} @ {fs}: {j:?}");
+                assert_eq!(j.unscaled_jumps, 0, "{shape:?} {from} → {to} @ {fs}: {j:?}");
+            }
+        }
+    }
+}
+
+// ---- T2: the brickwall heard, through `EqProcessor` and the product's clamp ----
+//
+// Every test below asserts at least one heard stop-band point ≤ −89 dB
+// (`assert_brickwall_heard`): with `Shape::allows_brickwall` false the clamp turns Brickwall
+// into 96 dB/oct, which reads ≈ −24 dB there, so each of them fails.
+
+/// Samples per host block: `set_band` is called before each.
+const BLOCK: usize = 64;
+/// Seconds before anything moves (the tone faded in and every filter settled).
+const PRE_S: f64 = 1.0;
+/// The tone's fade-in, s (a half Hann).
+const TONE_FADE_S: f64 = 0.1;
+
+/// A sine of amplitude 1 at `hz`, faded in over [`TONE_FADE_S`], `len` samples.
+fn tone(hz: f64, fs: f64, len: usize) -> Vec<f32> {
+    (0..len)
+        .map(|n| {
+            let t = n as f64 / fs;
+            let fade = if t < TONE_FADE_S {
+                0.5 - 0.5 * (PI * t / TONE_FADE_S).cos()
+            } else {
+                1.0
+            };
+            (fade * (TAU * hz * t).sin()) as f32
+        })
+        .collect()
+}
+
+/// `x` through an `EqProcessor` at `fs`: `fixed` (slot, params) and slot 0 at `moving(0)` set
+/// at rest (`reset`) before the first sample; before each [`BLOCK`] slot 0 is set to
+/// `moving(t)`, t the block's start in seconds.
+fn run(
+    fs: f64,
+    x: &[f32],
+    fixed: &[(usize, BandParams)],
+    moving: impl Fn(f64) -> Option<BandParams>,
+) -> Vec<f32> {
+    let mut p = EqProcessor::new(fs, 1);
+    for &(i, b) in fixed {
+        p.set_band(i, Some(b));
+    }
+    p.set_band(0, moving(0.0));
+    p.reset();
+    let mut y = x.to_vec();
+    for (k, block) in y.chunks_mut(BLOCK).enumerate() {
+        p.set_band(0, moving((k * BLOCK) as f64 / fs));
+        p.process(&mut [block]);
+    }
+    y
+}
+
+/// The largest |sample| of `y`, dB re 1 (the tone's amplitude).
+fn peak_db(y: &[f32]) -> f64 {
+    let m = y.iter().fold(0.0f64, |m, &s| m.max(f64::from(s).abs()));
+    20.0 * m.log10()
+}
+
+/// The amplitude of `y`'s component at `hz` (a lock-in over all of `y`, whose first sample is
+/// sample `start` of the run), dB re 1.
+fn amplitude_db(y: &[f32], hz: f64, fs: f64, start: usize) -> f64 {
+    let (mut re, mut im) = (0.0, 0.0);
+    for (n, &s) in y.iter().enumerate() {
+        let w = TAU * hz * (start + n) as f64 / fs;
+        re += f64::from(s) * w.cos();
+        im += f64::from(s) * w.sin();
+    }
+    20.0 * (2.0 * f64::hypot(re, im) / y.len() as f64).log10()
+}
+
+/// The settled level of a tone at `hz` through `b` alone, dB: a lock-in over the last 0.2 s
+/// of a 0.6 s run.
+fn heard_db(fs: f64, b: BandParams, hz: f64) -> f64 {
+    let len = (0.6 * fs) as usize;
+    let y = run(fs, &tone(hz, fs, len), &[], |_| Some(b));
+    let from = len - (0.2 * fs) as usize;
+    amplitude_db(&y[from..], hz, fs, from)
+}
+
+/// Both cuts at 1 kHz are heard as the brickwall: a tone 0.25 octave into the stop band reads
+/// ≤ −89 dB (the 96 dB/oct cut: ≈ −24 dB).
+fn assert_brickwall_heard(fs: f64) {
+    let quarter = 2f64.powf(0.25);
+    for (shape, hz) in [
+        (Shape::LowCut, 1000.0 / quarter),
+        (Shape::HighCut, 1000.0 * quarter),
+    ] {
+        let db = heard_db(fs, wall(shape, 1000.0), hz);
+        assert!(db <= -89.0, "{shape:?} at {hz} Hz heard {db} dB");
+    }
+}
+
+/// Slot 0's frequency over time: `from` until [`PRE_S`], then towards `to` at `rate` oct/s
+/// (`None`: a host jump), then `to`. Returns the path and its total length in seconds (the
+/// travel plus 0.5 s held at `to`).
+fn path(from: f64, to: f64, rate: Option<f64>) -> (impl Fn(f64) -> f64, f64) {
+    let octaves = (to / from).log2();
+    let travel = rate.map_or(0.0, |r| octaves.abs() / r);
+    let f = move |t: f64| {
+        let moved = t - PRE_S;
+        if moved < 0.0 {
+            from
+        } else if moved >= travel {
+            to
+        } else {
+            from * (octaves * moved / travel).exp2()
+        }
+    };
+    (f, PRE_S + travel + 0.5)
+}
+
+/// One probe run: slot 0 a `shape` moving `from → to` at `rate` oct/s (`None`: a host jump),
+/// a tone at `tone` Hz, behind the static `probe` (slot 1) when given.
+#[derive(Clone, Copy)]
+struct Sweep {
+    shape: Shape,
+    from: f64,
+    to: f64,
+    rate: Option<f64>,
+    tone: f64,
+    probe: Option<BandParams>,
+}
+
+impl Sweep {
+    /// The output peak after [`PRE_S`], dB re the tone, with slot 0 at `slope`.
+    fn peak_db(self, fs: f64, slope: Slope) -> f64 {
+        let (f, secs) = path(self.from, self.to, self.rate);
+        let len = (secs * fs) as usize;
+        let fixed: Vec<(usize, BandParams)> = self.probe.into_iter().map(|b| (1, b)).collect();
+        let y = run(fs, &tone(self.tone, fs, len), &fixed, |t| {
+            Some(band(self.shape, slope, f(t), 1.0))
+        });
+        peak_db(&y[(PRE_S * fs) as usize..])
+    }
+}
+
+// §6 test 6: no click while the frequency moves (the approach note's §3 probe at 48 kHz): the
+// output behind a static brickwall two octaves past the tone, peak dB re the tone; and each case
+// ≤ the 96 dB/oct cut's value in the same run + 6 dB.
+#[test]
+fn no_click_when_the_frequency_moves() {
+    let fs = 48_000.0;
+    let (lc200, hc3750) = (wall(Shape::LowCut, 200.0), wall(Shape::HighCut, 3750.0));
+    let sweep = |shape, from, to, rate, tone, probe| Sweep {
+        shape,
+        from,
+        to,
+        rate,
+        tone,
+        probe: Some(probe),
+    };
+    let (hc, lc, ten) = (Shape::HighCut, Shape::LowCut, Some(10.0));
+    // (case, run, bound dB); the note measured −46.6, −47.4, −25.6, −63.7.
+    let cases = [
+        (
+            "HC 100 → 20 kHz, 10 oct/s, 50 Hz",
+            sweep(hc, 100.0, 20e3, ten, 50.0, lc200),
+            -40.0,
+        ),
+        (
+            "HC 20 kHz → 100, 10 oct/s, 50 Hz",
+            sweep(hc, 20e3, 100.0, ten, 50.0, lc200),
+            -40.0,
+        ),
+        (
+            "HC jump 20 kHz → 100, 50 Hz",
+            sweep(hc, 20e3, 100.0, None, 50.0, lc200),
+            -20.0,
+        ),
+        (
+            "LC 20 → 5 kHz, 10 oct/s, 15 kHz",
+            sweep(lc, 20.0, 5e3, ten, 15e3, hc3750),
+            -58.0,
+        ),
+    ];
+    for (case, s, bound) in cases {
+        let (bw, cut96) = (
+            s.peak_db(fs, Slope::Brickwall),
+            s.peak_db(fs, Slope::DbPerOct(96.0)),
+        );
+        println!("{case}: brickwall {bw:.1} dB, 96 dB/oct {cut96:.1} dB");
+        assert!(bw <= bound, "{case}: {bw} dB > {bound}");
+        assert!(bw <= cut96 + 6.0, "{case}: {bw} dB vs 96's {cut96}");
+    }
+    assert_brickwall_heard(fs);
+}
+
+// C4: the edge passing a tone. A High Cut 100 Hz → 20 kHz at 10 oct/s across a 1 kHz tone: the
+// output peak ≤ +3.5 dB re the tone (the review's TDF-II measure +2.9 dB: the ringing as the
+// tone leaves the stop band, inherent), and ≤ the 96 dB/oct cut's in the same run + 6 dB.
+#[test]
+fn the_edge_crossing_a_tone_rings_but_does_not_click() {
+    let fs = 48_000.0;
+    let s = Sweep {
+        shape: Shape::HighCut,
+        from: 100.0,
+        to: 20_000.0,
+        rate: Some(10.0),
+        tone: 1000.0,
+        probe: None,
+    };
+    let (bw, cut96) = (
+        s.peak_db(fs, Slope::Brickwall),
+        s.peak_db(fs, Slope::DbPerOct(96.0)),
+    );
+    println!("edge crossing: brickwall {bw:.2} dB, 96 dB/oct {cut96:.2} dB");
+    assert!(bw <= 3.5, "{bw} dB");
+    assert!(bw <= cut96 + 6.0, "{bw} dB vs 96's {cut96}");
+    assert_brickwall_heard(fs);
+}
+
+// §6 test 7: the f64 floor. A Low Cut at 10 Hz @ 96 kHz, a settled 5 Hz sine through the
+// processor: −93.58 ± 0.1 dB (f32 coefficients would read −87.90, the approach note's sim6).
+#[test]
+fn the_f64_floor_at_10_hz() {
+    let fs = 96_000.0;
+    // A 2 s fade-in keeps the onset's energy off the 10 Hz edge; 10 s settles section 6
+    // (τ = 2Q/ω ≈ 1.07 s); the lock-in runs over the last 2 s (10 cycles).
+    let len = (12.0 * fs) as usize;
+    let x: Vec<f32> = (0..len)
+        .map(|n| {
+            let t = n as f64 / fs;
+            let fade = if t < 2.0 {
+                0.5 - 0.5 * (PI * t / 2.0).cos()
+            } else {
+                1.0
+            };
+            (fade * (TAU * 5.0 * t).sin()) as f32
+        })
+        .collect();
+    let y = run(fs, &x, &[], |_| Some(wall(Shape::LowCut, 10.0)));
+    let from = len - (2.0 * fs) as usize;
+    let db = amplitude_db(&y[from..], 5.0, fs, from);
+    assert!((db - -93.58).abs() <= 0.1, "{db} dB");
+}
+
+// C7: the Low Cut passes DC at −89.97 dB (no zero at DC, unlike the Butterworth cuts;
+// accepted). A constant through a Low Cut at 1 kHz @ 48 kHz settles at −89.975 dB (the table's
+// Π(ωp/ωz)², the stop band's floor) ± 0.01 dB.
+#[test]
+fn the_low_cut_passes_dc_at_its_floor() {
+    let fs = 48_000.0;
+    let len = (0.5 * fs) as usize;
+    let y = run(fs, &vec![1.0f32; len], &[], |_| {
+        Some(wall(Shape::LowCut, 1000.0))
+    });
+    let tail = &y[len - 1000..];
+    let mean = tail.iter().map(|&s| f64::from(s)).sum::<f64>() / tail.len() as f64;
+    let db = 20.0 * mean.abs().log10();
+    assert!((db - -89.975).abs() <= 0.01, "{db} dB");
+    assert_brickwall_heard(fs);
+}
+
+// C7: a Low Cut at the top of its range (30 kHz @ 44.1 kHz, designed at fd = 21 609 Hz) passes
+// the strip fd … fs/2 at 0 dB while the drawn analog curve shows it cut (accepted: 441 Hz wide,
+// inaudible); below fd the full stop band is heard.
+#[test]
+fn the_low_cut_at_the_top_passes_the_strip_above_its_design_edge() {
+    let fs = 44_100.0;
+    let lc = wall(Shape::LowCut, 30_000.0);
+    let strip = heard_db(fs, lc, 21_900.0);
+    assert!(
+        (-PASS..=RIPPLE_DB + 1e-3).contains(&strip),
+        "heard {strip} dB"
+    );
+    let drawn = analog_db(&lc, 21_900.0);
+    assert!(drawn <= -89.0, "drawn {drawn} dB");
+    let below = heard_db(fs, lc, 18_000.0);
+    assert!(below <= -89.0, "18 kHz heard {below} dB");
+}
+
+// ---- C4: topology switches into and out of Brickwall ----
+
+/// Slot 0 at `from` with a settled tone at `hz`, switched to `to` at [`PRE_S`]: the largest
+/// |output − the output of `to` settled from the start| over the 0.1 s after the crossfade
+/// ([`FADE_S`]), and the output's peak after the switch, both dB re the tone.
+fn switch(fs: f64, from: BandParams, to: BandParams, hz: f64) -> (f64, f64) {
+    let len = ((PRE_S + 0.5) * fs) as usize;
+    let x = tone(hz, fs, len);
+    let y = run(fs, &x, &[], |t| Some(if t < PRE_S { from } else { to }));
+    let settled = run(fs, &x, &[], |_| Some(to));
+    let s = (PRE_S * fs) as usize;
+    let (a, b) = (
+        s + (FADE_S * fs) as usize,
+        s + ((FADE_S + 0.1) * fs) as usize,
+    );
+    let err: Vec<f32> = y[a..b]
+        .iter()
+        .zip(&settled[a..b])
+        .map(|(p, q)| p - q)
+        .collect();
+    (peak_db(&err), peak_db(&y[s..]))
+}
+
+// C4: a crossfade into or out of a brickwall cut starts the incoming set from rest
+// (`process/mod.rs` `start_fade`). Measured on a Low Cut at 1 kHz @ 48 kHz, the error after the
+// fade and the output peak, dB re the tone, state kept (before) | zeroed (now):
+//
+// | switch | tone | error kept | error zeroed | peak kept | peak zeroed |
+// |---|---|---|---|---|---|
+// | 72 → BW | 1050 Hz | +15.5 | −16.7 | +15.93 | +0.76 |
+// | 72 → BW | 1200 Hz | +11.8 | −26.0 | +13.70 | +0.49 |
+// | 72 → BW | 2000 Hz | −3.5 | −38.1 | +4.38 | +0.07 |
+// | LC BW → HC BW | 1050 Hz | −10.2 | −14.1 | +0.00 | −0.17 |
+// | LC BW → HC BW | 500 Hz | −25.5 | −37.9 | +0.34 | +0.09 |
+// | HC BW → LC BW | 1050 Hz | −14.6 | −16.7 | +1.02 | +0.76 |
+// | HC BW → LC BW | 950 Hz | −11.7 | −14.3 | −0.04 | −0.30 |
+//
+// 96 ↔ BW (8 → 6 sections) and Off → BW were already zeroed (−16.7 / +0.76 into BW). Kept state
+// is worse in every case: the Q-34 sections started from a Butterworth's state ring up to +16 dB.
+// Each case is pinned at its zeroed figure + 1 dB, every peak ≤ +1 dB.
+#[test]
+fn switches_into_or_out_of_brickwall_start_from_rest() {
+    let fs = 48_000.0;
+    let lc = |slope| band(Shape::LowCut, slope, 1000.0, 1.0);
+    let (bw, s72, s96) = (
+        lc(Slope::Brickwall),
+        lc(Slope::DbPerOct(72.0)),
+        lc(Slope::DbPerOct(96.0)),
+    );
+    let off = BandParams {
+        enabled: false,
+        ..bw
+    };
+    let hc_bw = wall(Shape::HighCut, 1000.0);
+    // (case, from, to, tone Hz, error zeroed dB)
+    let cases = [
+        ("72 → BW", s72, bw, 1050.0, -16.7),
+        ("72 → BW", s72, bw, 1200.0, -26.0),
+        ("72 → BW", s72, bw, 2000.0, -38.1),
+        ("BW → 72", bw, s72, 1050.0, -66.8),
+        ("BW → 72", bw, s72, 1200.0, -71.6),
+        ("96 → BW", s96, bw, 1050.0, -16.7),
+        ("BW → 96", bw, s96, 1050.0, -47.6),
+        ("Off → BW", off, bw, 1050.0, -16.7),
+        ("BW → Off", bw, off, 1050.0, f64::NEG_INFINITY),
+        ("LC BW → HC BW", bw, hc_bw, 1050.0, -14.1),
+        ("LC BW → HC BW", bw, hc_bw, 500.0, -37.9),
+        ("HC BW → LC BW", hc_bw, bw, 1050.0, -16.7),
+        ("HC BW → LC BW", hc_bw, bw, 950.0, -14.3),
+    ];
+    for (case, from, to, hz, zeroed) in cases {
+        let (err, peak) = switch(fs, from, to, hz);
+        println!("| {case} | {hz} Hz | {err:.1} | {peak:+.2} |");
+        assert!(err <= zeroed + 1.0, "{case} at {hz} Hz: error {err} dB");
+        assert!(peak <= 1.0, "{case} at {hz} Hz: peak {peak} dB");
+    }
+    assert_brickwall_heard(fs);
 }

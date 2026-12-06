@@ -1458,6 +1458,27 @@ mod tests {
         );
     }
 
+    // The host Slope's top value (10, normalised 1.0) reads as Brickwall on a Low Cut and a
+    // High Cut, and as 96 dB/oct on a Bell (the band's own clamp): a session or a lane that asked
+    // for Brickwall gets it on a cut.
+    #[test]
+    fn read_all_reads_the_top_slope_as_brickwall_on_a_cut() {
+        let mut params = SauceEqParams::default();
+        let int = IntRange::Linear { min: 0, max: 10 };
+        for (i, shape) in [(0, 2), (1, 4), (2, 0)] {
+            let band = &mut params.bands[i];
+            band.used = BoolParam::new("u", true);
+            band.shape = IntParam::new("s", shape, int);
+            band.slope = IntParam::new("l", 10, int);
+        }
+        let (be, _) = backend(params);
+        let snap = be.read_all();
+        let read = |i: usize| (snap.bands[i].params.shape, snap.bands[i].params.slope);
+        assert_eq!(read(0), (Shape::LowCut, Slope::Brickwall));
+        assert_eq!(read(1), (Shape::HighCut, Slope::Brickwall));
+        assert_eq!(read(2), (Shape::Bell, Slope::DbPerOct(96.0)));
+    }
+
     // Spec: the generation bumps on a simulated host change. A host state
     // load replaces the persisted UI map; the UI's own edits do not bump.
     #[test]

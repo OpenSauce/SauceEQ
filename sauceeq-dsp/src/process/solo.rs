@@ -2,7 +2,7 @@
 //! spectrum that band affects, its range set by the band's frequency and Q;
 //! for Low Cut and High Cut the frequencies being cut away instead of those
 //! that pass. The filter itself, past the cuts, is INFERRED.
-use crate::band::{BandParams, SLOPE_MAX, Shape, Slope};
+use crate::band::{BandParams, Shape, Slope};
 
 /// Slope of every listen filter that does not take the band's own slope.
 // INFERRED: no outside reference for the listen slope.
@@ -14,14 +14,10 @@ const LISTEN_SLOPE: Slope = Slope::DbPerOct(12.0);
 const SHELF_LISTEN_Q: f64 = 1.0;
 
 /// The band `band` is heard through while it is soloed: always enabled,
-/// gain 0 dB, brought into range by [`BandParams::clamp`]. Pure.
+/// gain 0 dB, brought into range by [`BandParams::clamp`]. Pure. A Brickwall cut is heard
+/// through the opposite brickwall cut at the same frequency (its own slope, as every cut).
 pub fn solo_listen_band(band: &BandParams) -> BandParams {
-    let cut_slope = match band.slope {
-        // INFERRED: a Brickwall cut listens through 96 dB/oct
-        // (Brickwall itself has no design yet, `filter::Unsupported`).
-        Slope::Brickwall => Slope::DbPerOct(SLOPE_MAX),
-        s => s,
-    };
+    let cut_slope = band.slope;
     let (shape, slope, q) = match band.shape {
         // Manual: "the frequencies that are being cut away".
         Shape::LowCut => (Shape::HighCut, cut_slope, band.q),
@@ -71,7 +67,7 @@ mod tests {
     }
 
     // One case per row of the table plus
-    // Brickwall → 96 dB/oct. Inputs are disabled and carry gain to show both
+    // a Brickwall cut → the opposite Brickwall cut. Inputs are disabled and carry gain to show both
     // are dropped; expected values are written out, not derived.
     #[test]
     fn listen_band_per_shape() {
@@ -86,11 +82,11 @@ mod tests {
             ),
             (
                 b(LowCut, Slope::Brickwall, 300.0, 0.0, 1.0, true),
-                b(HighCut, s(96.0), 300.0, 0.0, 1.0, true),
+                b(HighCut, Slope::Brickwall, 300.0, 0.0, 1.0, true),
             ),
             (
                 b(HighCut, Slope::Brickwall, 5000.0, 0.0, 3.0, true),
-                b(LowCut, s(96.0), 5000.0, 0.0, 3.0, true),
+                b(LowCut, Slope::Brickwall, 5000.0, 0.0, 3.0, true),
             ),
             (
                 b(Bell, s(24.0), 1000.0, 12.0, 4.0, false),

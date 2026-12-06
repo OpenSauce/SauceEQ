@@ -470,18 +470,24 @@ fn unheard_requests_leave_the_eq_output_unchanged() {
         let eq = run_all(&bands, &without_solo(&events), &x);
         same(&out, &eq, name);
     }
-    // Control: a Brickwall cut is heard (through 96 dB/oct). At 3 kHz: a
-    // 16th-order cut started from rest far below its corner holds state
-    // under the 1e-20 flush floor for its first samples, and the per-block
-    // flush (an ordinary band's too) then depends on the block split.
+    // Control: a Brickwall cut is heard, through the opposite brickwall cut (a High Cut
+    // Brickwall at the Low Cut's frequency), not through 96 dB/oct. At 3 kHz: a cut started
+    // from rest far below its corner holds state under the 1e-20 flush floor for its first
+    // samples, and the per-block flush (an ordinary band's too) then depends on the block split.
     let bw = BandParams {
         slope: Slope::Brickwall,
         ..b(LowCut, 3000.0, 0.0, 1.0, 12.0)
     };
+    assert_eq!(solo_listen_band(&bw).shape, HighCut);
+    assert_eq!(solo_listen_band(&bw).slope, Slope::Brickwall);
     let events = [(0, Ev::Solo(Some(1))), (0, Ev::Reset)];
     let out = run_all(&[(0, bell), (1, bw)], &events, &x);
     let listen = listen_from(solo_listen_band(&bw), &x, 0);
-    same(&out, &listen, "Brickwall heard through 96 dB/oct");
+    same(
+        &out,
+        &listen,
+        "Brickwall heard through the opposite brickwall",
+    );
     assert_ne!(bits(&out), bits(&x));
 }
 

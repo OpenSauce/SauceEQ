@@ -16,7 +16,7 @@ pub mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use sauceeq_dsp::band::{BandParams, MAX_BANDS, SLOPE_MAX, Slope};
+use sauceeq_dsp::band::{BandParams, MAX_BANDS};
 
 use crate::backend::params::{GAIN_SCALE_MAX, GAIN_SCALE_MIN};
 use crate::backend::{BandSlot, EqSnapshot, OutputState};
@@ -83,16 +83,12 @@ impl Preset {
     }
 
     /// Every value in its range: band parameters through [`BandParams::clamp`], the output gain
-    /// through `bar::output::clamp_gain`, Depth to its range (NaN: the default). Until the
-    /// brickwall cut is built, a cut's Brickwall becomes [`SLOPE_MAX`] dB/oct (the file format
-    /// keeps the word).
+    /// through `bar::output::clamp_gain`, Depth to its range (NaN: the default). A cut's
+    /// Brickwall stays Brickwall; on any other shape it becomes 96 dB/oct (the band's clamp).
     #[must_use]
     pub fn clamped(mut self) -> Self {
         for params in self.bands.iter_mut().flatten() {
             *params = params.clamp();
-            if params.slope == Slope::Brickwall {
-                params.slope = Slope::DbPerOct(SLOPE_MAX);
-            }
         }
         self.gain_db = if self.gain_db.is_nan() {
             OutputState::default().gain_db
