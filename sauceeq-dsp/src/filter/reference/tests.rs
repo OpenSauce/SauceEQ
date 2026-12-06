@@ -14,7 +14,7 @@
 // Tests may index and unwrap: a panic is a failed test, not an audio-path bug.
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
 
-use crate::band::Shape::{BandPass, Bell, HighCut, HighShelf, Notch, TiltShelf};
+use crate::band::Shape::{BandPass, Bell, HighCut, HighShelf, LowCut, Notch, TiltShelf};
 use crate::band::{BandParams, Shape, Slope};
 use crate::filter::{self, Design, Sections, Unsupported, prototype};
 
@@ -92,11 +92,19 @@ const EXCLUDED: &[(&str, Shape, f32)] = &[
     ("notch-law", Notch, 96.0),
 ];
 
-/// `true` when the frozen pins skip `b` (its shape and slope are on [`EXCLUDED`]).
+/// The shapes whose `Slope::Brickwall` the frozen pins skip: 24c0fbd had no design for a
+/// brickwall (`Err(Brickwall)`); the cuts' elliptic brickwall is a new design, pinned by
+/// `filter::brickwall`'s tests and `tests/brickwall.rs`. Brickwall on every other shape still
+/// fails as at 24c0fbd and stays compared.
+const EXCLUDED_BRICKWALL: &[Shape] = &[LowCut, HighCut];
+
+/// `true` when the frozen pins skip `b` (its shape and slope are on [`EXCLUDED`], or it is a
+/// brickwall on [`EXCLUDED_BRICKWALL`]).
 fn excluded(b: &BandParams) -> bool {
-    EXCLUDED
-        .iter()
-        .any(|&(_, shape, db)| b.shape == shape && b.slope == Slope::DbPerOct(db))
+    (b.slope == Slope::Brickwall && EXCLUDED_BRICKWALL.contains(&b.shape))
+        || EXCLUDED
+            .iter()
+            .any(|&(_, shape, db)| b.shape == shape && b.slope == Slope::DbPerOct(db))
 }
 
 /// The entries of `excluded` that their task has not claimed in `claims`, or that repeat.
@@ -122,6 +130,23 @@ fn unclaimed(
 fn every_excluded_pair_is_claimed_by_its_task() {
     let bad = unclaimed(EXCLUDED, CLAIMS);
     assert!(bad.is_empty(), "unclaimed or repeated exclusions: {bad:?}");
+    // The brickwall exclusion: the cuts only, which design now where 24c0fbd refused; every
+    // other shape's Brickwall still fails, live and frozen alike (Even Tilt ignores its slope).
+    for shape in Shape::ALL.into_iter().filter(|&s| s != Shape::FlatTilt) {
+        let b = BandParams {
+            shape,
+            slope: Slope::Brickwall,
+            freq_hz: 1000.0,
+            gain_db: 6.0,
+            q: 1.0,
+            enabled: true,
+        };
+        let cut = matches!(shape, LowCut | HighCut);
+        assert_eq!(excluded(&b), cut, "{shape:?}");
+        assert_eq!(filter::unsupported(&b).is_none(), cut, "{shape:?}");
+        let frozen = super::design(&b, Design::Matched, 48e3).err();
+        assert_eq!(frozen, Some(Unsupported::Brickwall), "{shape:?}");
+    }
     // Every claim names a pair that designs (a typo such as 13 dB/oct would claim nothing).
     for &(task, shape, dbs) in CLAIMS {
         for &db in dbs {

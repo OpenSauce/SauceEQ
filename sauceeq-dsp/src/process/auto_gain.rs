@@ -453,6 +453,51 @@ mod tests {
         }
     }
 
+    // A brickwall cut's Auto Gain (`filter::analog_magnitude_sq` on its analog table, through
+    // the law as `target` runs it) is finite and within 0.6 dB of the 96 dB/oct cut's at every f0,
+    // Low and High Cut, 10 Hz … 30 kHz in 1/12 oct and at 50 Hz (the brickwall review's bound and
+    // figures: High Cut 50 Hz 0.499 dB, ≤ 0.10 dB from 300 Hz to 3 kHz; the worst on this grid is
+    // 0.562 dB, High Cut 44.9 Hz).
+    #[test]
+    fn brickwall_cut_auto_gain_is_near_the_96_cut() {
+        let freq: [f64; POINTS] = std::array::from_fn(grid_hz);
+        let w: [f64; POINTS] = std::array::from_fn(|i| weight(grid_hz(i)));
+        let sum_w = weighted_sum(&w, &[1.0; POINTS]);
+        let law_db = |b: &BandParams| {
+            let mut row = [0.0; POINTS];
+            filter::analog_magnitude_sq(b, &freq, &mut row, &mut filter::Cache::new()).unwrap();
+            20.0 * law(sum_w, weighted_sum(&w, &row), 1.0).log10()
+        };
+        let mut f0s: Vec<f64> = (0..)
+            .map(|k: i32| 10.0 * (f64::from(k) / 12.0).exp2())
+            .take_while(|&f| f < 30_000.0)
+            .collect();
+        f0s.extend([50.0, 30_000.0]);
+        let (mut worst, mut mid) = (0.0f64, 0.0f64);
+        for shape in [Shape::LowCut, Shape::HighCut] {
+            for &f0 in &f0s {
+                let wall = BandParams {
+                    slope: Slope::Brickwall,
+                    ..band(shape, f0, 0.0, 96.0)
+                };
+                let (t_wall, t_96) = (law_db(&wall), law_db(&band(shape, f0, 0.0, 96.0)));
+                let d = (t_wall - t_96).abs();
+                assert!(
+                    t_wall.is_finite() && d <= 0.6,
+                    "{shape:?} {f0}: {t_wall} vs {t_96}"
+                );
+                worst = worst.max(d);
+                if (300.0..=3000.0).contains(&f0) {
+                    mid = mid.max(d);
+                }
+                if shape == Shape::HighCut && f0 == 50.0 {
+                    assert!((d - 0.499).abs() < 1e-3, "High Cut 50 Hz: {d}");
+                }
+            }
+        }
+        assert!(mid <= 0.10 && worst > 0.5, "{mid} {worst}");
+    }
+
     // C4: nothing dirty returns the cached target without evaluating.
     #[test]
     fn c4_nothing_dirty_returns_the_cached_target() {

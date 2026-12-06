@@ -8,6 +8,7 @@
 //! in-scope overlays (`tests/reference_curves.rs`). Everything is `f64`,
 //! fixed-size and allocation free.
 
+pub mod brickwall;
 mod cache;
 mod digital;
 pub mod prototype;
@@ -18,7 +19,7 @@ mod rule;
 
 use crate::band::{BandParams, Shape};
 pub(crate) use cache::Cache;
-use prototype::Analog;
+use prototype::{Analog, Kind};
 
 /// Analog → digital mapping of each section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -147,7 +148,8 @@ impl Sections {
 /// Why a band has no design yet (each goes to the task named).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unsupported {
-    /// Brickwall cuts.
+    /// A Brickwall slope on a shape other than Low / High Cut (the brickwall is a cut only:
+    /// [`brickwall`]).
     Brickwall,
     /// A slope that is not a multiple of 6 dB/oct or above 96, a Bell slope
     /// below 12, or a Notch / Band Pass slope that is an odd multiple of 6
@@ -297,6 +299,10 @@ pub fn unsupported(band: &BandParams) -> Option<Unsupported> {
 }
 
 fn digitise(a: &Analog, design: Design, rate: &digital::Rate, trig: &mut digital::Trig) -> Biquad {
+    if a.kind == Kind::Brickwall {
+        // The same bilinear map under both designs (not the shared 0.45·fs prewarp clamp).
+        return brickwall::digitise(a, trig.brickwall_k(rate));
+    }
     match design {
         Design::Bilinear => digital::bilinear(a, rate.f0, rate.fs),
         Design::Matched => digital::matched(a, rate, trig),
@@ -403,12 +409,22 @@ mod tests {
             design(&b, Design::Matched, 48e3),
             Err(Unsupported::Slope(42.0))
         );
-        b.shape = Shape::LowCut;
+        // Brickwall designs on the cuts only (Even Tilt has no slope: it ignores it).
         b.slope = Slope::Brickwall;
-        assert_eq!(
-            design(&b, Design::Matched, 48e3),
-            Err(Unsupported::Brickwall)
-        );
+        for shape in Shape::ALL {
+            b.shape = shape;
+            let cut = matches!(shape, Shape::LowCut | Shape::HighCut);
+            for d in Design::ALL {
+                match design(&b, d, 48e3) {
+                    Ok(s) if cut => assert_eq!(s.as_slice().len(), brickwall::SECTIONS),
+                    Ok(_) if shape == Shape::FlatTilt => {}
+                    Err(Unsupported::Brickwall) if !cut => {}
+                    other => panic!("{shape:?} {d:?}: {other:?}"),
+                }
+            }
+            assert_eq!(unsupported(&b).is_none(), cut || shape == Shape::FlatTilt);
+        }
+        b.shape = Shape::LowCut;
         b.slope = Slope::DbPerOct(30.5);
         assert_eq!(
             design(&b, Design::Matched, 48e3),

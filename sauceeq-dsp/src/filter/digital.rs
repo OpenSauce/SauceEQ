@@ -112,11 +112,20 @@ impl Rate {
 pub struct Trig {
     /// `(w.to_bits(), w.sin_cos(), (2.0 * w).sin_cos())`.
     last: Option<(u64, SinCos, SinCos)>,
+    /// The call's brickwall bilinear constant (`brickwall::prewarp`), once per design call.
+    brickwall_k: Option<f64>,
 }
 
 type SinCos = (f64, f64);
 
 impl Trig {
+    /// `brickwall::prewarp(rate.f0, rate.fs)`, computed at the call's first brickwall section.
+    pub(super) fn brickwall_k(&mut self, rate: &Rate) -> f64 {
+        *self
+            .brickwall_k
+            .get_or_insert_with(|| super::brickwall::prewarp(rate.f0, rate.fs))
+    }
+
     /// `v.magnitude_sq(w)`: its expressions, in its order, on the sines and cosines of `w` and
     /// `2.0 * w` (reused when `w` has the bits of the last call).
     fn magnitude_sq(&mut self, v: &Biquad, w: f64) -> f64 {
@@ -187,6 +196,9 @@ pub fn matched(a: &Analog, rate: &Rate, trig: &mut Trig) -> Biquad {
         // The 12 dB/oct rule, with its own handover to the fallback.
         Kind::Bell => return bell(a, f0, fs),
         Kind::BandPass => return band_pass(a, f0, fs),
+        // Exactly elliptic for every f0 (its own prewarp clamp; `filter::digitise` routes it
+        // before both designs).
+        Kind::Brickwall => return super::brickwall::digitise(a, trig.brickwall_k(rate)),
         Kind::Matched | Kind::Notch => {}
     }
     let high_pass = a.num == [1.0, 0.0, 0.0];

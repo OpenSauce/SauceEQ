@@ -54,6 +54,9 @@ pub enum Kind {
     /// with an exact zero at DC (`digital::band_pass`). Steeper
     /// Band Passes keep `Matched`.
     BandPass,
+    /// A brickwall cut's sections: bilinear prewarped at f0 clamped to
+    /// `brickwall::F_DESIGN_MAX`·fs under either design (`filter::digitise`).
+    Brickwall,
 }
 
 /// Analog section, coefficients `[s², s, 1]` with `s` normalised to f0.
@@ -227,6 +230,10 @@ pub fn slope_order(band: &BandParams) -> Result<usize, Unsupported> {
     }
     let n = match band.slope {
         Slope::DbPerOct(s) => order_for_slope(s).ok_or_else(slope_err)?,
+        // The elliptic brickwall, a cut only (`super::brickwall`).
+        Slope::Brickwall if matches!(band.shape, Shape::LowCut | Shape::HighCut) => {
+            return Ok(super::brickwall::ORDER);
+        }
         Slope::Brickwall => return Err(slope_err()),
     };
     match band.shape {
@@ -292,6 +299,13 @@ pub(super) fn sections_cached(
         }
         Shape::LowCut | Shape::HighCut => {
             let high = band.shape == Shape::LowCut;
+            if band.slope == Slope::Brickwall {
+                // Its fixed table, before `n` (12) could reach the Butterworth loop.
+                super::brickwall::sections(high)
+                    .into_iter()
+                    .for_each(|a| p.push(a));
+                return Ok(p);
+            }
             for k in 0..n / 2 {
                 // Fitted on curve-lc-80-24-q{0.5,2,5}: Q
                 // scales the highest-Q stage only; ≤ 0.0012 dB; other orders
