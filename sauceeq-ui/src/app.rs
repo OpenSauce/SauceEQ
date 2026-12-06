@@ -581,6 +581,9 @@ pub enum Message {
     /// The typed-entry layer (`crate::entry::layer`): the open field's text, its Enter, Escape,
     /// Tab and click-away.
     Entry(entry::Event),
+    /// The typed-entry layer hosting an output gain or Depth field (`crate::entry::output`):
+    /// its text, Enter, Escape, Tab and click-away.
+    OutputEntry(entry::output::Event),
     /// A click on the top bar's light / dark button (`bar`): the window's colour mode becomes the
     /// other one, through [`SauceApp::set_mode`] alone.
     /// It carries no mode: the click flips whatever the app shows.
@@ -1345,6 +1348,9 @@ pub struct SauceApp {
     box_edit: param_display::edit::Edit,
     /// The open typed-entry field.
     entry: Option<entry::Open>,
+    /// The open output gain or Depth field (`entry::output`; never open beside [`Self::entry`] or
+    /// the save field: opening it closes a value field, and an open field takes every press).
+    output_entry: Option<entry::output::Open>,
     /// The open preset save field (never open beside [`Self::entry`]: opening it closes that
     /// field, and while it is open its layer takes every press, so no value field opens).
     save_field: Option<entry::save::Open>,
@@ -1544,6 +1550,7 @@ impl SauceApp {
             solo: None,
             box_edit: param_display::edit::Edit::default(),
             entry: None,
+            output_entry: None,
             save_field: None,
             save_field_job: None,
             undo: UndoGate::default(),
@@ -2314,6 +2321,7 @@ impl SauceApp {
                     .apply(Owner::OneShot, &actions, &mut self.state, backend);
             }
             Message::Entry(event) => self.on_entry(event),
+            Message::OutputEntry(event) => self.on_output_entry(event),
             // The mode and nothing else: no backend call, no undo state,
             // no overlay closed — set_mode is the one point that changes the mode.
             Message::FlipMode => self.set_mode(match self.mode() {
@@ -2374,6 +2382,14 @@ impl SauceApp {
         let stale = |o: &entry::Open| entry::stale(&self.state, o, self.window, self.regions);
         if self.entry.as_ref().is_some_and(stale) {
             self.entry = None;
+        }
+        // An output field closes untouched once it has no place, or its drawer is no longer open.
+        if self
+            .output_entry
+            .as_ref()
+            .is_some_and(|o| self.output_entry_stale(o))
+        {
+            self.output_entry = None;
         }
         // The save field closes untouched where the layout has no preset name to put it on.
         if entry::save::rect(self.regions, self.window).is_none() {
@@ -2665,6 +2681,7 @@ impl SauceApp {
         self.context.close();
         self.menus.close();
         self.entry = None;
+        self.output_entry = None;
         self.save_field = None;
         self.delete_confirm = None;
         self.end_open_presses();
@@ -2870,6 +2887,7 @@ impl SauceApp {
             || self.menus.kind().is_some()
             || self.context.is_open()
             || self.entry.is_some()
+            || self.output_entry.is_some()
             || self.save_field.is_some()
             || self.about.is_some()
             || self.delete_confirm.is_some()
@@ -3361,9 +3379,10 @@ impl SauceApp {
         );
         // The typed-entry layer above every other one (`crate::entry::layer`): the save field
         // while it is open (no value field is then), else a value field or nothing.
-        let entry = match &self.save_field {
-            Some(open) => entry::save::view(regions, open),
-            None => entry::layer::view(&self.state, regions, self.entry.as_ref()),
+        let entry = match (&self.save_field, &self.output_entry) {
+            (Some(open), _) => entry::save::view(regions, open),
+            (None, Some(open)) => entry::output::view(regions, open),
+            (None, None) => entry::layer::view(&self.state, regions, self.entry.as_ref()),
         };
         // The hover panels above the bars, below the lists, menus and the entry field.
         let hover = crate::hoverpanel::layer::view(
@@ -3610,6 +3629,7 @@ impl SauceApp {
             // The layers that consume a press outside them.
             covered: self.menus.open().is_some()
                 || self.entry.is_some()
+                || self.output_entry.is_some()
                 || self.save_field.is_some()
                 || self.delete_confirm.is_some(),
             // `Save as`'s field and the button's only: `Save` at rest beside Rename's (E-3).
@@ -4261,6 +4281,13 @@ impl SauceApp {
     fn on_bar_output(&mut self, event: crate::bar::OutputEvent) {
         use crate::backend::OutputParam;
         use crate::bar::output::Step;
+        if let crate::bar::OutputEvent::Field(dragged) = event {
+            let field = match dragged {
+                crate::bar::output::Dragged::Gain => entry::output::OutputField::Gain,
+                crate::bar::output::Dragged::Depth => entry::output::OutputField::Depth,
+            };
+            return self.open_output_entry_from_bar(field, std::time::Instant::now());
+        }
         let backend = self.backend.as_ref();
         let Some((dragged, step)) = event.drag() else {
             // `OutputEvent::ToggleBypass`, the one event that is no drag.

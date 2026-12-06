@@ -50,6 +50,7 @@ pub(crate) mod hoverpanel;
 mod key_layout;
 mod menu_look;
 mod modifiers_focus;
+mod output_entry;
 mod output_panel;
 mod panel_look;
 mod panel_routing;

@@ -352,7 +352,17 @@ fn a_lost_control_release_is_ended_by_the_next_press() {
     pure.to(pure.on(Control::Depth));
     pure.press(LEFT);
     let drawer = panel_rect(Which::Output, &Regions::PRODUCT, REFERENCE_SIZE);
-    pure.to(Point::new(drawer.x + 100.0, drawer.y + 30.0));
+    // Under the gain number's press area (its typed field, `Regions::output_fields`).
+    let number = (Regions::PRODUCT.output_fields.drawer_gain).expect("the gain field's place");
+    let p = Point::new(drawer.x + 100.0, drawer.y + number.y + number.height + 2.0);
+    let none = crate::hoverpanel::controls::control_at(
+        Which::Output,
+        &Regions::PRODUCT,
+        REFERENCE_SIZE,
+        p,
+    );
+    assert_eq!(none, None, "off every control");
+    pure.to(p);
     let off = pure.press(LEFT);
     let cancel = Some(Input::Cancel {
         control: Control::Depth,

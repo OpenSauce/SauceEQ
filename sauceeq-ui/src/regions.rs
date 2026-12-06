@@ -155,6 +155,8 @@ pub struct Regions {
     pub panel_slope_menu: MenuAnchor,
     /// The typed-entry field on the band panel.
     pub panel_field: FieldPlace,
+    /// The output gain's and Depth's typed fields.
+    pub output_fields: OutputFields,
     /// The parameter box's interior, layer, slope menu and hold.
     pub hover_box: HoverBox,
     /// Every menu's and list's sizes and places.
@@ -589,6 +591,18 @@ pub struct FieldPlace {
     pub slope_rect: Option<Rectangle>,
 }
 
+/// Where the output gain's and Depth's typed fields open in the output drawer
+/// ([`Regions::output_fields`]): each the field's rectangle, drawer-local, which is also where a
+/// double-click opens it (the number it edits lies under it). `None`: the layout gives that
+/// field no place, so it never opens (from the drawer or from the bar).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutputFields {
+    /// The gain field.
+    pub drawer_gain: Option<Rectangle>,
+    /// The Depth field.
+    pub drawer_depth: Option<Rectangle>,
+}
+
 /// Where a layout's analyzer and output panels hang ([`Regions::panels`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PanelPlace {
@@ -800,6 +814,24 @@ impl Regions {
                 y: panel_constants::WELL_SLOPE[1],
                 width: panel_constants::WELL_SLOPE[2],
                 height: panel_constants::WELL_SLOPE[3],
+            }),
+        },
+        // The output fields: the gain field at 60, 27, 68 × 21 (the drawers' design: its
+        // typed field over the knob's value line); the Depth field at 65, 64, 68 × 17 over the
+        // Depth value, clear of the slider (the user's call). The bar has no field: its
+        // numbers open the drawer's.
+        output_fields: OutputFields {
+            drawer_gain: Some(Rectangle {
+                x: drawer::GAIN_FIELD_AREA.0,
+                y: drawer::GAIN_FIELD_AREA.1,
+                width: drawer::GAIN_FIELD_AREA.2,
+                height: drawer::GAIN_FIELD_AREA.3,
+            }),
+            drawer_depth: Some(Rectangle {
+                x: drawer::DEPTH_FIELD_AREA.0,
+                y: drawer::DEPTH_FIELD_AREA.1,
+                width: drawer::DEPTH_FIELD_AREA.2,
+                height: drawer::DEPTH_FIELD_AREA.3,
             }),
         },
         // The parameter box: the product's three rows, over the band controls (b2:

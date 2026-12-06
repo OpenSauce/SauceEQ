@@ -42,7 +42,7 @@ pub const DOUBLE_CLICK_MAX_PX: f32 = 1.0;
 const _: () = assert!(DOUBLE_CLICK_MAX_PX >= 1.0 && DOUBLE_CLICK_MAX_PX < 2.0);
 
 /// One press: which button, where (any frame fixed between presses), when.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Press {
     button: mouse::Button,
     at: Point,
@@ -63,7 +63,7 @@ impl Press {
 }
 
 /// The press a next press may pair with: the last press that did not itself pair, if any.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Pairing {
     first: Option<Press>,
 }

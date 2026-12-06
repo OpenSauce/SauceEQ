@@ -84,3 +84,15 @@ pub const PHASE_INVERT_AREA: (f32, f32, f32, f32) = (8.0, 116.0, 121.0, 26.0);
 pub const AUTO_GAIN_AREA: (f32, f32, f32, f32) = (8.0, 147.0, 66.0, 26.0);
 /// Metering.
 pub const METER_AREA: (f32, f32, f32, f32) = (79.0, 147.0, 50.0, 26.0);
+/// The output gain's typed field (the drawers' design: its typed field at 60, 27, 68 × 21), over the
+/// knob's value line; `Regions::PRODUCT.output_fields` places it, and a double-click on it opens
+/// it.
+pub const GAIN_FIELD_AREA: (f32, f32, f32, f32) = (60.0, 27.0, 68.0, 21.0);
+const _: () = assert!(GAIN_FIELD_AREA.0 == 60.0 && GAIN_FIELD_AREA.1 == 27.0);
+const _: () = assert!(GAIN_FIELD_AREA.2 == 68.0 && GAIN_FIELD_AREA.3 == 21.0);
+/// Depth's typed field over its value (x 65 … 133, y 64 … 81: the user's call), ending above
+/// the slider's well (row 82); a double-click on it opens it.
+pub const DEPTH_FIELD_AREA: (f32, f32, f32, f32) = (65.0, 64.0, 68.0, 17.0);
+const _: () = assert!(DEPTH_FIELD_AREA.0 == 65.0 && DEPTH_FIELD_AREA.1 == 64.0);
+const _: () = assert!(DEPTH_FIELD_AREA.2 == 68.0 && DEPTH_FIELD_AREA.3 == 17.0);
+const _: () = assert!(DEPTH_FIELD_AREA.1 + DEPTH_FIELD_AREA.3 <= DEPTH_AREA.1);

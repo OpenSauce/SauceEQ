@@ -10,7 +10,7 @@ use iced::keyboard::{self, Modifiers};
 use iced::{Event, Point};
 
 use super::hoverpanel::{Clock, alpha, click};
-use super::{Rig, bar_point};
+use super::{Rig, bar_point, past_double_click_window};
 use crate::app::Message;
 use crate::backend::{Call, EqSnapshot, OutputParam, ParamId, ParamValue};
 use crate::bar::OutputEvent;
@@ -172,6 +172,8 @@ fn a_click_on_100_still_toggles_the_panel() {
     rig.press();
     rig.release();
     assert!(rig.app.hover.panels().sticky(Which::Output), "opened");
+    // A separate press, not the second of a double-click (which opens Depth's field).
+    past_double_click_window();
     // A press moved under the threshold (2 px) and released is still the click.
     rig.press();
     rig.move_to(x, y - 2.0);
@@ -267,6 +269,9 @@ fn rig_drawer() -> Rig {
     clock.to(&mut rig, 20);
     assert_eq!(alpha(&rig, Which::Output), Some(1.0), "the drawer open");
     rig.mock.clear_calls();
+    // The next press on "100%" is a fresh one, not the second of a double-click (which opens
+    // Depth's field).
+    past_double_click_window();
     rig
 }
 
