@@ -18,6 +18,7 @@
 //! beneath.
 
 use std::cell::Cell;
+use std::time::Instant;
 
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::layout::{self, Layout};
@@ -725,6 +726,8 @@ pub(crate) struct State {
     buttons: Buttons,
     /// Shift held (the slope-text wheel's `fine`), from the modifier events.
     shift: bool,
+    /// When the panel saw its first slope-text notch: the clock of the notches' `t_ms`.
+    epoch: Option<Instant>,
     /// The hump's border centreline polygon centred on x 0.5, the window height and the
     /// outline it is for (the reference layout's body, [`PanelBody::Hump`]).
     outline: Option<(f32, PanelOutline, Vec<Point>)>,
@@ -739,6 +742,13 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Whole milliseconds (truncated) from the panel's first slope-text notch to `now`: a notch's
+    /// `t_ms` (the undo gate joins notches up to 525 ms apart).
+    fn wheel_ms(&mut self, now: Instant) -> u64 {
+        let since = now.saturating_duration_since(*self.epoch.get_or_insert(now));
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// Whether `p` is inside the hump `outline` centred on `c` in a window `h` tall.
     pub(crate) fn hit_hump(&mut self, h: f32, outline: PanelOutline, c: f32, p: Point) -> bool {
         let (_, _, polygon) = self
@@ -876,8 +886,12 @@ impl Widget<Message, Theme, Renderer> for Panel {
                     shell.request_redraw();
                 }
                 if let Some(notches) = notches {
-                    let fine = state.shift;
-                    shell.publish(Message::PanelSlopeWheel { notches, fine });
+                    let (fine, t_ms) = (state.shift, state.wheel_ms(Instant::now()));
+                    shell.publish(Message::PanelSlopeWheel {
+                        notches,
+                        fine,
+                        t_ms,
+                    });
                 }
                 route
             }

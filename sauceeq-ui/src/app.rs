@@ -58,7 +58,9 @@ use crate::model::undo::{Change, SavePin, UndoEntry, UndoStack, WheelSource};
 use crate::model::{EqState, apply_snapshot_through, slots_equal};
 use crate::panel;
 use crate::param_display;
-use crate::preset::{self, Preset, PresetError, STORED_FREQ_Q_REL, STORED_GAIN_ABS};
+use crate::preset::{
+    self, Preset, PresetError, STORED_FREQ_Q_REL, STORED_GAIN_ABS, stored_slope_same,
+};
 use crate::regions::Regions;
 
 /// Spike-only measurement switch: `SAUCEEQ_SPIKE_FILLS=selected` fills only the
@@ -516,9 +518,9 @@ pub enum Message {
     /// A press of such a button ended off it (released elsewhere, the pointer left the window, a
     /// new press elsewhere): its change is taken back with no undo state.
     PanelCancel { button: panel::PanelButton },
-    /// A wheel turn on the panel's slope text: its notches (up positive) and Shift
-    /// (`panel::widget::slope_wheel`).
-    PanelSlopeWheel { notches: f32, fine: bool },
+    /// A wheel turn on the panel's slope text: its notches (up positive), Shift
+    /// (`panel::widget::slope_wheel`) and its time, whole ms on the panel's own clock.
+    PanelSlopeWheel { notches: f32, fine: bool, t_ms: u64 },
     /// The open menu's layer: a row chosen or a press outside (`crate::menus`).
     Menu(menus::Event),
     /// The window was resized to this logical size (the editor persists it;
@@ -645,7 +647,8 @@ struct UndoGate {
 }
 
 /// A wheel event the gate carries out ([`UndoGate::apply_from`]): its wheel and its time, whole ms
-/// on that wheel's clock (the display's `t_ms`, the box's `Event::Wheel::t_ms`).
+/// on that wheel's clock (the display's `t_ms`, the box's `Event::Wheel::t_ms`, the panel's
+/// `Message::PanelSlopeWheel::t_ms`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Notch {
     source: WheelSource,
@@ -1149,7 +1152,8 @@ fn left_switch_seen(live: &EqSnapshot, left: &EqSnapshot, entered: &EqSnapshot) 
 
 /// Whether `a` and `b` hold the same value of the host parameter `p` as [`slots_equal`] compares
 /// it: a band's frequency and Q within [`STORED_FREQ_Q_REL`] (relative), its gain, the output
-/// gain and Depth within [`STORED_GAIN_ABS`], everything else exactly; a band unused in both
+/// gain and Depth within [`STORED_GAIN_ABS`], its slope by [`stored_slope_same`], everything else
+/// exactly; a band unused in both
 /// compares only on being unused (so every one of its parameters but `Used` is the same). Two
 /// slots are [`slots_equal`] in their host parameters exactly when this holds for every one (a
 /// test pins the agreement).
@@ -1170,6 +1174,10 @@ fn host_value_same(p: ParamId, a: &EqSnapshot, b: &EqSnapshot) -> bool {
         ParamId::Band(_, BandParam::Freq | BandParam::Q) => within(&rel),
         ParamId::Band(_, BandParam::Gain)
         | ParamId::Output(OutputParam::Gain | OutputParam::GainScale) => within(&abs),
+        ParamId::Band(_, BandParam::Slope) => match (a.get(p), b.get(p)) {
+            (ParamValue::Slope(x), ParamValue::Slope(y)) => stored_slope_same(x, y),
+            (x, y) => x == y,
+        },
         _ => a.get(p) == b.get(p),
     }
 }
@@ -2139,18 +2147,24 @@ impl SauceApp {
                     self.cancel_bypass(false);
                 }
             }
-            // One gesture per wheel event, so one undo state. Not grouped as the
-            // box's and the dot's notches are: it passes no
-            // wheel source, so it ends their burst and never joins one.
-            Message::PanelSlopeWheel { notches, fine } => {
+            // One host gesture per wheel event; its notches up to 525 ms apart on the same
+            // slopes are one undo state, on the panel's own clock (as the box's and the dot's).
+            Message::PanelSlopeWheel {
+                notches,
+                fine,
+                t_ms,
+            } => {
                 // Any slope menu open, the panel's own or the one the parameter box opened, keeps
                 // the slope: the wheel does nothing then, and the same with either (as
                 // `slope_wheel`'s rule).
                 let menu = self.menus.kind();
                 let actions = panel::widget::slope_wheel(&self.state, menu, notches, fine);
-                let backend = self.backend.as_ref();
-                self.undo
-                    .apply(Owner::OneShot, &actions, &mut self.state, backend);
+                let notch = Some(Notch {
+                    source: WheelSource::Panel,
+                    t_ms,
+                });
+                let (eq, backend) = (&mut self.state, self.backend.as_ref());
+                (self.undo).apply_from(Owner::OneShot, notch, &actions, eq, backend);
             }
             // A chosen row is one gesture, so one undo state (none for the current row).
             // The slope menu's drag is one gesture of its own owner across its messages.

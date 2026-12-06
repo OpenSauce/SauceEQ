@@ -186,8 +186,8 @@ impl UndoEntry {
 }
 
 /// The wheel a notch came from: the display's (a dot, a
-/// band's curve) or the parameter box's (a value). Each has its own clock, so a notch of one
-/// never joins the other's [`WheelGroup`].
+/// band's curve), the parameter box's (a value) or the panel's (its slope text). Each has its own
+/// clock, so a notch of one never joins another's [`WheelGroup`].
 // A notch on the box after one on the dot (or the other way round) is never the same target,
 // even on the same parameter; the display's notches on a dot and on its band's curve are one
 // source.
@@ -197,6 +197,8 @@ pub enum WheelSource {
     Display,
     /// The parameter box's wheel on a value (`param_display::edit::wheel`), on its own clock.
     Box,
+    /// The panel's wheel on its slope text (`panel::widget::slope_wheel`), on its own clock.
+    Panel,
 }
 
 /// A burst of wheel notches on one target whose undo state is the newest one: a

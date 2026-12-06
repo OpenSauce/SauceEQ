@@ -12,7 +12,7 @@
 //!   ([`slots_equal`]).
 
 use crate::backend::{AbSlots, BandSlot, EqSnapshot, OutputState, ParamId, ParamValue};
-use crate::preset::{STORED_FREQ_Q_REL, STORED_GAIN_ABS};
+use crate::preset::{STORED_FREQ_Q_REL, STORED_GAIN_ABS, stored_slope_same};
 
 use super::EqState;
 use super::undo::SlotSwitch;
@@ -110,8 +110,9 @@ impl EqState {
 }
 
 /// Whether two slots hold the same state: every slot member except band Solo. A used band
-/// compares as `Preset::is_in` does — shape, slope and the on switch exactly, frequency and Q
-/// within [`STORED_FREQ_Q_REL`] (relative), gain within [`STORED_GAIN_ABS`] — so a slot read back
+/// compares as `Preset::is_in` does — shape and the on switch exactly, the slope by
+/// [`stored_slope_same`], frequency and Q within [`STORED_FREQ_Q_REL`] (relative), gain within
+/// [`STORED_GAIN_ABS`] — so a slot read back
 /// through the host's f32 storage still equals the one written; an unused band slot compares only
 /// on being unused. Output gain and Depth compare within [`STORED_GAIN_ABS`]; everything
 /// else (the output switches, the analyzer, the display range, the piano display) exactly.
@@ -146,7 +147,8 @@ pub fn slots_equal(a: &EqSnapshot, b: &EqSnapshot) -> bool {
                 enabled,
             } = *params;
             let p = &y.params;
-            (shape, slope, enabled) == (p.shape, p.slope, p.enabled)
+            (shape, enabled) == (p.shape, p.enabled)
+                && stored_slope_same(slope, p.slope)
                 && rel(freq_hz, p.freq_hz)
                 && rel(q, p.q)
                 && abs(gain_db, p.gain_db)

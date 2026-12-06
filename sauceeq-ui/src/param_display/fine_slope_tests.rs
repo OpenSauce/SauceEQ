@@ -254,9 +254,9 @@ fn row_21_shift_wheel_on_the_box_slope_value() {
     mock.assert_bracketed();
 }
 
-/// The undo rule through the app (`OpenNotch::joins`): the dot's and the box's Shift notches on
-/// one slope up to 525 ms apart are one undo state, farther apart one each; the panel's
-/// slope-text notches are one state each (a one-shot, as its plain wheel).
+/// The undo rule through the app (`OpenNotch::joins`): the dot's, the box's and the panel slope
+/// text's Shift notches on one slope up to 525 ms apart are one undo state, farther apart one
+/// each.
 #[test]
 fn row_21_shift_wheel_undo_rule() {
     let mut eq = EqState::default();
@@ -305,14 +305,106 @@ fn row_21_shift_wheel_undo_rule() {
     app.update(Message::Undo);
     assert_eq!((slope(&app), depth(&app)), (db(12.0), 0));
 
-    // The panel's slope text: one state per notch.
-    for _ in 0..3 {
+    // The panel's slope text, on its own clock: 525 ms joins, 526 ms does not.
+    for t_ms in [20_000, 20_525, 21_051] {
         let (notches, fine) = (1.0, true);
-        app.update(Message::PanelSlopeWheel { notches, fine });
+        app.update(Message::PanelSlopeWheel {
+            notches,
+            fine,
+            t_ms,
+        });
     }
-    assert_eq!((slope(&app), depth(&app)), (db(12.9), 3), "panel");
+    assert_eq!((slope(&app), depth(&app)), (db(12.9), 2), "panel");
     app.update(Message::Undo);
     assert_eq!(slope(&app), db(12.6));
+    app.update(Message::Undo);
+    assert_eq!(
+        (slope(&app), depth(&app)),
+        (db(12.0), 0),
+        "one Undo for the burst"
+    );
+    mock.assert_bracketed();
+}
+
+/// The panel's slope text through the app (#41): 20 Shift notches each within the 525 ms window
+/// of the last are one undo state — one Undo takes the slope from 18 back to 12 — while each is
+/// still its own host gesture (begin / set / end on the slope, 20 times); a pause longer than
+/// the window starts a second state, and a notch of another wheel (the box's) never joins.
+#[test]
+fn row_41_panel_slope_wheel_groups_its_undo() {
+    let mut eq = EqState::default();
+    eq.snapshot.display_range = DisplayRange::Db30;
+    let b = eq
+        .create_band(band(Shape::LowCut, db(12.0)))
+        .expect("a band");
+    let mock = MockBackend::new(eq.snapshot.clone());
+    let mut app = SauceApp::with_regions(Arc::new(mock.clone()), &Regions::PRODUCT);
+    app.state_mut().select_only(b);
+    let id = ParamId::Band(b, BandParam::Slope);
+    let slope = |app: &SauceApp| app.state().snapshot.band(b).params.slope;
+    let depth = |app: &SauceApp| app.state().undo.past.len();
+    let panel = |app: &mut SauceApp, t_ms: u64| {
+        let (notches, fine) = (1.0, true);
+        app.update(Message::PanelSlopeWheel {
+            notches,
+            fine,
+            t_ms,
+        });
+    };
+
+    // 20 fine notches, 100 ms apart (and the last two 525 ms): one state, 20 host gestures.
+    mock.clear_calls();
+    let times: Vec<u64> = (0..19).map(|i| 5_000 + 100 * i).chain([7_325]).collect();
+    for &t_ms in &times {
+        panel(&mut app, t_ms);
+    }
+    assert_eq!(
+        (slope(&app), depth(&app)),
+        (db(18.0), 1),
+        "20 notches, one state"
+    );
+    let begins = mock
+        .calls()
+        .iter()
+        .filter(|c| **c == Call::Begin(id))
+        .count();
+    let ends = mock.calls().iter().filter(|c| **c == Call::End(id)).count();
+    assert_eq!((begins, ends), (20, 20), "one host gesture per notch");
+    app.update(Message::Undo);
+    assert_eq!((slope(&app), depth(&app)), (db(12.0), 0), "one Undo");
+    app.update(Message::Redo);
+    assert_eq!(slope(&app), db(18.0), "one Redo");
+    app.update(Message::Undo);
+
+    // A pause of 600 ms (> 525) between the 10th and the 11th notch: two states.
+    let times: Vec<u64> = (0..10)
+        .map(|i| 9_000 + 100 * i)
+        .chain((0..10).map(|i| 10_500 + 100 * i))
+        .collect();
+    for &t_ms in &times {
+        panel(&mut app, t_ms);
+    }
+    assert_eq!(
+        (slope(&app), depth(&app)),
+        (db(18.0), 2),
+        "a pause: two states"
+    );
+    app.update(Message::Undo);
+    assert_eq!(slope(&app), db(15.0));
+    app.update(Message::Undo);
+    assert_eq!((slope(&app), depth(&app)), (db(12.0), 0));
+
+    // The box's notch 100 ms after the panel's is another wheel: a state of its own.
+    panel(&mut app, 20_000);
+    let event = BoxEvent::Wheel {
+        band: b,
+        field: Field::Slope,
+        notches: 1.0,
+        fine: true,
+        t_ms: 20_100,
+    };
+    app.update(Message::ParamDisplay(event));
+    assert_eq!((slope(&app), depth(&app)), (db(12.6), 2), "another wheel");
     mock.assert_bracketed();
 }
 

@@ -514,6 +514,53 @@ fn copy_is_lit_when_the_flag_is_on_or_the_slots_differ() {
     assert!(!eq.copy_lit(), "an f32 re-read after Copy");
 }
 
+// After Copy, the host's re-read of a slope one f32 step off (an in-between slope through the
+// host's slope index: 61.2, 90.001; a slope typed with 4 decimals: 37.1234) keeps Copy dim; a
+// slope 0.01 dB/oct away lights it. `slots_equal` agrees both ways.
+#[test]
+fn a_slope_one_f32_step_off_keeps_copy_dim() {
+    for written in [61.2f32, 90.001, 37.1234] {
+        let a = with_band(EqSnapshot::default(), 1, slope_band(written));
+        for read in [written.next_up(), written.next_down()] {
+            let mut eq = EqState::new(a.clone());
+            eq.copy_slot();
+            let mut reread = eq.snapshot.clone();
+            reread.band_mut(b(0)).params.slope = Slope::DbPerOct(read);
+            assert!(slots_equal(&a, &reread) && slots_equal(&reread, &a));
+            eq.apply_host_snapshot(reread);
+            assert!(!eq.copy_lit(), "{written} read back as {read}");
+        }
+        for changed in [written - 0.01, written + 0.01] {
+            let mut eq = EqState::new(a.clone());
+            eq.copy_slot();
+            let mut host = eq.snapshot.clone();
+            host.band_mut(b(0)).params.slope = Slope::DbPerOct(changed);
+            assert!(!slots_equal(&a, &host) && !slots_equal(&host, &a));
+            eq.apply_host_snapshot(host);
+            assert!(eq.copy_lit(), "{written} changed to {changed}");
+        }
+    }
+    let mut cut = slope_band(96.0);
+    cut.slope = Slope::Brickwall;
+    let a = with_band(EqSnapshot::default(), 1, cut);
+    let x = with_band(EqSnapshot::default(), 1, slope_band(96.0));
+    assert!(
+        !slots_equal(&a, &x) && !slots_equal(&x, &a),
+        "Brickwall is not 96"
+    );
+}
+
+/// A used Low Cut at 100 Hz with slope `db_per_oct`.
+fn slope_band(db_per_oct: f32) -> BandParams {
+    BandParams {
+        shape: Shape::LowCut,
+        freq_hz: 100.0,
+        slope: Slope::DbPerOct(db_per_oct),
+        enabled: true,
+        ..BandParams::default()
+    }
+}
+
 // `slots_equal` compares every slot member but Solo — used bands within the host's storage
 // precision (frequency and Q relative 1e-5, gains 1e-4 dB), unused band slots on `used` alone,
 // output gain and Depth within 1e-4, everything else exactly.

@@ -572,6 +572,51 @@ fn is_in_compares_at_the_hosts_storage_precision() {
     assert_eq!(MAX_BANDS, p.bands.len());
 }
 
+// The slope reads back through the host's f32 slope index: an in-between slope (61.2, 90.001)
+// or one typed with 4 decimals (37.1234) can come back one f32 step off, and is still the
+// preset's (the bar's name stays undimmed); a slope 0.01 dB/oct away, or Brickwall for 96, is not.
+#[test]
+fn a_slope_one_f32_step_off_is_still_the_presets() {
+    for (shape, written) in [
+        (Shape::Bell, 61.2f32),
+        (Shape::Bell, 90.001),
+        (Shape::LowCut, 37.1234),
+        (Shape::LowCut, 96.0),
+    ] {
+        let mut p = Preset::default();
+        p.bands[1] = Some(BandParams {
+            shape,
+            slope: Slope::DbPerOct(written),
+            ..BandParams::default()
+        });
+        let mut s = crate::backend::EqSnapshot::default();
+        p.apply(&mut s);
+        assert!(p.is_in(&s), "{written}");
+        for read in [written.next_up(), written.next_down()] {
+            s.bands[1].params.slope = Slope::DbPerOct(read);
+            assert!(p.is_in(&s), "{written} read back as {read}");
+        }
+        for changed in [
+            Slope::DbPerOct(written - 0.01),
+            Slope::DbPerOct(written + 0.01),
+        ] {
+            s.bands[1].params.slope = changed;
+            assert!(!p.is_in(&s), "{written} changed to {changed:?}");
+        }
+    }
+    let mut p = Preset::default();
+    p.bands[0] = Some(BandParams {
+        shape: Shape::LowCut,
+        slope: Slope::Brickwall,
+        ..BandParams::default()
+    });
+    let mut s = crate::backend::EqSnapshot::default();
+    p.apply(&mut s);
+    assert!(p.is_in(&s), "Brickwall");
+    s.bands[0].params.slope = Slope::DbPerOct(96.0);
+    assert!(!p.is_in(&s), "Brickwall is not 96 dB/oct");
+}
+
 // ---- The store's rules: the save name, unreadable files, the size cap, case, temp files, the
 // marker.
 
