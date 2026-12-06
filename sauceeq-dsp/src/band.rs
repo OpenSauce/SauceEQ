@@ -242,31 +242,39 @@ impl Slope {
         }
     }
 
-    /// The slope at display precision: dB/oct rounded to 0.1 (−0.0 becomes
-    /// 0.0); Brickwall unchanged. The single quantiser behind
-    /// [`format_slope`](crate::units::format::format_slope),
-    /// [`Slope::q_adjustable`] and any equality the UI relies on, so the
-    /// string shown and the behaviour can never disagree. NaN stays NaN.
-    // Slope shown with at most 1 decimal, "7.7 dB/oct".
+    /// The slope at display precision; Brickwall unchanged. dB/oct in two stages: first to 3
+    /// decimals (removes the noise of an `f32` host index: 7.7499995 → 7.750), then to 0.1, half
+    /// away from zero (→ 7.8); −0.0 becomes 0.0. The single quantiser behind
+    /// [`format_slope`](crate::units::format::format_slope), [`Slope::q_adjustable`] and
+    /// [`Slope::next_fixed`], so the number shown and the behaviour never disagree. NaN stays
+    /// NaN.
     pub fn quantised(self) -> Slope {
         match self {
-            Slope::DbPerOct(s) => Slope::DbPerOct((s * 10.0).round() / 10.0 + 0.0),
+            Slope::DbPerOct(s) => {
+                let thousandths = (f64::from(s) * 1000.0).round() / 1000.0;
+                Slope::DbPerOct(((thousandths * 10.0).round() / 10.0 + 0.0) as f32)
+            }
             Slope::Brickwall => Slope::Brickwall,
         }
     }
 
-    /// Whether the Q parameter can be adjusted at this slope: false for every
-    /// slope that displays as "6 dB/oct", i.e. that [`Slope::quantised`]
-    /// rounds to 6.0 (5.95 ≤ s < 6.05 up to f32 rounding at the edges), so
-    /// 5.96 and 6.04 disable Q too. True at Brickwall and at 0 dB/oct
-    /// (UNVERIFIED).
+    /// Whether the Q parameter can be adjusted at this slope on `shape`: false for every slope
+    /// that quantises to 6 dB/oct ([`Slope::quantised`]: 5.95 ≤ s < 6.05 up to the rounding at
+    /// the edges, shown "6 dB/oct" or "6.0 dB/oct"), and on a Low Cut or High Cut also below it
+    /// (the cut's ladder below 6 dB/oct has no Q). Band Pass never locks Q: its bandwidth follows
+    /// Q at every slope, the ladder at 6 included. True at Brickwall and at 0 dB/oct on other
+    /// shapes (UNVERIFIED).
     // "The Q cannot be adjusted when a 6
     // dB/octave slope is used."
     // UNVERIFIED — assumption: the rule applies to every slope
-    // displayed as "6 dB/oct" (0.1 dB/oct quantiser); the rule for fractional
+    // displayed as 6 dB/oct (0.1 dB/oct quantiser); the rule for fractional
     // slopes near 6 is not known.
-    pub fn q_adjustable(self) -> bool {
-        self.quantised() != Slope::DbPerOct(6.0)
+    pub fn q_adjustable(self, shape: Shape) -> bool {
+        match self.quantised() {
+            _ if shape == Shape::BandPass => true,
+            Slope::DbPerOct(s) if matches!(shape, Shape::LowCut | Shape::HighCut) => s > 6.0,
+            q => q != Slope::DbPerOct(6.0),
+        }
     }
 
     /// Ordering key: dB/oct, Brickwall steepest of all. NaN sorts below
@@ -283,8 +291,8 @@ impl Slope {
     /// list value strictly steeper/shallower than `self` *as displayed*
     /// ([`Slope::quantised`], the quantiser behind
     /// [`format_slope`](crate::units::format::format_slope)), so every step
-    /// visibly changes the shown slope: 11.99 (shown "12") Steeper is 18,
-    /// 95.96 (shown "96") Steeper is Brickwall on a cut, 96 elsewhere. A fractional slope
+    /// visibly changes the shown slope: 11.99 (shown "12.0") Steeper is 18,
+    /// 95.96 (shown "96.0") Steeper is Brickwall on a cut, 96 elsewhere. A fractional slope
     /// snaps to the neighbouring fixed value. At either end of the list the
     /// end value is returned (no wrap-around).
     ///
@@ -427,6 +435,14 @@ pub const SLOPE_INDEX_BRICKWALL: f64 = 9.5;
 /// The fine slope step of the gestures (#21), in index units: 1/20 of a list step.
 pub const SLOPE_FINE_STEP: f64 = 0.05;
 const _: () = assert!(SLOPE_INDEX_BRICKWALL > 9.0 && SLOPE_INDEX_BRICKWALL < SLOPE_INDEX_MAX);
+
+/// How near a 6 dB/oct step a slope is that step, in dB/oct: the slope text shows the step
+/// ([`format_slope`](crate::units::format::format_slope)) and the filter designs it
+/// ([`order_for_slope`](crate::filter::prototype::order_for_slope)), so "shown as a step" and
+/// "designed as a step" agree on every path. It absorbs `f32` noise (an index or dB value a few
+/// ulps off: one ulp of 96 is 7.6e-6), never a value a gesture or typing sets on purpose.
+pub const SLOPE_STEP_TOLERANCE: f64 = 1e-4;
+const _: () = assert!(SLOPE_STEP_TOLERANCE == 1e-4);
 
 /// A slope → its host index (0 … 10, Brickwall = 10). dB/oct outside 0 … 96 clamps to the ends.
 #[must_use]
@@ -636,32 +652,53 @@ mod tests {
     }
 
     // Q not adjustable at a 6 dB/oct slope;
-    // SauceEQ reads "6 dB/oct" as every slope displayed as "6 dB/oct"
-    // (UNVERIFIED). Brickwall and 0 dB/oct keep Q (UNVERIFIED).
+    // SauceEQ reads "6 dB/oct" as every slope that quantises to 6 (UNVERIFIED). Brickwall and
+    // 0 dB/oct keep Q on a Bell (UNVERIFIED). A cut below 6 dB/oct runs the ladder, which has
+    // no Q: Q is locked there; Band Pass from 0 to 6 keeps it (review finding 9).
     #[test]
     fn q_adjustable_rules() {
-        assert!(!db(6.0).q_adjustable());
-        assert!(db(12.0).q_adjustable());
-        assert!(db(0.0).q_adjustable());
-        assert!(db(6.5).q_adjustable());
-        assert!(Slope::Brickwall.q_adjustable());
-        // UNVERIFIED assumption: anything displayed as
-        // "6 dB/oct" disables Q; 6.05 shows "6.1 dB/oct" and keeps it.
-        assert!(!db(5.96).q_adjustable());
-        assert!(!db(6.04).q_adjustable());
-        assert!(db(5.94).q_adjustable());
-        assert!(db(6.05).q_adjustable());
+        let bell = Shape::Bell;
+        assert!(!db(6.0).q_adjustable(bell));
+        assert!(db(12.0).q_adjustable(bell));
+        assert!(db(0.0).q_adjustable(bell));
+        assert!(db(6.5).q_adjustable(bell));
+        assert!(Slope::Brickwall.q_adjustable(bell));
+        // UNVERIFIED assumption: anything quantised to 6 disables Q; 6.05 shows
+        // "6.1 dB/oct" and keeps it.
+        assert!(!db(5.96).q_adjustable(bell));
+        assert!(!db(6.04).q_adjustable(bell));
+        assert!(db(5.94).q_adjustable(bell));
+        assert!(db(6.05).q_adjustable(bell));
         assert_eq!(
             crate::units::format::format_slope(db(6.04)),
-            "6 dB/oct",
+            "6.0 dB/oct",
             "display and q_adjustable share the quantiser"
         );
+        for cut in [Shape::LowCut, Shape::HighCut] {
+            for s in [0.0, 3.0, 5.94, 5.96, 6.0, 6.04] {
+                assert!(!db(s).q_adjustable(cut), "{cut:?} {s}");
+            }
+            for s in [6.05, 7.5, 12.0, 96.0] {
+                assert!(db(s).q_adjustable(cut), "{cut:?} {s}");
+            }
+            assert!(Slope::Brickwall.q_adjustable(cut));
+        }
+        // Band Pass never locks Q, the ladder at 6 included (its bandwidth follows Q).
+        for s in [0.0, 3.0, 5.94, 5.96, 6.0, 6.04, 7.5, 96.0] {
+            assert!(db(s).q_adjustable(Shape::BandPass), "Band Pass {s}");
+        }
     }
 
+    // Two-stage rounding (review finding 8): to 3 decimals, then to 1, half away from zero —
+    // the f32 read-back of a typed 7.75 (7.7499995) quantises to 7.8, as the text shows it.
     #[test]
     fn quantised_rounds_to_tenths() {
         assert_eq!(db(7.74).quantised(), db(7.7));
         assert_eq!(db(7.76).quantised(), db(7.8));
+        assert_eq!(db(7.749_999_5).quantised(), db(7.8));
+        assert_eq!(db(7.75).quantised(), db(7.8));
+        assert_eq!(db(7.7494).quantised(), db(7.7));
+        assert_eq!(db(12.04).quantised(), db(12.0));
         assert_eq!(db(-0.01).quantised(), db(0.0));
         assert!(
             db(-0.01)
@@ -671,6 +708,7 @@ mod tests {
                 .is_sign_positive()
         );
         assert_eq!(Slope::Brickwall.quantised(), Slope::Brickwall);
+        assert!(db(f32::NAN).quantised().db_per_oct().unwrap().is_nan());
     }
 
     // Review rev 3 (M1): next_fixed compares the *displayed* (quantised)
@@ -680,15 +718,15 @@ mod tests {
     fn next_fixed_steps_from_displayed_value() {
         use SlopeStep::*;
         let lc = Shape::LowCut;
-        // 11.99 shows "12": Steeper must give 18, not 12.
+        // 11.99 shows "12.0": Steeper must give 18, not 12.
         assert_eq!(db(11.99).next_fixed(lc, Steeper), db(18.0));
-        // 12.04 shows "12": Shallower must give 6, not 12.
+        // 12.04 shows "12.0": Shallower must give 6, not 12.
         assert_eq!(db(12.04).next_fixed(lc, Shallower), db(6.0));
-        // 6.04 shows "6": Shallower must give 0, not 6.
+        // 6.04 shows "6.0": Shallower must give 0, not 6.
         assert_eq!(db(6.04).next_fixed(lc, Shallower), db(0.0));
-        // 5.96 shows "6": Steeper must give 12, not 6.
+        // 5.96 shows "6.0": Steeper must give 12, not 6.
         assert_eq!(db(5.96).next_fixed(lc, Steeper), db(12.0));
-        // 95.96 shows "96": Steeper must give Brickwall, not 96.
+        // 95.96 shows "96.0": Steeper must give Brickwall, not 96.
         assert_eq!(db(95.96).next_fixed(lc, Steeper), Slope::Brickwall);
         // Every step changes the displayed string.
         for start in [11.99, 12.04, 6.04, 5.96, 95.96, 0.04, 47.96] {

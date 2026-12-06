@@ -5,9 +5,10 @@
 //!
 //! - The names are SauceEQ's.
 //! - Plain values, ranges and index orders:
-//!   Frequency is log2(Hz), Q is a 0…1 log position, Shape and Slope are
-//!   menu indices. Host automation is therefore linear in log-frequency and
-//!   log-Q.
+//!   Frequency is log2(Hz), Q is a 0…1 log position, Shape is a menu index,
+//!   Slope a continuous index over the slope list (`sauceeq_dsp::band::slope_index`:
+//!   0, 6, 12 … 96 dB/oct at 0 … 9, linear between them; 9.5 … 10 is Brickwall). Host
+//!   automation is therefore linear in log-frequency and log-Q.
 //! - Display strings and typed-entry parsing come from `sauceeq_dsp::units`,
 //!   so the host shows exactly the UI's strings and parses text like the UI
 //!   (numbers clamp to the range, impossible tokens reject).
@@ -25,7 +26,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, Mutex};
 
 use nice_plug::prelude::*;
-use sauceeq_dsp::band::{BandParams, DEFAULT_FREQ_HZ, DEFAULT_GAIN_DB, MAX_BANDS, Shape, Slope};
+use sauceeq_dsp::band::{
+    BandParams, DEFAULT_FREQ_HZ, DEFAULT_GAIN_DB, MAX_BANDS, SLOPE_INDEX_MAX, Shape, Slope,
+    slope_from_index, slope_index,
+};
 use sauceeq_dsp::units::{format, freq, gain, parse, q};
 use sauceeq_ui::backend::AbKept;
 use sauceeq_ui::backend::params::{GAIN_SCALE_MAX, GAIN_SCALE_MIN};
@@ -56,39 +60,15 @@ pub(crate) const PHASE_INVERT_DEFAULT: bool = false;
 pub(crate) const AUTO_GAIN_DEFAULT: bool = false;
 const _: () = assert!(GAIN_SCALE_DEFAULT == 1.0 && !PHASE_INVERT_DEFAULT && !AUTO_GAIN_DEFAULT);
 
-/// Host Slope index → slope, the "Band n Slope" order: 0, 6, 12, 18, 24,
-/// 30, 36, 48, 72, 96 dB/oct, Brickwall (index
-/// 4 = 24 VERIFIED by SET5, index 0 = 0 dB/oct INFERRED "0?", order as in
-/// the slope menu's). Shape-independent: an index illegal
-/// for the band's shape is resolved by [`Shape::clamp_slope`] in
-/// [`SauceEqParams::band`]: Brickwall on a Low or High Cut, 96 dB/oct on every other shape.
-/// Brickwall stays the top (normalised 1.0), so a saved `{"i32": 10}` or a lane at 1.0 is
-/// Brickwall on a cut (0.2 / 0.3 read it as 96 while no shape allowed it; nothing rewrote it).
-pub const SLOPE_BY_INDEX: [Slope; 11] = [
-    Slope::DbPerOct(0.0),
-    Slope::DbPerOct(6.0),
-    Slope::DbPerOct(12.0),
-    Slope::DbPerOct(18.0),
-    Slope::DbPerOct(24.0),
-    Slope::DbPerOct(30.0),
-    Slope::DbPerOct(36.0),
-    Slope::DbPerOct(48.0),
-    Slope::DbPerOct(72.0),
-    Slope::DbPerOct(96.0),
-    Slope::Brickwall,
-];
-
 /// Highest host Shape index (10 shapes, `Shape::ALL` order = the shape menu's order).
 const SHAPE_INDEX_MAX: i32 = 9;
-/// Highest host Slope index (Brickwall).
-const SLOPE_INDEX_MAX: i32 = 10;
 /// Default host Slope index: 12 dB/oct.
-const DEFAULT_SLOPE_INDEX: i32 = 2;
+const DEFAULT_SLOPE_INDEX: f32 = 2.0;
 /// Default host Shape index: Bell.
 const DEFAULT_SHAPE_INDEX: i32 = 0;
 
 const _: () = assert!(SHAPE_INDEX_MAX as usize + 1 == Shape::ALL.len());
-const _: () = assert!(SLOPE_INDEX_MAX as usize + 1 == SLOPE_BY_INDEX.len());
+const _: () = assert!(SLOPE_INDEX_MAX == 10.0 && DEFAULT_SLOPE_INDEX == 2.0);
 
 /// Host-visible parameters.
 #[derive(Params)]
@@ -190,9 +170,14 @@ pub struct BandParamSet {
     /// "Band n Shape": index into `Shape::ALL` (the shape menu's order).
     #[id = "band_shape"]
     pub shape: IntParam,
-    /// "Band n Slope": index into [`SLOPE_BY_INDEX`].
+    /// "Band n Slope": the continuous slope index 0 … 10 ([`slope_from_index`]: 0, 6, 12, 18,
+    /// 24, 30, 36, 48, 72, 96 dB/oct at the whole indices, index 4 = 24 VERIFIED by SET5;
+    /// linear between them; 9 … 9.5 is 96, from 9.5 Brickwall). Shape-independent: the band's
+    /// shape clamps it in [`SauceEqParams::band`] (Brickwall on a Low or High Cut, 96 dB/oct
+    /// elsewhere). Brickwall is the top (normalised 1.0), so a lane at 0.95 … 1.0 asks for it;
+    /// 0.1 – 0.3 saved this id as an integer, which `filter_state` rewrites to the same index.
     #[id = "band_slope"]
-    pub slope: IntParam,
+    pub slope: FloatParam,
 }
 
 impl SauceEqParams {
@@ -269,17 +254,17 @@ impl BandParamSet {
             )
             .with_value_to_string(Arc::new(|i| shape_from_index(i).name().to_owned()))
             .with_string_to_value(Arc::new(shape_index_from_name)),
-            slope: IntParam::new(
+            slope: FloatParam::new(
                 name("Slope"),
                 DEFAULT_SLOPE_INDEX,
-                IntRange::Linear {
-                    min: 0,
-                    max: SLOPE_INDEX_MAX,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: SLOPE_INDEX_MAX as f32,
                 },
             )
-            .with_value_to_string(Arc::new(|i| format::format_slope(slope_from_index(i))))
+            .with_value_to_string(Arc::new(|v| format::format_slope(host_slope(v))))
             .with_string_to_value(Arc::new(|text| {
-                parse::parse_slope(text).map(slope_to_index)
+                parse::parse_slope(text).map(typed_slope_index)
             })),
         }
     }
@@ -300,7 +285,7 @@ impl BandParamSet {
 /// Host plain values → clamped [`BandParams`]. Pure, allocation-free.
 fn band_from_plain(
     shape: i32,
-    slope: i32,
+    slope: f32,
     freq_log2: f32,
     gain_db: f32,
     q_norm: f32,
@@ -308,7 +293,7 @@ fn band_from_plain(
 ) -> BandParams {
     BandParams {
         shape: shape_from_index(shape),
-        slope: slope_from_index(slope),
+        slope: slope_from_index(f64::from(slope)),
         freq_hz: log2_to_hz(freq_log2),
         gain_db: f64::from(gain_db),
         q: q::normalized_to_q(f64::from(q_norm)),
@@ -368,34 +353,18 @@ fn shape_index_from_name(text: &str) -> Option<i32> {
         .and_then(|i| i32::try_from(i).ok())
 }
 
-/// Host Slope index → slope as a cut (the widest slope range) takes it; out-of-range indices
-/// clamp to the ends. The last value is Brickwall (a cut allows it, [`Shape::clamp_slope`]),
-/// read back as "Brickwall"; the band's own shape then clamps it (96 dB/oct on a non-cut).
-fn slope_from_index(i: i32) -> Slope {
-    let i = usize::try_from(i.clamp(0, SLOPE_INDEX_MAX)).unwrap_or(0);
-    Shape::LowCut.clamp_slope(SLOPE_BY_INDEX[i])
+/// Host Slope index → slope as a cut (the widest slope range) takes it ([`slope_from_index`]:
+/// out of range clamps; from 9.5 Brickwall, read back as "Brickwall"); the band's own shape
+/// then clamps it (96 dB/oct on a non-cut).
+fn host_slope(index: f32) -> Slope {
+    Shape::LowCut.clamp_slope(slope_from_index(f64::from(index)))
 }
 
-/// Typed slope → host Slope index, as a cut takes it: Brickwall → 10; a dB/oct value (at
-/// display precision, [`Slope::quantised`]) → the nearest table entry, ties
-/// to the shallower one, so out-of-range numbers clamp to 0 / 96 like the
-/// UI's. The host Slope is an index, so a fractional slope ("7.7") lands on
-/// its nearest index (SauceEQ's choice; the host handling of typed
-/// fractional slopes is UNVERIFIED).
-fn slope_to_index(slope: Slope) -> i32 {
-    let Slope::DbPerOct(typed) = Shape::LowCut.clamp_slope(slope).quantised() else {
-        return SLOPE_INDEX_MAX;
-    };
-    let mut best = (0, f32::INFINITY);
-    for (index, entry) in (0..).zip(SLOPE_BY_INDEX) {
-        if let Slope::DbPerOct(db) = entry {
-            let distance = (typed - db).abs();
-            if distance < best.1 {
-                best = (index, distance);
-            }
-        }
-    }
-    best.0
+/// Typed slope → host Slope index, as a cut takes it: Brickwall → 10, a dB/oct value → its
+/// own index ([`slope_index`]; "7.75" → 1.2916666, read back "7.8 dB/oct"), out-of-range
+/// numbers clamp to 0 / 96 like the UI's.
+fn typed_slope_index(slope: Slope) -> f32 {
+    slope_index(Shape::LowCut.clamp_slope(slope)) as f32
 }
 
 impl Default for SauceEqParams {
@@ -498,6 +467,12 @@ mod tests {
 
     /// `parse(display(x)) ≈ x` within `tol`, and the parsed value displays
     /// the same string (the host text is a fixed point).
+    /// A parsed host Slope index, within the f32 noise of nice-plug's plain ↔ normalised trip.
+    fn assert_index(parsed: Option<f32>, want: f32) {
+        let got = parsed.unwrap_or_else(|| panic!("no index, want {want}"));
+        assert!((got - want).abs() < 1e-5, "index {got}, want {want}");
+    }
+
     fn assert_float_round_trip(p: &FloatParam, values: &[f32], tol: f64) {
         for &x in values {
             let text = display(p, x);
@@ -688,7 +663,7 @@ mod tests {
         assert_eq!(p.preview_plain(0.0), 0.0);
         assert_eq!(p.preview_plain(1.0), 1.0);
         assert_eq!(p.default_plain_value(), 0.5);
-        assert_eq!(band_from_plain(0, 2, 9.96578, 0.0, 0.5, true).q, 1.0);
+        assert_eq!(band_from_plain(0, 2.0, 9.96578, 0.0, 0.5, true).q, 1.0);
         assert_close(norm_to_q(0.0), 0.025, 1e-12, "Q min");
         assert_close(norm_to_q(1.0), 40.0, 1e-9, "Q max");
         assert_close(norm_to_q(0.6242), 2.5, 1e-3, "SET5 Q 2.5");
@@ -722,14 +697,19 @@ mod tests {
         for i in 0..=9 {
             assert_eq!(parse(&b.shape, &display(&b.shape, i)), Some(i), "shape {i}");
         }
-        for i in 0..=9 {
-            assert_eq!(parse(&b.slope, &display(&b.slope, i)), Some(i), "slope {i}");
-        }
+        // Slope: every whole index and in-between values, the index within 1e-5 (the text
+        // keeps one decimal, so an in-between index comes back within 0.05 dB/oct of it).
+        assert_float_round_trip(
+            &b.slope,
+            &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            1e-5,
+        );
+        assert_float_round_trip(&b.slope, &[0.5, 1.5, 4.25, 7.5, 8.75], 1e-5);
         // The last value reads "Brickwall" and parses back to 10.
-        assert_eq!(display(&b.slope, 10), "Brickwall");
+        assert_eq!(display(&b.slope, 10.0), "Brickwall");
         assert_eq!(
-            parse(&b.slope, &display(&b.slope, 10)),
-            Some(10),
+            parse(&b.slope, &display(&b.slope, 10.0)),
+            Some(10.0),
             "slope 10"
         );
         for on in [false, true] {
@@ -811,7 +791,10 @@ mod tests {
             assert_eq!(display(p, i), name);
             assert_eq!(parse(p, name), Some(i));
             assert_eq!(parse(p, &name.to_lowercase()), Some(i));
-            assert_eq!(band_from_plain(i, 2, 9.96578, 0.0, 0.5, true).shape, shape);
+            assert_eq!(
+                band_from_plain(i, 2.0, 9.96578, 0.0, 0.5, true).shape,
+                shape
+            );
         }
         assert_eq!(parse(p, "Shelf"), None);
         assert_eq!(shape_from_index(-1), Shape::Bell);
@@ -819,59 +802,97 @@ mod tests {
     }
 
     // Table: Slope index 0 → 0, 1 → 6, 2 → 12, 3 → 18, 4 → 24, 5 → 30, 6 → 36, 7 → 48,
-    // 8 → 72, 9 → 96; 10 → Brickwall.
+    // 8 → 72, 9 → 96; 10 → Brickwall. The host Slope is continuous: no step count, and the
+    // index between two entries is the in-between slope (approach §4.1).
     #[test]
     fn slope_index_table() {
         let db_table = [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 48.0, 72.0, 96.0];
         let params = SauceEqParams::default();
         let p = &params.bands[0].slope;
-        assert_eq!(p.preview_plain(0.0), 0);
-        assert_eq!(p.preview_plain(1.0), 10);
-        assert_eq!(p.default_plain_value(), 2);
+        assert_eq!(p.preview_plain(0.0), 0.0);
+        assert_eq!(p.preview_plain(1.0), 10.0);
+        assert_eq!(p.default_plain_value(), 2.0);
+        assert_eq!(p.step_count(), None, "continuous");
+        assert!(matches!(p.smoothed.style, SmoothingStyle::None));
         for (i, slope) in (0..).zip(db_table.map(db)) {
+            let index = i as f32;
             // Low Cut (shape 2) allows every entry, so nothing is clamped.
-            assert_eq!(band_from_plain(2, i, 9.96578, 0.0, 0.5, true).slope, slope);
-            assert_eq!(display(p, i), format_slope(slope));
-            assert_eq!(parse(p, &format_slope(slope)), Some(i));
+            assert_eq!(
+                band_from_plain(2, index, 9.96578, 0.0, 0.5, true).slope,
+                slope
+            );
+            assert_eq!(display(p, index), format_slope(slope));
+            assert_index(parse(p, &format_slope(slope)), index);
+            // The host's normalised i/10 (what a lane or a saved value holds) reads the step.
+            let n = i as f32 / 10.0;
+            assert_eq!(p.normalized_value_to_string(n, true), format_slope(slope));
         }
-        let last = band_from_plain(2, 10, 9.96578, 0.0, 0.5, true).slope;
+        let last = band_from_plain(2, 10.0, 9.96578, 0.0, 0.5, true).slope;
         assert_eq!(last, Slope::Brickwall);
-        assert_eq!(display(p, 10), "Brickwall");
-        // Typed slopes off the table: nearest index, ties shallower, numbers
-        // clamp (SauceEQ choice; host handling of fractional slopes UNVERIFIED).
-        assert_eq!(parse(p, "7.7"), Some(1));
-        assert_eq!(parse(p, "9"), Some(1));
-        assert_eq!(parse(p, "42 dB/oct"), Some(6));
-        assert_eq!(parse(p, "100"), Some(9));
-        assert_eq!(parse(p, "-3"), Some(0));
-        assert_eq!(parse(p, "brickwall"), Some(10));
+        assert_eq!(display(p, 10.0), "Brickwall");
+        // In between: 7.5 → 60 dB/oct, 1.5 → 9, 0.5 → 3 (Low Cut, nothing clamped).
+        for (index, want) in [(7.5, 60.0), (1.5, 9.0), (0.5, 3.0), (4.25, 25.5)] {
+            let band = band_from_plain(2, index, 9.96578, 0.0, 0.5, true);
+            assert_eq!(band.slope, db(want), "index {index}");
+        }
+        assert_eq!(display(p, 7.5), "60.0 dB/oct");
+        assert_eq!(display(p, 1.5), "9.0 dB/oct");
+        // 9 ≤ index < 9.5 is 96 dB/oct; from 9.5 Brickwall (the old nearest-step rule).
+        assert_eq!(
+            band_from_plain(2, 9.49, 9.96578, 0.0, 0.5, true).slope,
+            db(96.0)
+        );
+        assert_eq!(
+            band_from_plain(2, 9.5, 9.96578, 0.0, 0.5, true).slope,
+            Slope::Brickwall
+        );
+        assert_eq!(display(p, 9.49), "96 dB/oct");
+        assert_eq!(display(p, 9.5), "Brickwall");
+        // Typed slopes go to their own index; numbers clamp to 0 / 96.
+        let typed = parse(p, "7.75").expect("7.75");
+        assert!((typed - 1.291_666_6).abs() < 1e-5, "{typed}");
+        assert_eq!(display(p, typed), "7.8 dB/oct");
+        let Slope::DbPerOct(back) = band_from_plain(2, typed, 9.96578, 0.0, 0.5, true).slope else {
+            panic!("a dB/oct value");
+        };
+        assert!((back - 7.75).abs() < 1e-5, "{back}");
+        assert_index(parse(p, "7,75"), typed);
+        assert_index(parse(p, "9"), 1.5);
+        assert_index(parse(p, "42 dB/oct"), 6.5);
+        assert_index(parse(p, "100"), 9.0);
+        assert_index(parse(p, "-3"), 0.0);
+        assert_index(parse(p, "brickwall"), 10.0);
         assert_eq!(parse(p, "steep"), None);
     }
 
     // The host's last slope value on a Low Cut or High Cut, from the host, from a saved state
     // (the stored index goes through the same conversion) or typed into the host's field:
     // Brickwall, read back as "Brickwall"; on a Bell or an All Pass 96 dB/oct; the range keeps
-    // its 11 values with Brickwall at the top (normalised 1.0).
+    // Brickwall at the top (normalised 1.0); its last half step 9.5 … 10 is Brickwall.
     #[test]
     fn last_slope_value_is_brickwall_on_a_cut() {
         let params = SauceEqParams::default();
         let p = &params.bands[0].slope;
-        assert_eq!((p.preview_plain(0.0), p.preview_plain(1.0)), (0, 10));
-        assert_eq!(SLOPE_BY_INDEX.len(), 11);
-        assert_eq!(SLOPE_BY_INDEX[10], Slope::Brickwall);
+        assert_eq!((p.preview_plain(0.0), p.preview_plain(1.0)), (0.0, 10.0));
         for (shape, name) in [(2, "Low Cut"), (4, "High Cut")] {
-            let band = band_from_plain(shape, 10, 9.96578, 0.0, 0.5, true);
-            assert_eq!(band.slope, Slope::Brickwall, "{name}");
+            for index in [10.0, 9.75, 9.5] {
+                let band = band_from_plain(shape, index, 9.96578, 0.0, 0.5, true);
+                assert_eq!(band.slope, Slope::Brickwall, "{name} {index}");
+            }
+            let band = band_from_plain(shape, 9.49, 9.96578, 0.0, 0.5, true);
+            assert_eq!(band.slope, db(96.0), "{name} 9.49");
             let typed = parse(p, "Brickwall").expect("a value");
-            assert_eq!(typed, 10);
+            assert_eq!(typed, 10.0);
             let band = band_from_plain(shape, typed, 9.96578, 0.0, 0.5, true);
             assert_eq!(band.slope, Slope::Brickwall, "{name}: typed");
         }
         for (shape, name) in [(0, "Bell"), (9, "All Pass")] {
-            let band = band_from_plain(shape, 10, 9.96578, 0.0, 0.5, true);
+            let band = band_from_plain(shape, 10.0, 9.96578, 0.0, 0.5, true);
             assert_eq!(band.slope, db(96.0), "{name}");
         }
-        assert_eq!(display(p, 10), "Brickwall");
+        assert_eq!(display(p, 10.0), "Brickwall");
+        assert_eq!(p.normalized_value_to_string(0.95, true), "Brickwall");
+        assert_eq!(p.normalized_value_to_string(0.94, true), "96 dB/oct");
     }
 
     // Spec: an index invalid for the shape lands on the shape's nearest legal
@@ -879,32 +900,36 @@ mod tests {
     #[test]
     fn slope_index_illegal_for_shape_snaps_to_legal_slope() {
         let slope =
-            |shape: i32, index: i32| band_from_plain(shape, index, 9.96578, 0.0, 0.5, true).slope;
-        assert_eq!(slope(0, 10), db(96.0), "Brickwall on Bell");
-        assert_eq!(slope(0, 0), db(12.0), "0 dB/oct on Bell");
-        assert_eq!(slope(0, 1), db(12.0), "6 dB/oct on Bell");
-        assert_eq!(slope(5, 1), db(12.0), "6 dB/oct on Notch");
-        assert_eq!(slope(1, 0), db(6.0), "0 dB/oct on Low Shelf");
-        assert_eq!(slope(9, 10), db(96.0), "Brickwall on All Pass");
-        assert_eq!(slope(4, 10), Slope::Brickwall, "Brickwall on High Cut");
-        assert_eq!(slope(2, 10), Slope::Brickwall, "Brickwall on Low Cut");
-        assert_eq!(slope(6, 0), db(0.0), "0 dB/oct on Band Pass");
-        assert_eq!(slope_from_index(-1), db(0.0));
-        assert_eq!(slope_from_index(11), Slope::Brickwall);
+            |shape: i32, index: f32| band_from_plain(shape, index, 9.96578, 0.0, 0.5, true).slope;
+        assert_eq!(slope(0, 10.0), db(96.0), "Brickwall on Bell");
+        assert_eq!(slope(0, 0.0), db(12.0), "0 dB/oct on Bell");
+        assert_eq!(slope(0, 1.0), db(12.0), "6 dB/oct on Bell");
+        assert_eq!(slope(0, 1.5), db(12.0), "9 dB/oct on Bell");
+        assert_eq!(slope(5, 1.0), db(12.0), "6 dB/oct on Notch");
+        assert_eq!(slope(1, 0.0), db(6.0), "0 dB/oct on Low Shelf");
+        assert_eq!(slope(1, 0.5), db(6.0), "3 dB/oct on Low Shelf");
+        assert_eq!(slope(9, 10.0), db(96.0), "Brickwall on All Pass");
+        assert_eq!(slope(4, 10.0), Slope::Brickwall, "Brickwall on High Cut");
+        assert_eq!(slope(2, 10.0), Slope::Brickwall, "Brickwall on Low Cut");
+        assert_eq!(slope(6, 0.0), db(0.0), "0 dB/oct on Band Pass");
+        assert_eq!(slope(6, 0.5), db(3.0), "3 dB/oct on Band Pass");
+        assert_eq!(host_slope(-1.0), db(0.0));
+        assert_eq!(host_slope(11.0), Slope::Brickwall);
+        assert_eq!(host_slope(f32::NAN), db(0.0));
     }
 
     #[test]
     fn plain_conversion_and_hostile_input() {
-        let band = band_from_plain(3, 4, 4.321928, 2.48, 0.6242, false);
+        let band = band_from_plain(3, 4.0, 4.321928, 2.48, 0.6242, false);
         assert_eq!(band.shape, Shape::HighShelf);
         assert_eq!(band.slope, db(24.0));
         assert_close(band.freq_hz, 20.0, 1e-4, "20 Hz");
         assert_close(band.gain_db, 2.48, 1e-6, "gain");
         assert_close(band.q, 2.5, 1e-3, "Q");
         assert!(!band.enabled);
-        let nan = band_from_plain(0, 2, f32::NAN, f32::NAN, f32::NAN, true);
+        let nan = band_from_plain(0, 2.0, f32::NAN, f32::NAN, f32::NAN, true);
         assert_eq!(nan, BandParams::default_for(Shape::Bell));
-        let wide = band_from_plain(0, 2, 20.0, 99.0, 2.0, true);
+        let wide = band_from_plain(0, 2.0, 20.0, 99.0, 2.0, true);
         assert_eq!((wide.freq_hz, wide.gain_db, wide.q), (30_000.0, 30.0, 40.0));
     }
 

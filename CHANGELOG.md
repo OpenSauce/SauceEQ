@@ -6,6 +6,29 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
+### Added
+
+- **In-between slopes:** a band's slope can be any value from 0 (6 on shelves and the all-pass,
+  12 on bells and notches) to 96 dB/oct, not just the steps of the list. Type it, set it from the
+  host, automate it; it is saved with the session. A slope off a step reads with one decimal
+  (`15.0 dB/oct`, `7.8 dB/oct`). In the host's Slope parameter the list steps keep their places;
+  between 96 dB/oct and the top the first half is a flat 96 and the last half step switches to
+  Brickwall on low and high cuts (other shapes stay at 96).
+- **Brickwall** is back at the top of the low and high cuts' slopes, with its own filter.
+- **Proportional Q:** the switch in the band controls works. When it is on, raising a bell's gain
+  narrows it and lowering it widens it, in every gesture, as one undo step.
+- The hover box's shape button opens a shape picker.
+
+### Changed
+
+- **Breaking for CLAP hosts that store raw parameter values:** Slope automation written with
+  0.1 – 0.3 must be redrawn. The host's Slope parameter is now continuous, so its raw range
+  changed. Saved sessions and VST3 automation keep their slopes; a VST3 lane drawn as a ramp
+  between two steps now sweeps through the slopes in between instead of stepping.
+- A low or high cut that a session asked to be Brickwall, and that played as a 96 dB/oct cut since
+  0.2.0, now plays the brickwall filter.
+- The Q control is unavailable on a low or high cut below 6 dB/oct, where it has no effect.
+
 ## [0.3.0] - 2026-12-05
 
 Analyzer and output: the two panels in the bar work.

@@ -43,7 +43,7 @@ use window_editor::WindowModel;
 use audio::{AnalyzerTaps, SharedAnalyzerConsumers};
 use meter::MeterTap;
 pub use params::SauceEqParams;
-use sauceeq_dsp::band::{BandParams, MAX_BANDS};
+use sauceeq_dsp::band::{BandParams, MAX_BANDS, SLOPE_INDEX_MAX};
 use sauceeq_dsp::process::{EqProcessor, MAX_CHANNELS};
 
 /// Global Bypass: a linear crossfade in amplitude between the processed path
@@ -272,6 +272,12 @@ unsafe fn serialized_value(ptr: ParamPtr) -> ParamValue {
             },
         }
     }
+}
+
+/// Whether `id` is a band's Slope, `band_slope_<n>` (`<n>` a decimal slot number).
+fn is_band_slope_id(id: &str) -> bool {
+    id.strip_prefix("band_slope_")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether nice-plug's restore sets a parameter serialized as `default` from `stored`: the same
@@ -800,7 +806,18 @@ impl Plugin for SauceEq {
     /// `SauceEqParams::default()`: no file and no store is read, because nice-plug may call this
     /// from `process` for a state the editor sends (nice-plug 0.4.2 `wrapper/clap/wrapper.rs:2287-2289`,
     /// `:1645-1650`), inside its `permit_alloc`, where the persisted fields already allocate.
+    ///
+    /// Before that check, a Slope saved by 0.1 – 0.3 (an integer list index, `{"i32": 4}`) is
+    /// rewritten to the same index as the continuous parameter's float: 0 … 9 → 0, 6 … 96
+    /// dB/oct, 10 → Brickwall (96 on a shape without it), out of range clamped to 0 … 10.
     fn filter_state(state: &mut PluginState) {
+        for (id, value) in &mut state.params {
+            if let ParamValue::I32(index) = *value
+                && is_band_slope_id(id)
+            {
+                *value = ParamValue::F32(index.clamp(0, SLOPE_INDEX_MAX as i32) as f32);
+            }
+        }
         let defaults = SauceEqParams::default();
         for (id, ptr, _group) in defaults.param_map() {
             // SAFETY: `ptr` points into `defaults`, which lives to the end of this function and
@@ -1371,42 +1388,72 @@ mod tests {
         assert_eq!(plugin.auto_gain.hold, 254 - 64);
     }
 
-    // A saved session that asked for Brickwall holds `"band_slope_<n>": {"i32": 10}` (what 0.1 –
-    // 0.3 stored; 0.2 / 0.3 read it as 96 dB/oct and never rewrote it). Loaded now — the JSON,
-    // `filter_state` (an int stays an int), the int as the host parameter's plain value — it is
-    // Brickwall on a Low Cut and on a High Cut, and 96 dB/oct on a Bell.
+    // A 0.1 – 0.3 session stores each Slope as an integer list index, `"band_slope_<n>":
+    // {"i32": i}`. Loaded now — the JSON, `filter_state`, the stored value as the host
+    // parameter's plain value — the integer becomes the same float index: 4 is 24 dB/oct, 10
+    // (what a session that asked for Brickwall holds; 0.2 / 0.3 played it as 96) is Brickwall on
+    // a Low Cut and on a High Cut and 96 dB/oct on a Bell; 99 and −3 clamp to 10 and 0. Without
+    // the rewrite the kind check would reset every one to 12 dB/oct.
     #[test]
-    fn a_saved_brickwall_loads_as_brickwall_on_a_cut_and_96_on_a_bell() {
+    fn a_saved_integer_slope_loads_as_the_same_index() {
         use nice_plug::params::persist::deserialize_field;
-        use nice_plug::prelude::{IntParam, IntRange};
+        use nice_plug::prelude::{FloatParam, FloatRange, IntParam, IntRange};
         use sauceeq_dsp::band::Slope;
         let json = r#"{"version": "0.3.0", "params": {
             "band_used_1": {"bool": true}, "band_shape_1": {"i32": 2}, "band_slope_1": {"i32": 10},
             "band_used_2": {"bool": true}, "band_shape_2": {"i32": 4}, "band_slope_2": {"i32": 10},
-            "band_used_3": {"bool": true}, "band_shape_3": {"i32": 0}, "band_slope_3": {"i32": 10}
+            "band_used_3": {"bool": true}, "band_shape_3": {"i32": 0}, "band_slope_3": {"i32": 10},
+            "band_used_4": {"bool": true}, "band_shape_4": {"i32": 0}, "band_slope_4": {"i32": 4},
+            "band_used_5": {"bool": true}, "band_shape_5": {"i32": 2}, "band_slope_5": {"i32": 99},
+            "band_used_6": {"bool": true}, "band_shape_6": {"i32": 6}, "band_slope_6": {"i32": -3},
+            "band_used_7": {"bool": true}, "band_shape_7": {"i32": 2}, "band_slope_7": {"f32": 7.5}
         }, "fields": {}}"#;
         let mut state: PluginState = deserialize_field(json).expect("a state");
         <SauceEq as Plugin>::filter_state(&mut state);
-        let int = |id: &str| match state.params[id] {
-            ParamValue::I32(v) => v,
-            ref other => panic!("{id}: {other:?}"),
-        };
         let mut params = SauceEqParams::default();
-        for i in 0..3 {
+        let stored = [10.0, 10.0, 10.0, 4.0, 10.0, 0.0, 7.5];
+        for (i, want) in stored.into_iter().enumerate() {
             let n = i + 1;
-            let (shape, slope) = (
-                int(&format!("band_shape_{n}")),
-                int(&format!("band_slope_{n}")),
-            );
-            assert_eq!(slope, 10, "band {n}: the stored int is kept");
+            let ParamValue::I32(shape) = state.params[&format!("band_shape_{n}")] else {
+                panic!("band {n}: the shape stays an integer");
+            };
+            let ParamValue::F32(slope) = state.params[&format!("band_slope_{n}")] else {
+                panic!("band {n}: the slope is a float");
+            };
+            assert_eq!(slope, want, "band {n}");
             let band = &mut params.bands[i];
             band.shape = IntParam::new("s", shape, IntRange::Linear { min: 0, max: 9 });
-            band.slope = IntParam::new("l", slope, IntRange::Linear { min: 0, max: 10 });
+            let range = FloatRange::Linear {
+                min: 0.0,
+                max: 10.0,
+            };
+            band.slope = FloatParam::new("l", slope, range);
         }
+        // An absent Slope gets the float default (index 2, 12 dB/oct). The rewrite touches the
+        // Slope only: the shapes stay integers (the `let … else` above, bands 1 – 7).
+        assert!(matches!(state.params["band_slope_8"], ParamValue::F32(v) if v == 2.0));
         let read = |i: usize| (params.band(i).shape, params.band(i).slope);
         assert_eq!(read(0), (Shape::LowCut, Slope::Brickwall));
         assert_eq!(read(1), (Shape::HighCut, Slope::Brickwall));
         assert_eq!(read(2), (Shape::Bell, Slope::DbPerOct(96.0)));
+        assert_eq!(read(3), (Shape::Bell, Slope::DbPerOct(24.0)));
+        assert_eq!(read(4), (Shape::LowCut, Slope::Brickwall));
+        assert_eq!(read(5), (Shape::BandPass, Slope::DbPerOct(0.0)));
+        assert_eq!(read(6), (Shape::LowCut, Slope::DbPerOct(60.0)));
+    }
+
+    #[test]
+    fn band_slope_ids() {
+        assert!(is_band_slope_id("band_slope_1") && is_band_slope_id("band_slope_24"));
+        for id in [
+            "band_slope",
+            "band_slope_",
+            "band_slope_x",
+            "band_shape_1",
+            "slope_1",
+        ] {
+            assert!(!is_band_slope_id(id), "{id}");
+        }
     }
 
     fn state(params: &[(&str, ParamValue)]) -> PluginState {

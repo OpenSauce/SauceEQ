@@ -5,7 +5,8 @@
 //!   `begin_set_parameter` / `set_parameter` / `end_set_parameter` on the
 //!   editor's [`GuiContext`]. Plain values are converted to the host
 //!   values: Hz → log2(Hz), Q → v (`units::q::q_to_normalized`),
-//!   shape and slope → menu indices, output −∞ → `OUTPUT_GAIN_MIN_DB`. The
+//!   shape → menu index, slope → its continuous list index (`slope_index`),
+//!   output −∞ → `OUTPUT_GAIN_MIN_DB`. The
 //!   UI's raw value is written, never `SauceEqParams::band`'s rounded
 //!   read-back. Depth, Phase Invert and Auto
 //!   Gain are host parameters too: Depth's plain
@@ -100,7 +101,9 @@ use nice_plug::editor::dpi::LogicalSize;
 use nice_plug::params::InternalParamMut;
 use nice_plug::prelude::{BoolParam, FloatParam, IntParam, Param};
 use nice_plug_iced::IcedNiceContext;
-use sauceeq_dsp::band::{BandParams, MAX_BANDS, Shape, Slope};
+use sauceeq_dsp::band::{
+    BandParams, MAX_BANDS, SLOPE_STEP_TOLERANCE, Shape, Slope, slope_from_index, slope_index,
+};
 use sauceeq_dsp::units::q;
 use sauceeq_ui::backend::{
     AbSlots, AnalyzerParam, BandParam, DisplaySwitch, DisplaySwitches, EqSnapshot, OutputParam,
@@ -111,7 +114,7 @@ use sauceeq_ui::settings::SettingsFile;
 use sauceeq_ui::window::{DEFAULT_UI_SIZE, PhysicalSize, Scaling, UiSize, WindowState};
 
 use crate::meter::MeterPeaks;
-use crate::params::{OUTPUT_GAIN_MIN_DB, SLOPE_BY_INDEX, SauceEqParams};
+use crate::params::{OUTPUT_GAIN_MIN_DB, SauceEqParams};
 use crate::window_editor::WindowModel;
 
 /// How long a choice waits for the window to reach the requested size before the model takes
@@ -462,7 +465,7 @@ fn host_param(params: &SauceEqParams, slot: usize) -> Option<HostParam<'_>> {
         3 => HostParam::Float(&band.gain),
         4 => HostParam::Float(&band.q),
         5 => HostParam::Int(&band.shape),
-        _ => HostParam::Int(&band.slope),
+        _ => HostParam::Float(&band.slope),
     })
 }
 
@@ -490,7 +493,9 @@ fn host_plain(p: ParamId, v: ParamValue) -> Option<Plain> {
             Plain::Float(q::q_to_normalized(finite(value).filter(|&q| q > 0.0)?) as f32)
         }
         (ParamId::Band(_, BandParam::Shape), ParamValue::Shape(s)) => Plain::Int(shape_index(s)),
-        (ParamId::Band(_, BandParam::Slope), ParamValue::Slope(s)) => Plain::Int(slope_index(s)?),
+        (ParamId::Band(_, BandParam::Slope), ParamValue::Slope(s)) => {
+            Plain::Float(host_slope_index(s)?)
+        }
         (ParamId::Output(OutputParam::Gain), ParamValue::Float(db)) => {
             if db == f64::NEG_INFINITY || db <= f64::from(OUTPUT_GAIN_MIN_DB) {
                 Plain::Float(OUTPUT_GAIN_MIN_DB)
@@ -508,37 +513,50 @@ fn shape_index(s: Shape) -> i32 {
     i32::try_from(i).unwrap_or(0)
 }
 
-/// Host Slope index of `s`: Brickwall → 10, a dB/oct value → the nearest
-/// [`SLOPE_BY_INDEX`] entry (ties to the shallower one, as the host text
-/// parser rounds). `None` for a non-finite slope.
-fn slope_index(s: Slope) -> Option<i32> {
-    let Slope::DbPerOct(db) = s else {
-        return i32::try_from(SLOPE_BY_INDEX.len() - 1).ok();
-    };
-    if !db.is_finite() {
-        return None;
+/// Host Slope index of `s` ([`slope_index`]): Brickwall → 10, a dB/oct value → its own,
+/// possibly in-between, index (9 dB/oct → 1.5); out of 0 … 96 clamps. `None` for a
+/// non-finite slope.
+fn host_slope_index(s: Slope) -> Option<f32> {
+    match s {
+        Slope::DbPerOct(db) if !db.is_finite() => None,
+        _ => Some(slope_index(s) as f32),
     }
-    let mut best = (0, f32::INFINITY);
-    for (index, entry) in (0..).zip(SLOPE_BY_INDEX) {
-        if let Slope::DbPerOct(e) = entry
-            && (db - e).abs() < best.1
-        {
-            best = (index, (db - e).abs());
+}
+
+/// The dB/oct grid a read-back slope returns to: 1e-3, finer than anything the UI writes on
+/// purpose (typed values and presets as typed, the gestures' 1/20 index steps of 0.3 / 0.6 / 1.2).
+const SLOPE_READ_GRID: f64 = 1e-3;
+/// How far a read-back slope may lie from [`SLOPE_READ_GRID`] and still return to it, in dB/oct:
+/// above the f32 index trip's noise (a few index ulps × 24 dB per index ≈ 2.3e-5), below half the
+/// grid and below the step tolerance, so nothing changes how it is shown or designed.
+const SLOPE_READ_SNAP: f64 = 5e-5;
+const _: () =
+    assert!(SLOPE_READ_SNAP < SLOPE_READ_GRID / 2.0 && SLOPE_READ_SNAP < SLOPE_STEP_TOLERANCE);
+
+/// Host Slope index → the slope the UI reads: [`slope_from_index`], with a dB/oct value within
+/// [`SLOPE_READ_SNAP`] of the 1e-3 grid returned to it. A slope the UI wrote (0.3, 3.3,
+/// 60.3 … come back an f32 step off unsnapped) so reads back as written, and its exact comparisons (A/B slots, a
+/// preset's own state, undo) see no change that did not happen.
+fn read_back_slope(index: f32) -> Slope {
+    match slope_from_index(f64::from(index)) {
+        Slope::DbPerOct(d) => {
+            let d = f64::from(d);
+            let grid = (d / SLOPE_READ_GRID).round() * SLOPE_READ_GRID;
+            let d = if (d - grid).abs() < SLOPE_READ_SNAP {
+                grid
+            } else {
+                d
+            };
+            Slope::DbPerOct(d as f32)
         }
+        brickwall => brickwall,
     }
-    Some(best.0)
 }
 
 /// Host Shape index → shape (out-of-range indices clamp to the ends).
 fn shape_at(i: i32) -> Shape {
     let last = Shape::ALL.len() - 1;
     Shape::ALL[usize::try_from(i).unwrap_or(0).min(last)]
-}
-
-/// Host Slope index → slope (out-of-range indices clamp to the ends).
-fn slope_at(i: i32) -> Slope {
-    let last = SLOPE_BY_INDEX.len() - 1;
-    SLOPE_BY_INDEX[usize::try_from(i).unwrap_or(0).min(last)]
 }
 
 /// Stable key of a UI-only id in `SauceEqParams::ui_state`; `None` for host
@@ -1007,7 +1025,7 @@ impl ParamBackend for PluginBackend {
                 gain_db: f64::from(plain_of(&watch, at + 3, &set.gain)),
                 q: q::normalized_to_q(f64::from(plain_of(&watch, at + 4, &set.q))),
                 shape: shape_at(plain_of(&watch, at + 5, &set.shape)),
-                slope: slope_at(plain_of(&watch, at + 6, &set.slope)),
+                slope: read_back_slope(plain_of(&watch, at + 6, &set.slope)),
             }
             .clamp();
         }
@@ -1340,8 +1358,8 @@ mod tests {
 
     // Q 2.5 → v = ln(100)/ln(1600) = 0.6241964 (SET5: Q 2.5 at v 0.6242).
     // Shape Low Cut → index 2 → 2/9; Slope 24 → index 4 (SET5) → 0.4;
-    // Brickwall → index 10 → 1.0; 9 dB/oct → nearest, shallower tie → 6 →
-    // 0.1. Used → 1.0. Gain 2.48 dB → 32.48/60. Output −∞ → 0.
+    // Brickwall → index 10 → 1.0; 9 dB/oct → its own index 1.5 → 0.15; 7.75 → 1.2916666 →
+    // 0.12916666. Used → 1.0. Gain 2.48 dB → 32.48/60. Output −∞ → 0.
     #[test]
     fn q_shape_slope_used_gain_write_host_values() {
         use ParamValue::{Bool, Float};
@@ -1371,7 +1389,13 @@ mod tests {
                 band(BandParam::Slope),
                 slope(Slope::DbPerOct(9.0)),
                 "band_slope_1",
-                0.1,
+                0.15,
+            ),
+            (
+                band(BandParam::Slope),
+                slope(Slope::DbPerOct(7.75)),
+                "band_slope_1",
+                0.129_166_67,
             ),
             (band(BandParam::Used), Bool(true), "band_used_1", 1.0),
             (
@@ -1427,7 +1451,8 @@ mod tests {
         band.q = FloatParam::new("q", 0.75, FloatRange::Linear { min: 0.0, max: 1.0 });
         let int = IntRange::Linear { min: 0, max: 10 };
         band.shape = IntParam::new("s", 3, int);
-        band.slope = IntParam::new("l", 7, int);
+        let range = band.slope.range();
+        band.slope = FloatParam::new("l", 7.0, range);
         let range = params.output_gain.range();
         params.output_gain = FloatParam::new("o", OUTPUT_GAIN_MIN_DB, range);
         params.bypass = BoolParam::new("b", true);
@@ -1458,18 +1483,89 @@ mod tests {
         );
     }
 
+    // An in-between slope the UI writes (typed, from a preset, a gesture's 1/20 index step)
+    // reads back exactly as written, though the host stores it as an f32 index (unsnapped, 0.3,
+    // 3.3, 60.3 … come back an f32 step off). So the exact slope comparisons of the A/B slots (`slots_equal`),
+    // a preset's own state (`Preset::is_in`) and the left-switch check see no change that did not
+    // happen. Values off the 1e-3 grid read back within the f32 trip's noise.
+    #[test]
+    fn an_in_between_slope_reads_back_as_written() {
+        use sauceeq_ui::model::ab::slots_equal;
+        let template = SauceEqParams::default();
+        let p = &template.bands[0].slope;
+        let trip = |s: f32| {
+            let index = host_slope_index(Slope::DbPerOct(s)).expect("finite");
+            p.preview_plain(canonical(p, index))
+        };
+        let written = [
+            7.75, 7.8, 15.0, 15.5, 25.125, 42.0, 60.3, 61.2, 90.001, 95.4, 3.3, 0.3, 0.001, 47.999,
+        ];
+        for s in written {
+            assert_eq!(read_back_slope(trip(s)), Slope::DbPerOct(s), "{s}");
+        }
+        // Without the snap some of them come back an f32 step off (what the snap is for).
+        let off: Vec<f32> = written
+            .into_iter()
+            .filter(|&s| slope_from_index(f64::from(trip(s))) != Slope::DbPerOct(s))
+            .collect();
+        assert_eq!(off, [60.3, 61.2, 90.001, 95.4, 3.3, 0.3, 0.001]);
+        // Every gesture step of 1/20 index reads back as the slope the UI computed for it.
+        for k in 0..=180 {
+            let s = slope_from_index(f64::from(k) * sauceeq_dsp::band::SLOPE_FINE_STEP);
+            let Slope::DbPerOct(d) = s else { continue };
+            assert_eq!(read_back_slope(trip(d)), s, "step {k}");
+        }
+        // Off the grid: within 5e-5 dB/oct of what was written.
+        for s in [7.7777f32, 33.333_33, 77.123_46] {
+            let Slope::DbPerOct(back) = read_back_slope(trip(s)) else {
+                panic!("{s}")
+            };
+            assert!(
+                (f64::from(back) - f64::from(s)).abs() < 5e-5,
+                "{s} → {back}"
+            );
+        }
+        // Through the backend: a snapshot holding the written 7.75 equals the read-back one.
+        let mut params = SauceEqParams::default();
+        let band = &mut params.bands[0];
+        band.used = BoolParam::new("u", true);
+        let shape = band.shape.range();
+        band.shape = IntParam::new("s", 2, shape);
+        let range = band.slope.range();
+        band.slope = FloatParam::new("l", trip(7.75), range);
+        let (be, _) = backend(params);
+        let read = be.read_all();
+        let mut written = read.clone();
+        written.bands[0].params.slope = Slope::DbPerOct(7.75);
+        assert_eq!(read.bands[0].params.slope, Slope::DbPerOct(7.75));
+        assert!(slots_equal(&written, &read) && slots_equal(&read, &written));
+    }
+
     // The host Slope's top value (10, normalised 1.0) reads as Brickwall on a Low Cut and a
     // High Cut, and as 96 dB/oct on a Bell (the band's own clamp): a session or a lane that asked
-    // for Brickwall gets it on a cut.
+    // for Brickwall gets it on a cut. The last half step (9.5) is Brickwall too; 9.49 is 96;
+    // an in-between index reads its in-between slope (7.5 → 60 dB/oct).
     #[test]
     fn read_all_reads_the_top_slope_as_brickwall_on_a_cut() {
         let mut params = SauceEqParams::default();
         let int = IntRange::Linear { min: 0, max: 10 };
-        for (i, shape) in [(0, 2), (1, 4), (2, 0)] {
+        let slopes = FloatRange::Linear {
+            min: 0.0,
+            max: 10.0,
+        };
+        let bands = [
+            (2, 10.0),
+            (4, 10.0),
+            (0, 10.0),
+            (2, 9.5),
+            (4, 9.49),
+            (2, 7.5),
+        ];
+        for (i, (shape, index)) in bands.into_iter().enumerate() {
             let band = &mut params.bands[i];
             band.used = BoolParam::new("u", true);
             band.shape = IntParam::new("s", shape, int);
-            band.slope = IntParam::new("l", 10, int);
+            band.slope = FloatParam::new("l", index, slopes);
         }
         let (be, _) = backend(params);
         let snap = be.read_all();
@@ -1477,6 +1573,9 @@ mod tests {
         assert_eq!(read(0), (Shape::LowCut, Slope::Brickwall));
         assert_eq!(read(1), (Shape::HighCut, Slope::Brickwall));
         assert_eq!(read(2), (Shape::Bell, Slope::DbPerOct(96.0)));
+        assert_eq!(read(3), (Shape::LowCut, Slope::Brickwall));
+        assert_eq!(read(4), (Shape::HighCut, Slope::DbPerOct(96.0)));
+        assert_eq!(read(5), (Shape::LowCut, Slope::DbPerOct(60.0)));
     }
 
     // Spec: the generation bumps on a simulated host change. A host state

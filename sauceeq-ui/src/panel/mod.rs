@@ -91,7 +91,7 @@ impl Dims {
     pub fn of(p: &BandParams) -> Self {
         let slope = p.slope.quantised();
         let q = p.shape == Shape::FlatTilt
-            || !p.slope.q_adjustable()
+            || !p.slope.q_adjustable(p.shape)
             || slope == Slope::DbPerOct(0.0)
             || slope == Slope::Brickwall;
         Self {

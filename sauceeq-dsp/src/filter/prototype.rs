@@ -21,7 +21,7 @@ use super::{Cache, MAX_SECTIONS, Unsupported};
 /// The gain shapes between the steps (a child module: it builds sections as this one does).
 #[path = "between.rs"]
 mod between;
-use crate::band::{BandParams, Shape, Slope};
+use crate::band::{BandParams, SLOPE_STEP_TOLERANCE, Shape, Slope};
 use std::f64::consts::{FRAC_1_SQRT_2, LOG10_2, PI, SQRT_2};
 
 /// Shelf Q remap exponent: section Q = `Q^SHELF_Q_EXPONENT / √2`. Fitted,
@@ -143,15 +143,20 @@ pub fn shelf_q_factor(q: f64) -> f64 {
 }
 
 /// The real order of a slope, 6 dB/oct per order (0…16), snapped to the 6 dB/oct step within
-/// 1e-6 of an order (so a step is exactly an integer and runs the step's design); `None` below 0
-/// or above 96 dB/oct.
+/// [`SLOPE_STEP_TOLERANCE`] (1e-4 dB/oct, ≈ 1.67e-5 of an order: the slope text's own "on a
+/// step" window), so a step a few `f32` ulps off is exactly an integer and runs the step's
+/// design, bit for bit; `None` below 0 or above 96 dB/oct (after the snap).
 // Fitted on curve-lc-80-slope{6..96}: Butterworth of order
 // slope/6, −3.01 dB at f0. 30 dB/oct (order 5):
 // curve-lc-80-slope30, curve-lc-8k-30-q1; UNVERIFIED for shelves.
 pub fn order_for_slope(db_per_oct: f32) -> Option<f64> {
     let n = f64::from(db_per_oct) / 6.0;
     let r = n.round();
-    let n = if (n - r).abs() < 1e-6 { r } else { n };
+    let n = if (n - r).abs() < SLOPE_STEP_TOLERANCE / 6.0 {
+        r
+    } else {
+        n
+    };
     (0.0..=16.0).contains(&n).then_some(n)
 }
 
@@ -923,12 +928,65 @@ mod tests {
         assert_eq!(order_for_slope(96.0), Some(16.0));
         assert_eq!(order_for_slope(0.0), Some(0.0));
         assert_eq!(order_for_slope(30.0), Some(5.0));
-        // A real order between the steps; snapped to the step within 1e-6 of an order.
+        // A real order between the steps; snapped to the step within 1e-4 dB/oct (the slope
+        // text's window, SLOPE_STEP_TOLERANCE).
         assert_eq!(order_for_slope(7.7), Some(f64::from(7.7f32) / 6.0));
         assert_eq!(order_for_slope(12.000_004), Some(2.0));
-        assert_eq!(order_for_slope(12.0001), Some(f64::from(12.0001f32) / 6.0));
+        assert_eq!(order_for_slope(12.000_05), Some(2.0));
+        assert_eq!(order_for_slope(11.999_95), Some(2.0));
+        assert_eq!(order_for_slope(12.001), Some(f64::from(12.001f32) / 6.0));
         assert_eq!(order_for_slope(-0.1), None);
         assert_eq!(order_for_slope(96.001), None);
+        // One f32 ulp above 96 is the step, not out of range.
+        assert_eq!(
+            order_for_slope(f32::from_bits(96f32.to_bits() + 1)),
+            Some(16.0)
+        );
+    }
+
+    // A slope one f32 ulp off 72 or 96 dB/oct (host index noise: one ulp of 96 is 7.6e-6 dB/oct)
+    // designs bit for bit as the step, on every shape that has the step and both designs — what
+    // the slope text shows as the step is what plays.
+    #[test]
+    fn a_step_one_ulp_off_designs_as_the_step() {
+        use crate::filter::{Design, design};
+        let shapes = [
+            Shape::Bell,
+            Shape::LowShelf,
+            Shape::LowCut,
+            Shape::HighShelf,
+            Shape::HighCut,
+            Shape::Notch,
+            Shape::BandPass,
+            Shape::TiltShelf,
+            Shape::AllPass,
+        ];
+        for step in [72f32, 96f32] {
+            let off = [
+                f32::from_bits(step.to_bits() - 1),
+                f32::from_bits(step.to_bits() + 1),
+            ];
+            for shape in shapes {
+                let at = |s: f32| BandParams {
+                    slope: Slope::DbPerOct(s),
+                    gain_db: 6.0,
+                    q: 2.0,
+                    ..BandParams::default_for(shape)
+                };
+                for s in off {
+                    assert_ne!(s, step);
+                    for d in Design::ALL {
+                        for fs in [44_100.0, 96_000.0] {
+                            assert_eq!(
+                                design(&at(s), d, fs),
+                                design(&at(step), d, fs),
+                                "{shape:?} {s} {d:?} {fs}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // The ease: steps and midpoints unchanged, flat at both ends of a step (literals: s(¼) =
