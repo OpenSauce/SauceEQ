@@ -151,11 +151,9 @@ pub enum Unsupported {
     /// A Brickwall slope on a shape other than Low / High Cut (the brickwall is a cut only:
     /// [`brickwall`]).
     Brickwall,
-    /// A slope below 0 or above 96 dB/oct, a Bell slope below 12, or a slope that is not a
-    /// multiple of 6 dB/oct on a gain shape (Bell, the shelves, Tilt, All Pass). Low / High Cut,
-    /// Notch and Band Pass design at every slope from 0 to 96 (Band Pass 6 the ladder;
-    /// `prototype::slope_order`). Every Bell slope from 12 to 96 in steps of 6 has a design
-    /// within [`MAX_SECTIONS`] (the half orders 42…90 included).
+    /// A slope below 0 or above 96 dB/oct, or a Bell slope below 12. Every shape designs at
+    /// every slope from 0 to 96 dB/oct, the Bell from 12 (between two 6 dB/oct steps the gain
+    /// shapes interpolate the steps' designs; `prototype::slope_order`), within [`MAX_SECTIONS`].
     Slope(f32),
 }
 
