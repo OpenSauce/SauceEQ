@@ -416,6 +416,54 @@ impl Default for BandParams {
     }
 }
 
+/// The host Slope index's list (dB/oct at the integer indices 0 … 9; index 10 is Brickwall).
+/// Between two entries the index maps linearly: `i + (d − L[i]) / (L[i + 1] − L[i])`.
+pub const SLOPE_INDEX_DB: [f64; 10] = [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 48.0, 72.0, 96.0];
+/// The top of the host Slope index (Brickwall).
+pub const SLOPE_INDEX_MAX: f64 = 10.0;
+/// From this index up the slope is Brickwall (the nearest-step rule an integer index applied,
+/// so an old lane at 0.95 … 1.0 normalised still means Brickwall); 9 ≤ index < 9.5 is 96 dB/oct.
+pub const SLOPE_INDEX_BRICKWALL: f64 = 9.5;
+/// The fine slope step of the gestures (#21), in index units: 1/20 of a list step.
+pub const SLOPE_FINE_STEP: f64 = 0.05;
+const _: () = assert!(SLOPE_INDEX_BRICKWALL > 9.0 && SLOPE_INDEX_BRICKWALL < SLOPE_INDEX_MAX);
+
+/// A slope → its host index (0 … 10, Brickwall = 10). dB/oct outside 0 … 96 clamps to the ends.
+#[must_use]
+pub fn slope_index(slope: Slope) -> f64 {
+    let Slope::DbPerOct(db) = slope else {
+        return SLOPE_INDEX_MAX;
+    };
+    let d = f64::from(db).clamp(0.0, 96.0);
+    let mut i = 0;
+    while i + 2 < SLOPE_INDEX_DB.len() && d >= SLOPE_INDEX_DB[i + 1] {
+        i += 1;
+    }
+    let (lo, hi) = (SLOPE_INDEX_DB[i], SLOPE_INDEX_DB[i + 1]);
+    i as f64 + (d - lo) / (hi - lo)
+}
+
+/// A host index → its slope: exact at every integer index; index ≥ 9.5 is Brickwall, 9 … 9.5
+/// is 96 dB/oct; out of range clamps. The band's shape then clamps Brickwall
+/// ([`Shape::clamp_slope`]).
+#[must_use]
+pub fn slope_from_index(index: f64) -> Slope {
+    let v = if index.is_nan() {
+        0.0
+    } else {
+        index.clamp(0.0, SLOPE_INDEX_MAX)
+    };
+    if v >= SLOPE_INDEX_BRICKWALL {
+        return Slope::Brickwall;
+    }
+    if v >= 9.0 {
+        return Slope::DbPerOct(96.0);
+    }
+    let i = v.floor() as usize;
+    let (lo, hi) = (SLOPE_INDEX_DB[i], SLOPE_INDEX_DB[i + 1]);
+    Slope::DbPerOct((lo + (v - i as f64) * (hi - lo)) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +473,27 @@ mod tests {
     }
 
     // Order.
+    #[test]
+    fn slope_index_round_trips_and_the_top_rule() {
+        for (i, &db) in SLOPE_INDEX_DB.iter().enumerate() {
+            assert_eq!(slope_index(Slope::DbPerOct(db as f32)), i as f64);
+            assert_eq!(slope_from_index(i as f64), Slope::DbPerOct(db as f32));
+        }
+        assert_eq!(slope_index(Slope::Brickwall), 10.0);
+        assert_eq!(slope_from_index(10.0), Slope::Brickwall);
+        assert_eq!(slope_from_index(9.5), Slope::Brickwall);
+        assert_eq!(slope_from_index(9.49), Slope::DbPerOct(96.0));
+        assert!((slope_index(Slope::DbPerOct(7.75)) - 1.291_666_666).abs() < 1e-6);
+        assert!((slope_index(Slope::DbPerOct(60.0)) - 7.5).abs() < 1e-12);
+        let Slope::DbPerOct(d) = slope_from_index(1.291_666_6) else {
+            panic!()
+        };
+        assert!((d - 7.75).abs() < 1e-5);
+        assert_eq!(slope_from_index(-3.0), Slope::DbPerOct(0.0));
+        assert_eq!(slope_from_index(f64::NAN), Slope::DbPerOct(0.0));
+        assert_eq!(slope_index(Slope::DbPerOct(200.0)), 9.0);
+    }
+
     #[test]
     fn order_and_names() {
         let names: Vec<&str> = Shape::ALL.iter().map(|s| s.name()).collect();
