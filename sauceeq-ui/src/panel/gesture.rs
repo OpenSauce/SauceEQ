@@ -128,7 +128,7 @@ pub fn handle(
         KnobAction::BeginEdit => {
             // A begin while one is open means its end was lost: close that one first.
             let mut actions = close(g);
-            if let Some(d) = start(eq, knob) {
+            if let Some(d) = start(eq, knob, eq.gain_q) {
                 actions.push(Action::BeginGesture(drag::params(&d)));
                 g.0 = Some((knob, d));
             }
@@ -152,11 +152,13 @@ pub fn handle(
 /// Ctrl+click on `knob`: one self-contained gesture — begin, set, end — taking the
 /// bands a turn of `knob` would move ([`start`]) to the knob's target, each on the parameter the
 /// turn would open for it ([`drag::params`]). Bands already there are left out; with none left,
-/// nothing (no host call, no undo state).
+/// nothing (no host call, no undo state). Proportional Q never couples a reset (a set to a
+/// value, like typing): only the knob's own parameter is begun.
 // VERIFIED for one band. INFERRED: the reset with
 // several bands selected is unmeasured; each selected band goes to the target, as the shown one.
+// SauceEQ's own rule (no trace): no coupling on a reset.
 fn reset(eq: &EqState, knob: KnobId) -> Vec<Action> {
-    let Some(turn) = start(eq, knob) else {
+    let Some(turn) = start(eq, knob, false) else {
         return Vec::new();
     };
     let target = |p: BandParams| match knob {
@@ -218,12 +220,13 @@ pub fn typed(
     actions
 }
 
-/// The gesture of [`typed`], without closing an open turn.
+/// The gesture of [`typed`], without closing an open turn. A typed value never couples
+/// Proportional Q: typed "+6" / "9" leave Q, typed Q 20 / 40 leave the gain (measured).
 fn typed_batch(eq: &EqState, layout: &Layout, knob: KnobId, value: f64) -> Vec<Action> {
     if value.is_nan() {
         return Vec::new();
     }
-    let Some(turn) = start(eq, knob) else {
+    let Some(turn) = start(eq, knob, false) else {
         return Vec::new();
     };
     let param = band_param(knob);
@@ -302,7 +305,11 @@ fn with_knob(knob: KnobId, p: BandParams, value: f64) -> BandParams {
 }
 
 /// The group drag a turn of `knob` is: the shown band first, then the other selected bands.
-fn start(eq: &EqState, knob: KnobId) -> Option<Drag> {
+/// `couple`: Proportional Q for the turn, the caller's decision (a turn's begin passes
+/// `EqState::gain_q`, a reset and a typed value pass off); only the GAIN and Q knobs couple.
+// The GAIN knob's drag and every Bell of a group coupling from its own press: SauceEQ's own
+// rule (no trace; the GAIN wheel notch is measured).
+fn start(eq: &EqState, knob: KnobId, couple: bool) -> Option<Drag> {
     let locked = match knob {
         KnobId::Freq => false,
         KnobId::Gain => gain_locked(eq),
@@ -320,10 +327,13 @@ fn start(eq: &EqState, knob: KnobId) -> Option<Drag> {
         KnobId::Q => (Axis::Vertical, Kind::CtrlQ),
     };
     let origin = Point::new(0.0, 0.0);
+    let start: Vec<_> = bands.map(|b| (b, eq.snapshot.band(b).params)).collect();
+    let couple = couple && knob != KnobId::Freq;
     Some(Drag {
         anchor,
         origin,
-        start: bands.map(|b| (b, eq.snapshot.band(b).params)).collect(),
+        coupling: drag::coupling(couple, &start),
+        start,
         constraint: Some(constraint),
         kind,
         fine: false,

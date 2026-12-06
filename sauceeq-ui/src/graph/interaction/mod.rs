@@ -22,6 +22,8 @@ pub mod constants;
 pub mod create;
 pub mod drag;
 pub mod gain_q;
+#[cfg(test)]
+mod gain_q_gesture_tests;
 pub mod hit;
 pub mod hover;
 pub mod lasso;
@@ -404,7 +406,8 @@ pub fn handle(
                 let (origin, target) = (*origin, *target);
                 if let Target::Node(band) = target {
                     let from = drag::travel_from((origin, *pressed_ms), (pos, t_ms));
-                    let (d, actions) = drag::start(eq, layout, band, (origin, from), pos, mods);
+                    let (d, actions) =
+                        drag::start(eq, layout, band, (origin, from), pos, mods, eq.gain_q);
                     m.drag_begun = drag::params(&d);
                     m.mode = Mode::DragNode(d);
                     actions
@@ -589,7 +592,7 @@ pub fn handle(
             _ if hit::hit(eq, layout, pos) == Target::FreqScale => Vec::new(),
             _ => {
                 let turn = wheel::Turn::new(notches, mods, t_ms, &mut m.last_q_notch_ms);
-                let mut actions = wheel::on_scroll(eq, layout, pos, turn);
+                let mut actions = wheel::on_scroll(eq, layout, pos, turn, eq.gain_q);
                 if !actions.is_empty() {
                     let (layout, preview) = (*layout, m.preview_at(pos));
                     let readout = m.shows_readout();
@@ -899,7 +902,7 @@ fn curve_drag(
     let freqs = eq.used_bands().into_iter();
     let freqs = freqs.map(|b| eq.snapshot.band(b).params.freq_hz);
     let params = create::on_curve_drag(layout, pos.x, freqs);
-    let (d, start) = drag::start_created(layout, band, params, origin, pos, mods);
+    let (d, start) = drag::start_created(layout, band, params, origin, pos, mods, eq.gain_q);
     m.drag_begun = drag::params(&d);
     m.mode = Mode::DragNode(d);
     // A paired press right after the release acts on this band, as after a click's creation: it

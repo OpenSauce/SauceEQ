@@ -14,6 +14,7 @@ use sauceeq_dsp::band::{BandId, BandParams, Shape};
 
 use super::constants as k;
 use super::drag::{self, Drag};
+use super::gain_q;
 use super::{Action, Modifiers, hit};
 use crate::backend::{BandParam, ParamId};
 use crate::graph::geometry::Point;
@@ -121,8 +122,20 @@ pub fn accel(dt_ms: Option<u64>) -> f64 {
 /// band (INFERRED), and nothing at all for Alt without Ctrl. On a Low / High Cut's
 /// dot: its slope ([`cut_dot`]), or with other bands selected their Q the other way; on a cut's
 /// curve: nothing.
+///
+/// `couple`: Proportional Q (the caller's `EqState::gain_q`). Each Bell band then moves its
+/// other value by the law from its values before the notch ([`gain_q`]: a Q notch its gain, a
+/// Ctrl notch its Q), and the notch's gesture names both of its parameters.
+// Per notch from the values before it: measured for isolated notches; a fast burst referenced
+// from its first notch (the burst trace) is not built — SauceEQ's own rule for now.
 #[must_use]
-pub fn on_scroll(eq: &EqState, layout: &Layout, pos: Point, mut turn: Turn<'_>) -> Vec<Action> {
+pub fn on_scroll(
+    eq: &EqState,
+    layout: &Layout,
+    pos: Point,
+    mut turn: Turn<'_>,
+    couple: bool,
+) -> Vec<Action> {
     let (notches, mods) = (turn.notches, turn.mods);
     // VERIFIED: Alt+wheel on a static band changes
     // neither Q nor gain (it writes the band's Dynamic Range: version 1.1, not built), so no
@@ -146,7 +159,7 @@ pub fn on_scroll(eq: &EqState, layout: &Layout, pos: Point, mut turn: Turn<'_>) 
     };
     // VERIFIED: Alt+Ctrl+wheel moves the gain ± 0.024 dB per notch, as Ctrl.
     if mods.ctrl {
-        return ctrl_gain(eq, band, &bands, mods.shift, notches);
+        return ctrl_gain(eq, band, &bands, (mods.shift, couple), notches);
     }
     if is_cut(eq, band) {
         if dot.is_none() {
@@ -167,16 +180,22 @@ pub fn on_scroll(eq: &EqState, layout: &Layout, pos: Point, mut turn: Turn<'_>) 
     let sets: Vec<(BandId, BandParams)> = q_bands(eq, &bands)
         .map(|b| {
             let p = eq.snapshot.band(b).params;
-            (
-                b,
-                BandParams {
-                    q: p.q * factor,
-                    ..p
-                },
-            )
+            let mut v = BandParams {
+                q: p.q * factor,
+                ..p
+            };
+            if coupled(couple, &p) {
+                v.gain_db = gain_q::gain_after_q(p.gain_db, p.q, v.q);
+            }
+            (b, v)
         })
         .collect();
-    gesture(BandParam::Q, &sets)
+    gesture(BandParam::Q, &sets, couple)
+}
+
+/// Whether Proportional Q (`couple`) couples a band at `p`: Bells only.
+fn coupled(couple: bool, p: &BandParams) -> bool {
+    couple && p.shape == Shape::Bell
 }
 
 /// The bands of `bands` (the band under the pointer, or the selection it is in) whose Q a plain
@@ -195,7 +214,8 @@ fn q_bands<'a>(eq: &'a EqState, bands: &'a [BandId]) -> impl Iterator<Item = Ban
 /// A Ctrl notch on `band`, `bands` the bands it acts on (that band, or the selection it is in):
 /// every gain band's gain by the dot drag's gain law ([`drag::group_gain`]) with D = ± 0.024 dB per notch
 /// (Shift a tenth) from `band`'s dot, in one host gesture on every gain band's gain; gainless
-/// bands take nothing and are not begun. Nothing on a gainless `band`.
+/// bands take nothing and are not begun. Nothing on a gainless `band`. With Proportional Q
+/// (`couple`) each Bell's Q follows its new gain by the law, and its Q is begun too.
 // VERIFIED (both repeats exact): Ctrl+wheel on a
 // selected dot acts on the whole selection by the gain law, D = ±0.024 dB per notch: on B1's
 // 0 dB dot both +0.024 (additive); on B2's +6.024 dot B2 +0.024, B1 × (1 + 0.024 / 6.024002);
@@ -208,7 +228,7 @@ fn ctrl_gain(
     eq: &EqState,
     band: BandId,
     bands: &[BandId],
-    fine: bool,
+    (fine, couple): (bool, bool),
     notches: f64,
 ) -> Vec<Action> {
     if !eq.snapshot.band(band).params.shape.has_gain() {
@@ -223,10 +243,14 @@ fn ctrl_gain(
         .filter(|(_, p)| p.shape.has_gain())
         .map(|(b, p)| {
             let gain_db = rule.map_or(p.gain_db, |r| r.gain(b, p.gain_db));
-            (b, BandParams { gain_db, ..p })
+            let mut v = BandParams { gain_db, ..p };
+            if coupled(couple, &p) {
+                v.q = gain_q::q_after_gain(p.gain_db, p.q, v.gain_db);
+            }
+            (b, v)
         })
         .collect();
-    gesture(BandParam::Gain, &sets)
+    gesture(BandParam::Gain, &sets, couple)
 }
 
 /// Whether `band` is a Low Cut or a High Cut.
@@ -333,9 +357,19 @@ pub fn on_drag(
 }
 
 /// One host gesture setting `param` of each band in `sets` to its value (clamped): `param` of
-/// every band begun, the sets, then every one ended.
-fn gesture(param: BandParam, sets: &[(BandId, BandParams)]) -> Vec<Action> {
-    let ids: Vec<ParamId> = sets.iter().map(|&(b, _)| ParamId::Band(b, param)).collect();
+/// every band begun, the sets, then every one ended. A band Proportional Q (`couple`) couples is
+/// begun on its gain and its Q, whether or not its coupled value changes (a burst's notches
+/// keep the same set).
+fn gesture(param: BandParam, sets: &[(BandId, BandParams)], couple: bool) -> Vec<Action> {
+    let mut ids: Vec<ParamId> = Vec::with_capacity(sets.len() * 2);
+    for (b, v) in sets {
+        if coupled(couple, v) {
+            ids.push(ParamId::Band(*b, BandParam::Gain));
+            ids.push(ParamId::Band(*b, BandParam::Q));
+        } else {
+            ids.push(ParamId::Band(*b, param));
+        }
+    }
     let mut actions = vec![Action::BeginGesture(ids.clone())];
     actions.extend(sets.iter().map(|&(b, v)| Action::SetBand(b, v.clamp())));
     actions.push(Action::EndGesture(ids));

@@ -97,8 +97,11 @@ fn normalised(field: Field, p: &BandParams) -> f64 {
 }
 
 /// A drag of `band`'s `field` (the group drag a panel knob turn builds, `panel::gesture`):
-/// none for the slope, a band not used, or Q where the panel's Q knob takes nothing.
-fn start(eq: &EqState, band: BandId, field: Field) -> Option<Open> {
+/// none for the slope, a band not used, or Q where the panel's Q knob takes nothing. `couple`:
+/// Proportional Q for it, the caller's decision (the box's drag and wheel pass
+/// `EqState::gain_q`); only gain and Q couple.
+// SauceEQ's own rule (no trace): the box's gain / Q drag and wheel couple as the knobs do.
+fn start(eq: &EqState, band: BandId, field: Field, couple: bool) -> Option<Open> {
     if !eq.is_used(band) {
         return None;
     }
@@ -123,9 +126,11 @@ fn start(eq: &EqState, band: BandId, field: Field) -> Option<Open> {
     };
     let value = normalised(field, &start[0].1);
     let origin = Point::new(0.0, 0.0);
+    let couple = couple && field != Field::Freq;
     let drag = Drag {
         anchor: band,
         origin,
+        coupling: drag::coupling(couple, &start),
         start,
         constraint: Some(constraint),
         kind,
@@ -220,7 +225,7 @@ pub fn drag(
     let mut actions = Vec::new();
     if start_new {
         actions.extend(close(e));
-        e.0 = start(eq, band, field);
+        e.0 = start(eq, band, field, eq.gain_q);
     }
     let ours = |o: &Open| o.drag.anchor == band && o.field == field;
     if !e.0.as_ref().is_some_and(ours) {
@@ -258,7 +263,7 @@ pub fn wheel(
     if field == Field::Slope {
         return slope_wheel(eq, band, notches, fine);
     }
-    let Some(mut o) = start(eq, band, field) else {
+    let Some(mut o) = start(eq, band, field, eq.gain_q) else {
         return Vec::new();
     };
     let delta = normalised_delta(Delta::Notches(notches), fine, &rates());
