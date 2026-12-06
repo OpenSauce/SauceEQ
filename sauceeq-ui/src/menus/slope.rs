@@ -8,12 +8,13 @@
 
 use iced::widget::canvas::{Frame, Path};
 use iced::{Point, Rectangle, Size};
-use sauceeq_dsp::band::{Shape, Slope};
+use sauceeq_dsp::band::{Shape, Slope, SlopeStep, slope_from_index, slope_index};
 use sauceeq_dsp::units::format::format_slope;
 
 use super::{Ink, Item, Model, Row, row_glyph, row_rect, row_text};
 use crate::glyphs::{self, StrokeRule};
 use crate::graph::draw::scales::{CAP_HEIGHT_EM, text_size};
+use crate::param_display::edit;
 use crate::theme;
 use crate::widgets::list;
 
@@ -52,9 +53,12 @@ const _: () = assert!(TAB_OUT == 11.0 && TAB_RADIUS == 5.0 && GRIP_RADIUS == 1.0
 const _: () = assert!(GRIP.width == 2.0 && GRIP.height == 7.0 && GRIP_GAP == 2.0);
 
 /// The rows for a band of `shape` at `slope`: `shape.fixed_slopes()` (the wheel's and the
-/// Alt+Shift click's list), steepest first, the one `slope` shows as marked (by the displayed
-/// value: 12.04 shows as "12" and marks the 12 row, which then snaps it, [`super::choose`]);
-/// `None` for Even Tilt, whose slope text is dimmed (no slope) and stays inert.
+/// Alt+Shift click's list), steepest first, the row nearest `slope` on the host index
+/// (`slope_index`, a row one index step from the next; a tie goes to the steeper row) marked
+/// current — a list value exactly, or a slope in between (the wheel's and the drag's, #21), whose
+/// text that row then shows ([`draw`]); a click on it snaps to the row's own value
+/// ([`super::choose`]). `None` for Even Tilt, whose slope text is dimmed (no slope) and stays
+/// inert. A slope that is not a number marks no row.
 // Bell, Low Cut, High Cut VERIFIED; every other shape's list is
 // the model's, UNVERIFIED.
 #[must_use]
@@ -62,12 +66,101 @@ pub fn rows(shape: Shape, slope: Slope) -> Option<Vec<Row>> {
     if shape == Shape::FlatTilt {
         return None;
     }
-    let shown = slope.quantised();
-    let row = |&s: &Slope| Row {
+    let list = shape.fixed_slopes();
+    let at = slope_index(slope);
+    let off = |i: usize| (slope_index(list[i]) - at).abs();
+    let current = (0..list.len())
+        .filter(|_| at.is_finite())
+        .min_by(|&a, &b| off(a).total_cmp(&off(b)));
+    let row = |(i, &s): (usize, &Slope)| Row {
         item: Item::Slope(s),
-        current: s == shown,
+        current: current == Some(i),
     };
-    Some(shape.fixed_slopes().iter().map(row).collect())
+    Some(list.iter().enumerate().map(row).collect())
+}
+
+/// The drag on the current row (#21): travel inside this many px of the press, up or down, moves
+/// nothing (SauceEQ's own number) …
+pub const DRAG_DEAD_ZONE_PX: f32 = 4.0;
+/// … and past it, one row pitch of travel is this many host-index steps (one list step), up
+/// steeper, measured from the dead zone's edge it left by (so going live moves nothing).
+pub const DRAG_INDEX_PER_ROW: f64 = 1.0;
+/// The most notches one wheel event steps (a bound; the whole list is 200 notches).
+const MAX_NOTCHES: f32 = 400.0;
+const _: () = assert!(DRAG_DEAD_ZONE_PX == 4.0 && DRAG_INDEX_PER_ROW == 1.0);
+/// `slope` on a band of `shape` after a wheel turn of `notches` over the open slope menu (#21):
+/// one fine step of the host index per whole notch, up steeper — the Shift + wheel's step
+/// elsewhere ([`edit::fine_slope`]: 0.05 of the index on its grain, clamped by the shape; one
+/// notch up from 96 is a cut's Brickwall, one notch down from Brickwall is 96).
+#[must_use]
+pub fn nudged(shape: Shape, slope: Slope, notches: f32) -> Slope {
+    let whole = notches.trunc();
+    if !whole.is_finite() {
+        return slope;
+    }
+    let dir = if whole > 0.0 {
+        SlopeStep::Steeper
+    } else {
+        SlopeStep::Shallower
+    };
+    let mut s = slope;
+    // Bounded: at most `MAX_NOTCHES` steps.
+    for _ in 0..whole.abs().min(MAX_NOTCHES) as u32 {
+        s = edit::fine_slope(shape, s, dir);
+    }
+    s
+}
+
+/// The slope a drag of `rows` row pitches up from the press (down negative) sets on a band of
+/// `shape` that had `from` at the press: [`DRAG_INDEX_PER_ROW`] index steps per row from
+/// `from`'s index (Brickwall's is the list's top, 10, a row above 96's), mapped back and clamped
+/// by the shape.
+#[must_use]
+pub fn dragged(shape: Shape, from: Slope, rows: f32) -> Slope {
+    let index = slope_index(from) + f64::from(rows) * DRAG_INDEX_PER_ROW;
+    shape.clamp_slope(slope_from_index(index))
+}
+
+/// A held left press on the slope menu's current row (#21): dead until the pointer has travelled
+/// [`DRAG_DEAD_ZONE_PX`] up or down from the press, then live for good, each position read from
+/// the edge of the dead zone it left by (not added up move by move), so it starts at no travel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowDrag {
+    /// The opening of the menu it was pressed in.
+    pub serial: u64,
+    press_y: f32,
+    /// Once live, the travel up from the press of the dead zone's edge it crossed (± 4 px).
+    edge: Option<f32>,
+}
+
+impl RowDrag {
+    /// A press at window y `press_y` on the current row of the menu opening `serial`.
+    #[must_use]
+    pub fn new(serial: u64, press_y: f32) -> Self {
+        Self {
+            serial,
+            press_y,
+            edge: None,
+        }
+    }
+
+    /// The pointer at window y `y`, the menu's rows `pitch` px apart: the row pitches travelled
+    /// up from the crossed edge once the drag is live, `None` while it is not.
+    pub fn moved(&mut self, y: f32, pitch: f32) -> Option<f32> {
+        let up = self.press_y - y;
+        let edge = match self.edge {
+            Some(edge) => edge,
+            None if up.abs() < DRAG_DEAD_ZONE_PX => return None,
+            None => *self.edge.insert(DRAG_DEAD_ZONE_PX.copysign(up)),
+        };
+        Some((up - edge) / pitch)
+    }
+
+    /// Whether it has left the dead zone (its release keeps the value and the menu open).
+    #[must_use]
+    pub fn live(self) -> bool {
+        self.edge.is_some()
+    }
 }
 
 /// Row `r`'s marker box (row x 4 … 18, y 4 … 17).
@@ -119,7 +212,9 @@ pub fn draw(f: &mut Frame, o: Point, m: &Model, lit: Option<usize>, ink: Ink) {
         if let Some(glyph) = glyph {
             row_glyph(f, glyph, marker_box(r), MARKER_STROKE, ink.of(marker), ink);
         }
-        row_text(f, &format_slope(slope), r.x + TEXT_X, r, font, ink.of(text));
+        // The current row shows the band's slope, a list value or one in between (#21).
+        let shown = if row.current { m.slope } else { slope };
+        row_text(f, &format_slope(shown), r.x + TEXT_X, r, font, ink.of(text));
         if row.current {
             tab = Some(r);
         }

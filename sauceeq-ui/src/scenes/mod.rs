@@ -11,6 +11,7 @@
 //! the harness renders instead.
 
 pub mod bar_states;
+pub mod box_picker;
 pub mod box_states;
 #[cfg(all(test, feature = "render"))]
 mod bypass_tests;
@@ -186,6 +187,9 @@ pub enum Step {
     /// A left press on this setting's value in the open analyzer drawer: its choice list opens
     /// (`crate::menus::analyzer`; `analyzer-list-open`).
     AnalyzerList(crate::hoverpanel::controls::Setting),
+    /// A click on the shape button of this band's box, the band hovered: its shape picker opens
+    /// (`crate::param_display::picker`; `box-picker-open`).
+    BoxPicker(BandId),
 }
 
 /// Moves a [`Step::HeldDrag`] makes: `scripts/pointer.sh moverel` over 600 ms at 8 ms per step
@@ -711,6 +715,12 @@ impl Scene {
                     }
                     continue;
                 }
+                Step::BoxPicker(band) => {
+                    app.state_mut().hover = Some(Hover::band(band));
+                    let event = crate::param_display::Event::Picker { band, size };
+                    app.update(Message::ParamDisplay(event));
+                    continue;
+                }
                 Step::OutputPanel => {
                     use crate::hoverpanel::{Event, Which};
                     let at = Instant::now();
@@ -1158,6 +1168,17 @@ pub fn panel_bell_1k() -> Scene {
         demo: None,
         regions: &Regions::PRODUCT,
     }
+}
+
+/// `panel-link-on`: [`panel_bell_1k`] with Proportional Q switched on by a click on its link
+/// well: the well drawn engaged.
+#[must_use]
+pub fn panel_link_on() -> Scene {
+    let mut scene = panel_bell_1k();
+    let link = crate::panel::PanelButton::ProportionalQ;
+    scene.id = "panel-link-on";
+    scene.state.steps = vec![Step::PanelButton(link)];
+    scene
 }
 
 /// `band-bypassed`: `SET5` at the default 12 dB range with B2 bypassed (Alt+clicked) and
@@ -2123,6 +2144,7 @@ pub fn all() -> Vec<Scene> {
         hover_preview_far_left(),
         bell1_hover(),
         panel_bell_1k(),
+        panel_link_on(),
         band_bypassed(),
         bypassed_1k,
         bypass_restored,
@@ -2173,6 +2195,7 @@ pub fn all() -> Vec<Scene> {
         ld_button_pressed(),
         bar_states::ld_button_pointed_at(),
         box_states::box_states(),
+        box_picker::box_picker_open(),
         preset_save_field_open(),
         preset_list_open(),
         preset_list_open_none_saved(),
@@ -2862,8 +2885,8 @@ mod tests {
     }
 
     /// `slope-menu-hover-12` opens a Low Cut's slope menu at
-    /// 18 dB/oct (row 6 of 10 current) and the menu's row rects put its pointer
-    /// ([`slope_row_12_at`]) on the "12 dB/oct" row (row 7, two rows above the last; on the
+    /// 18 dB/oct (row 7 of 11 current) and the menu's row rects put its pointer
+    /// ([`slope_row_12_at`]) on the "12 dB/oct" row (row 8, two rows above the last; on the
     /// product's slope menu since the list form); the display beneath gets no hover there
     /// (the layer takes the pointer), with no undo state.
     #[test]
@@ -2875,10 +2898,10 @@ mod tests {
         let m = Model::of(app.state(), &Regions::PRODUCT, app.menus()).expect("menu open");
         let place = m.place(s.size).expect("the panel fits");
         let at = s.state.cursor.expect("a pointer");
-        assert_eq!(place.spot(at), Spot::Row(7));
-        let interior = place.frame.row(7).dy;
+        assert_eq!(place.spot(at), Spot::Row(8));
+        let interior = place.frame.row(8).dy;
         let ys = (place.origin.y + interior.0, place.origin.y + interior.1);
-        // Row 7 of 10 lies two 21 px rows and the 6 px pad (block 4 + well 2) above the menu
+        // Row 8 of 11 lies two 21 px rows and the 6 px pad (block 4 + well 2) above the menu
         // block's last row (68 … 48 rows above it: rows from block y 6, no
         // line between them), which stands on the slope menu anchor's bottom row below the
         // band controls' top; their top is H − 157 and the anchor's bottom
@@ -2886,7 +2909,7 @@ mod tests {
         let top = crate::panel::buttons::top_row_on(s.size.height, &Regions::PRODUCT);
         let bottom = top + Regions::PRODUCT.panel_slope_menu.bottom;
         assert_eq!(ys, (bottom - 68.0, bottom - 48.0));
-        assert_eq!(m.rows[7].item, Item::Slope(Slope::DbPerOct(12.0)));
+        assert_eq!(m.rows[8].item, Item::Slope(Slope::DbPerOct(12.0)));
         let current: Vec<Item> = m
             .rows
             .iter()
@@ -2894,7 +2917,7 @@ mod tests {
             .map(|r| r.item)
             .collect();
         assert_eq!(current, [Item::Slope(Slope::DbPerOct(18.0))]);
-        assert!(m.rows[6].current);
+        assert!(m.rows[7].current);
         assert_eq!(app.state().hover, None, "the menu takes the pointer");
         assert!(!app.state().undo.can_undo());
         assert_eq!(by_id(s.id).as_ref(), Some(&s));

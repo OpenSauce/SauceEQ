@@ -9,9 +9,11 @@
 //! and [`Kind::Gain`] / [`Kind::CtrlQ`]; a dot drag uses [`Kind::ByShape`] or [`Kind::CtrlQ`] and
 //! [`Axis::Alt`].
 
-use sauceeq_dsp::band::{BandId, BandParams};
+use sauceeq_dsp::band::{BandId, BandParams, Shape, Slope};
+use sauceeq_dsp::units::q;
 
 use super::constants as k;
+use super::gain_q;
 use super::{Action, Modifiers};
 use crate::backend::{BandParam, ParamId};
 use crate::graph::geometry::Point;
@@ -122,6 +124,43 @@ pub struct Drag {
     pub fine: bool,
     /// Pointer position at the last event.
     pub last: Point,
+    /// Proportional Q ([`EqState::gain_q`]) for this gesture: each coupled band's values at its
+    /// press, the reference both laws read ([`gain_q`]); `None` with it off. Bells only
+    /// ([`coupling`]). Kept apart from `start`: a Shift re-base rewrites `start` and keeps it; a
+    /// Ctrl change and a wheel notch during the drag re-reference it at the values reached
+    /// ([`on_move`], [`on_wheel`]).
+    pub coupling: Option<Vec<(BandId, BandParams)>>,
+}
+
+/// Proportional Q's press reference for a gesture on the bands `start` (values at its press):
+/// with `couple`, each Bell band's values; `None` without. Every other shape, and every
+/// non-Bell band of a mixed selection, moves as with it off.
+#[must_use]
+pub fn coupling(couple: bool, start: &[(BandId, BandParams)]) -> Option<Vec<(BandId, BandParams)>> {
+    couple.then(|| {
+        (start.iter())
+            .filter(|(_, p)| p.shape == Shape::Bell)
+            .copied()
+            .collect()
+    })
+}
+
+/// `band`'s press reference in `d`, if Proportional Q couples it.
+fn reference(d: &Drag, band: BandId) -> Option<BandParams> {
+    let refs = d.coupling.as_ref()?;
+    refs.iter().find(|(b, _)| *b == band).map(|&(_, p)| p)
+}
+
+/// Proportional Q on the values `v` a move gives a coupled band whose press values are `r`:
+/// a gain gesture ([`Kind::ByShape`], [`Kind::Gain`]) sets Q from the new gain, a Q gesture
+/// ([`Kind::CtrlQ`]) the gain from the new Q, each by its law from the press ([`gain_q`]: the
+/// driving value clamped first, the coupled one clamped; the press values give the press's
+/// value back bit for bit).
+fn couple(kind: Kind, r: BandParams, v: &mut BandParams) {
+    match kind {
+        Kind::ByShape | Kind::Gain => v.q = gain_q::q_after_gain(r.gain_db, r.q, v.gain_db),
+        Kind::CtrlQ => v.gain_db = gain_q::gain_after_q(r.gain_db, r.q, v.q),
+    }
 }
 
 /// Where a dot drag's travel counts from (the time rule): the press at `press` (its point
@@ -143,7 +182,8 @@ pub fn travel_from(press: (Point, u64), moved: (Point, u64)) -> Point {
 
 /// The press on `anchor` at `press` passed the threshold at `pos`: the drag, its travel counted
 /// from `from` ([`travel_from`]), and its first actions (exclusive selection of an unselected
-/// dot, the gesture's begin, the first values). Alt's axis is decided from the press.
+/// dot, the gesture's begin, the first values). Alt's axis is decided from the press. `couple`:
+/// Proportional Q for this gesture (the caller's [`EqState::gain_q`]; [`coupling`]).
 #[must_use]
 pub fn start(
     eq: &EqState,
@@ -152,6 +192,7 @@ pub fn start(
     (press, from): (Point, Point),
     pos: Point,
     mods: Modifiers,
+    couple: bool,
 ) -> (Drag, Vec<Action>) {
     let mut actions = Vec::new();
     // VERIFIED: an unselected dot moves alone and becomes the only selection;
@@ -171,6 +212,7 @@ pub fn start(
         anchor,
         origin: from,
         constraint: Some(alt_axis(press, &start, mods)),
+        coupling: coupling(couple, &start),
         start,
         kind: kind_of(mods),
         fine: mods.shift,
@@ -188,7 +230,9 @@ pub fn start(
 /// creates nothing: Alt creation is extended); Ctrl and Shift as on a dot ([`start`]),
 /// and all three read live afterwards ([`on_move`]). `params` stand at `pos`'s column
 /// (`create::on_curve_drag`), so the x travel up to the threshold counts twice and the vertical
-/// travel once (0 dB at the creation).
+/// travel once (0 dB at the creation). `couple` as for [`start`]: a created Bell's Q follows its
+/// gain from 0 dB.
+// SauceEQ's own rule (no trace): the creation drag couples as a dot drag of the new band.
 // VERIFIED (curve-drag traces in every direction and on the diagonal):
 // band x = pointer x + the x travel at the creation event, both directions,
 // for the rest of the drag; gain = the vertical travel from the press 1:1, from 0 dB on a raised
@@ -202,12 +246,14 @@ pub fn start_created(
     origin: Point,
     pos: Point,
     mods: Modifiers,
+    couple: bool,
 ) -> (Drag, Vec<Action>) {
     let start = vec![(band, params)];
     let drag = Drag {
         anchor: band,
         origin,
         constraint: Some(alt_axis(origin, &start, mods)),
+        coupling: coupling(couple, &start),
         start,
         kind: kind_of(mods),
         fine: mods.shift,
@@ -322,7 +368,29 @@ fn rebase_vertical(d: &mut Drag, layout: &Layout) {
     for ((_, start), (_, at)) in d.start.iter_mut().zip(reached) {
         (start.gain_db, start.q) = (at.gain_db, at.q);
     }
+    // Proportional Q re-references there too: the law that now drives starts from the values
+    // reached. SauceEQ's own rule (no trace).
+    let starts = &d.start;
+    if let Some(refs) = &mut d.coupling {
+        for (band, r) in refs.iter_mut() {
+            if let Some((_, s)) = starts.iter().find(|(b, _)| b == band) {
+                (r.gain_db, r.q) = (s.gain_db, s.q);
+            }
+        }
+    }
     d.origin.y = d.last.y;
+}
+
+/// Whether the drag leaves Q alone: one band dragged, and it is a brickwall cut, which has no Q
+/// (its design ignores Q; the panel locks a lone band's Q there, `panel::gesture::q_locked`). Its
+/// plain vertical travel, a Ctrl drag's and a wheel notch during the drag then write no Q, and
+/// the gesture never begins Q ([`params`]). With several bands dragged every Q moves as usual
+/// (the panel's rule for several bands). Only the brickwall: a 0 / 6 dB/oct cut or an Even Tilt,
+/// whose Q the panel also dims, keeps its drag Q.
+// SauceEQ's own rule (no trace): a brickwall cut has no Q.
+#[must_use]
+pub fn q_fixed(d: &Drag) -> bool {
+    matches!(d.start.as_slice(), [(_, p)] if p.slope == Slope::Brickwall)
 }
 
 /// A wheel turn during the drag (`wheel::on_drag`): every dragged band's Q × `factor`
@@ -334,30 +402,60 @@ fn rebase_vertical(d: &mut Drag, layout: &Layout) {
 // and that is clamped, so on a band whose Q the drag does not move (a gain band) a notch acts on
 // the shown Q exactly as outside a drag (the wheel's clamp); on one it moves, past an end of the
 // range, on the start Q.
+///
+/// With Proportional Q each coupled band re-references at the values reached, with the notch's
+/// Q: in a gain → Q drag that is the press reference's Q scaled; in a Q → gain one the notch
+/// adds no gain. Nothing when the drag leaves Q alone ([`q_fixed`]).
+// SauceEQ's own rule (no trace; the approach review's one rule for both drags).
 pub fn on_wheel(d: &mut Drag, layout: &Layout, factor: f64) -> Vec<Action> {
-    let scale = |(_, p): &mut (BandId, BandParams)| {
-        p.q = BandParams {
-            q: p.q * factor,
-            ..*p
-        }
-        .clamp()
-        .q;
-    };
+    if q_fixed(d) {
+        return Vec::new();
+    }
+    // `BandParams::clamp`'s rule for Q.
+    let scaled = |from: f64| q::clamp_q(from * factor, q::Q_DEFAULT);
+    let scale = |(_, p): &mut (BandId, BandParams)| p.q = scaled(p.q);
+    let fixed = (d.constraint.as_ref())
+        .filter(|axis| axis.is_fixed())
+        .cloned();
+    let reached = d
+        .coupling
+        .is_some()
+        .then(|| moved(d, layout, d.last, fixed.clone()));
     d.start.iter_mut().for_each(scale);
     if let Some(Axis::Alt { at_press, .. }) = &mut d.constraint {
         at_press.iter_mut().for_each(scale);
+    }
+    if let Some(reached) = reached {
+        // A Q drag's Q at the last position, from the scaled start (its gain is re-derived).
+        let after = moved(d, layout, d.last, fixed);
+        let kind = d.kind;
+        for (band, r) in d.coupling.iter_mut().flatten() {
+            let at = |list: &[(BandId, BandParams)]| {
+                list.iter().find(|(b, _)| b == band).map(|&(_, p)| p)
+            };
+            if let (Some(was), Some(now)) = (at(&reached), at(&after)) {
+                r.gain_db = was.gain_db;
+                r.q = if kind == Kind::CtrlQ {
+                    now.q
+                } else {
+                    scaled(was.q)
+                };
+            }
+        }
     }
     sets(d, layout, d.last)
 }
 
 /// The parameters the drag can change now: its frequency and the vertical parameter of its kind
 /// (gain or Q) of every band — none for a gainless band in a proportional [`Kind::ByShape`]
-/// drag, whose Q stays; a knob's fixed axis only its own. A dot drag ([`Axis::Alt`])
+/// drag, whose Q stays, nor for a lone brickwall cut ([`q_fixed`]); a knob's fixed axis only its
+/// own. A dot drag ([`Axis::Alt`])
 /// may end on either axis, so it lists both. A dot drag's gesture begins this list at the start;
 /// a Ctrl change, or a Shift re-base that makes the drag additive, may add to it ([`on_move`]).
 #[must_use]
 pub fn params(d: &Drag) -> Vec<ParamId> {
     let additive = is_additive(&d.start, d.anchor);
+    let q_fixed = q_fixed(d);
     let mut out = Vec::new();
     for &(band, p) in &d.start {
         if d.constraint != Some(Axis::Vertical) {
@@ -366,9 +464,17 @@ pub fn params(d: &Drag) -> Vec<ParamId> {
         if d.constraint == Some(Axis::Freq) {
             continue;
         }
+        // A band Proportional Q couples lists both from the gesture's begin, whether or not
+        // its coupled value can change (a burst's notches keep the same set).
+        if reference(d, band).is_some() {
+            out.push(ParamId::Band(band, BandParam::Gain));
+            out.push(ParamId::Band(band, BandParam::Q));
+            continue;
+        }
         let vertical = match d.kind {
             Kind::ByShape | Kind::Gain if p.shape.has_gain() => Some(BandParam::Gain),
             Kind::Gain => None,
+            _ if q_fixed => None,
             Kind::ByShape if !additive => None,
             Kind::ByShape | Kind::CtrlQ => Some(BandParam::Q),
         };
@@ -426,6 +532,7 @@ fn moved(d: &Drag, layout: &Layout, pos: Point, kept: Option<Axis>) -> Vec<(Band
     let db = layout.db_of_y(d.origin.y + dy) - layout.db_of_y(d.origin.y);
     let gains = if dy == 0.0 { None } else { gain_rule(d, db) };
     let additive = is_additive(&d.start, d.anchor);
+    let q_fixed = q_fixed(d);
     // A value the drag does not move stays bit-identical, so the host gets no value for a
     // parameter outside the gesture's list (a knob's fixed axis) and no spurious one.
     d.start
@@ -438,7 +545,7 @@ fn moved(d: &Drag, layout: &Layout, pos: Point, kept: Option<Axis>) -> Vec<(Band
             if let Some(g) = gains.filter(|_| p.shape.has_gain()) {
                 v.gain_db = g.gain(band, p.gain_db);
             }
-            if dy != 0.0 {
+            if dy != 0.0 && !q_fixed {
                 match d.kind {
                     // Up (dy < 0) lowers Q.
                     Kind::CtrlQ => v.q = p.q * k::CTRL_DRAG_Q_PER_PX.powf(-dy),
@@ -454,6 +561,11 @@ fn moved(d: &Drag, layout: &Layout, pos: Point, kept: Option<Axis>) -> Vec<(Band
                     }
                     Kind::ByShape | Kind::Gain => {}
                 }
+            }
+            // Proportional Q from the band's press reference (not `start`, which a Shift
+            // re-base rewrites); unchanged driving value → the reference's value bit for bit.
+            if let Some(r) = reference(d, band) {
+                couple(d.kind, r, &mut v);
             }
             // Edges UNVERIFIED: the parameter ranges clamp.
             (band, v.clamp())
@@ -584,4 +696,256 @@ fn largest(group: &[(BandId, BandParams)], pressed: BandId) -> Option<&(BandId, 
         let is_pressed = (*a == pressed).cmp(&(*b == pressed));
         size.then(is_pressed).then(b.cmp(a))
     })
+}
+
+/// A brickwall cut has no Q ([`q_fixed`]): every Q path of a dot drag, by event sequence through
+/// the display's machine and a mock host. Each case runs the same events on the same band at
+/// 96 dB/oct as the control, whose Q does move.
+#[cfg(test)]
+mod brickwall_q_tests {
+    // Tests may index and panic: a panic is a failed test.
+    #![allow(clippy::indexing_slicing, clippy::panic)]
+
+    use sauceeq_dsp::band::{BandId, BandParams, Shape, Slope};
+
+    use super::super::{Button, InputEvent, Interaction, Modifiers, apply, handle};
+    use crate::backend::{BandParam, Call, DisplayRange, MockBackend, ParamId};
+    use crate::graph::geometry::{Point, node_pos, product_layout};
+    use crate::graph::layout::Layout;
+    use crate::model::EqState;
+
+    const CTRL: Modifiers = Modifiers {
+        shift: false,
+        ctrl: true,
+        alt: false,
+    };
+    const NONE: Modifiers = Modifiers {
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+
+    /// The machine on the product layout, a mock host, `bands` created, the first `selected`
+    /// of them selected.
+    struct Rig {
+        m: Interaction,
+        eq: EqState,
+        mock: MockBackend,
+        layout: Layout,
+        bands: Vec<BandId>,
+        t: u64,
+        press: Point,
+    }
+
+    impl Rig {
+        fn new(bands: &[BandParams], selected: usize) -> Self {
+            let mut eq = EqState::default();
+            eq.snapshot.display_range = DisplayRange::Db30;
+            let bands: Vec<BandId> = bands.iter().filter_map(|&p| eq.create_band(p)).collect();
+            eq.clear_selection();
+            eq.selection.set_many(bands.iter().copied().take(selected));
+            let mock = MockBackend::new(eq.snapshot.clone());
+            Rig {
+                m: Interaction::default(),
+                eq,
+                mock,
+                layout: product_layout(DisplayRange::Db30),
+                bands,
+                t: 0,
+                press: Point::new(0.0, 0.0),
+            }
+        }
+
+        fn q(&self, i: usize) -> f64 {
+            self.eq.snapshot.band(self.bands[i]).params.q
+        }
+
+        fn send(&mut self, event: InputEvent) {
+            let actions = handle(&mut self.m, &self.eq, &self.layout, event);
+            apply(&actions, &mut self.eq, &self.mock);
+        }
+
+        fn press(&mut self, i: usize, mods: Modifiers) {
+            self.press = node_pos(&self.eq.snapshot.band(self.bands[i]).params, &self.layout);
+            self.t += 1;
+            let (pos, t_ms) = (self.press, self.t);
+            self.send(InputEvent::Press {
+                button: Button::Left,
+                pos,
+                mods,
+                clicks: 1,
+                t_ms,
+            });
+        }
+
+        /// A move `dy` px below the press.
+        fn to(&mut self, dy: f64, mods: Modifiers) {
+            self.t += 1;
+            let pos = Point::new(self.press.x, self.press.y + dy);
+            let t_ms = self.t;
+            self.send(InputEvent::Move { pos, mods, t_ms });
+        }
+
+        /// One wheel notch up over the press point, 1 s after the last event.
+        fn notch(&mut self) {
+            self.t += 1000;
+            let (pos, t_ms) = (self.press, self.t);
+            self.send(InputEvent::Scroll {
+                pos,
+                notches: 1.0,
+                mods: NONE,
+                t_ms,
+            });
+        }
+
+        fn release(&mut self) {
+            let pos = self.press;
+            self.send(InputEvent::Release {
+                button: Button::Left,
+                pos,
+                mods: NONE,
+            });
+        }
+
+        /// Host calls on band `i`'s Q: begins and sets.
+        fn q_calls(&self, i: usize) -> usize {
+            let q = ParamId::Band(self.bands[i], BandParam::Q);
+            let calls = self.mock.calls().into_iter();
+            calls
+                .filter(|c| matches!(c, Call::Begin(p) | Call::Set(p, _) if *p == q))
+                .count()
+        }
+
+        /// Whether the host got a begin on band `i`'s frequency (the gesture ran).
+        fn freq_begun(&self, i: usize) -> bool {
+            let f = ParamId::Band(self.bands[i], BandParam::Freq);
+            self.mock
+                .calls()
+                .iter()
+                .any(|c| matches!(c, Call::Begin(p) if *p == f))
+        }
+    }
+
+    /// One case: its name and its events.
+    type Case = (&'static str, fn(&mut Rig));
+
+    fn cut(shape: Shape, slope: Slope, freq_hz: f64) -> BandParams {
+        BandParams {
+            slope,
+            freq_hz,
+            ..BandParams::default_for(shape)
+        }
+    }
+
+    /// Every case's events, on a lone Low Cut at 1 kHz.
+    fn plain(r: &mut Rig) {
+        r.press(0, NONE);
+        r.to(-10.0, NONE);
+        r.to(-60.0, NONE);
+        r.release();
+    }
+    fn ctrl(r: &mut Rig) {
+        r.press(0, CTRL);
+        r.to(-10.0, CTRL);
+        r.to(-30.0, CTRL);
+        r.release();
+    }
+    fn ctrl_mid_drag(r: &mut Rig) {
+        r.press(0, NONE);
+        r.to(-10.0, NONE);
+        r.to(-20.0, CTRL);
+        r.to(-50.0, CTRL);
+        r.release();
+    }
+    fn wheel_held(r: &mut Rig) {
+        r.press(0, NONE);
+        r.to(10.0, NONE);
+        r.notch();
+        r.notch();
+        r.to(12.0, NONE);
+        r.release();
+    }
+
+    // C6: a lone brickwall cut's dot. Its plain vertical drag (gainless: Q × 10 per decade of
+    // travel on any other cut), its Ctrl drag (Kind::CtrlQ), a Ctrl change mid-drag, and the
+    // wheel during a held drag write no Q and never begin it: no host call on Q, Q bit for bit
+    // as before. The gesture still runs (Freq begun). The same events on the cut at 96 dB/oct
+    // move its Q.
+    #[test]
+    fn a_lone_brickwall_cut_drag_writes_no_q() {
+        let cases: [Case; 4] = [
+            ("plain drag", plain),
+            ("Ctrl drag", ctrl),
+            ("Ctrl mid-drag", ctrl_mid_drag),
+            ("wheel during a held drag", wheel_held),
+        ];
+        for shape in [Shape::LowCut, Shape::HighCut] {
+            for (case, events) in cases {
+                let mut wall = Rig::new(&[cut(shape, Slope::Brickwall, 1000.0)], 1);
+                events(&mut wall);
+                assert_eq!(wall.q(0).to_bits(), 1f64.to_bits(), "{shape:?} {case}");
+                assert_eq!(
+                    wall.q_calls(0),
+                    0,
+                    "{shape:?} {case}: {:?}",
+                    wall.mock.calls()
+                );
+                assert!(wall.freq_begun(0), "{shape:?} {case}: the gesture ran");
+                let mut steep = Rig::new(&[cut(shape, Slope::DbPerOct(96.0), 1000.0)], 1);
+                events(&mut steep);
+                assert_ne!(steep.q(0), 1.0, "{shape:?} {case}: control");
+                assert!(steep.q_calls(0) > 0, "{shape:?} {case}: control");
+            }
+        }
+    }
+
+    // C6, not wider: a lone 0 or 6 dB/oct cut and a lone Even Tilt, whose Q the panel also dims,
+    // keep their drag Q (a Ctrl drag moves it); only the brickwall is fixed.
+    #[test]
+    fn only_the_brickwall_fixes_the_drag_q() {
+        let tilt = BandParams::default_for(Shape::FlatTilt);
+        for band in [
+            cut(Shape::LowCut, Slope::DbPerOct(0.0), 1000.0),
+            cut(Shape::HighCut, Slope::DbPerOct(6.0), 1000.0),
+            tilt,
+        ] {
+            let mut r = Rig::new(&[band], 1);
+            ctrl(&mut r);
+            assert_ne!(r.q(0), 1.0, "{band:?}");
+            assert!(r.q_calls(0) > 0, "{band:?}");
+        }
+    }
+
+    // C6, several bands selected (the panel's rule: with several bands the Q turns as usual):
+    // two brickwall cuts selected, the plain drag, the Ctrl drag and the wheel during a held
+    // drag on one's dot move both Qs, each exactly as the same events move two 96 dB/oct cuts'.
+    #[test]
+    fn several_bands_selected_move_a_brickwall_q_as_usual() {
+        let cases: [Case; 3] = [
+            ("plain drag", plain),
+            ("Ctrl drag", ctrl),
+            ("wheel during a held drag", wheel_held),
+        ];
+        for (case, events) in cases {
+            let pair = |slope| {
+                [
+                    cut(Shape::LowCut, slope, 1000.0),
+                    cut(Shape::HighCut, slope, 8000.0),
+                ]
+            };
+            let mut wall = Rig::new(&pair(Slope::Brickwall), 2);
+            events(&mut wall);
+            let mut steep = Rig::new(&pair(Slope::DbPerOct(96.0)), 2);
+            events(&mut steep);
+            for i in 0..2 {
+                assert_ne!(wall.q(i), 1.0, "{case}: band {i}");
+                assert_eq!(
+                    wall.q(i).to_bits(),
+                    steep.q(i).to_bits(),
+                    "{case}: band {i}"
+                );
+                assert!(wall.q_calls(i) > 0, "{case}: band {i}");
+            }
+        }
+    }
 }

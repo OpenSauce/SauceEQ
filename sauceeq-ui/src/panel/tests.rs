@@ -7,7 +7,8 @@ use sauceeq_dsp::band::{BandParams, Shape, Slope};
 use super::widget::{ButtonEvent, Buttons, Route};
 use super::*;
 
-/// GAIN by shape, Even Tilt's Q, Q at 0 / 6 dB/oct and Brickwall, Even Tilt's slope text,
+/// GAIN by shape, Even Tilt's Q, Q at 0 / 6 dB/oct and Brickwall and on a cut below 6,
+/// Even Tilt's slope text,
 /// the gear lit for Bell only, every Low Cut slope dimmed.
 #[test]
 fn dims_by_shape_and_slope() {
@@ -29,6 +30,14 @@ fn dims_by_shape_and_slope() {
         (LowCut, Slope::Brickwall, true, true),
         (LowCut, db(96.0), true, false),
         (LowShelf, db(6.0), false, true),
+        // In-between slopes: a cut below 6 dB/oct runs the ladder (no Q); Band Pass keeps its Q
+        // there; above 6 Q is live.
+        (LowCut, db(3.0), true, true),
+        (HighCut, db(4.5), true, true),
+        (BandPass, db(3.0), true, false),
+        (BandPass, db(6.0), true, false),
+        (LowCut, db(7.5), true, false),
+        (LowShelf, db(7.5), false, false),
     ];
     for (shape, slope, gain, q) in cases {
         let p = BandParams {

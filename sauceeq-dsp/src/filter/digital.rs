@@ -112,11 +112,20 @@ impl Rate {
 pub struct Trig {
     /// `(w.to_bits(), w.sin_cos(), (2.0 * w).sin_cos())`.
     last: Option<(u64, SinCos, SinCos)>,
+    /// The call's brickwall bilinear constant (`brickwall::prewarp`), once per design call.
+    brickwall_k: Option<f64>,
 }
 
 type SinCos = (f64, f64);
 
 impl Trig {
+    /// `brickwall::prewarp(rate.f0, rate.fs)`, computed at the call's first brickwall section.
+    pub(super) fn brickwall_k(&mut self, rate: &Rate) -> f64 {
+        *self
+            .brickwall_k
+            .get_or_insert_with(|| super::brickwall::prewarp(rate.f0, rate.fs))
+    }
+
     /// `v.magnitude_sq(w)`: its expressions, in its order, on the sines and cosines of `w` and
     /// `2.0 * w` (reused when `w` has the bits of the last call).
     fn magnitude_sq(&mut self, v: &Biquad, w: f64) -> f64 {
@@ -187,11 +196,18 @@ pub fn matched(a: &Analog, rate: &Rate, trig: &mut Trig) -> Biquad {
         // The 12 dB/oct rule, with its own handover to the fallback.
         Kind::Bell => return bell(a, f0, fs),
         Kind::BandPass => return band_pass(a, f0, fs),
+        // Exactly elliptic for every f0 (its own prewarp clamp; `filter::digitise` routes it
+        // before both designs).
+        Kind::Brickwall => return super::brickwall::digitise(a, trig.brickwall_k(rate)),
         Kind::Matched | Kind::Notch => {}
     }
     let high_pass = a.num == [1.0, 0.0, 0.0];
     let w0 = rate.w0;
     let first = a.den[0] == 0.0;
+    // The high-pass family `[n0, n1, 0]` (n0 > 0: the in-between Low Cut's pair `[1, a, 0]`)
+    // takes the high-pass solve with its second zero at `−n1/n0` (`high_pass_section`), so the
+    // family is continuous into `[1, 0, 0]`, which keeps today's bits.
+    let hp_family = !first && a.num[2] == 0.0 && a.num[0] > 0.0;
     // Section frequency as a fraction of Nyquist: the higher of its pole and
     // zero radii (geometric mean of the pair for a second-order section). A
     // second-order section's two roots are also the factors `wn` and
@@ -215,7 +231,7 @@ pub fn matched(a: &Analog, rate: &Rate, trig: &mut Trig) -> Biquad {
             1.0,
         ),
         Kind::Notch => (notch(a, f0, fs), 1.0),
-        _ => matched_second(a, rate, pole, high_pass),
+        _ => matched_second(a, rate, pole, hp_family),
     };
     let t_zero = match (zero_decay_analog(a, w0), zero_decay_digital(&v)) {
         (Some(analog), Some(digital)) => {
@@ -245,18 +261,21 @@ pub fn matched(a: &Analog, rate: &Rate, trig: &mut Trig) -> Biquad {
     // set (the stability triangle) and so do min-phase numerators with
     // b0 > 0, so the blend keeps both; `c·[1, −2, 1]` stays in that form.
     // A first-order high-pass (a two-pole biquad, `first_order`) keeps its
-    // DC null `b0 + b1 + b2 = 0` the same way.
-    blend(t, &w, &v, high_pass, first && a.num == [0.0, 1.0, 0.0])
+    // DC null `b0 + b1 + b2 = 0` the same way, and so does the rest of the
+    // high-pass family (`[n0, n1, 0]`, n1 > 0).
+    let dc_null = (first && a.num == [0.0, 1.0, 0.0]) || (hp_family && !high_pass);
+    blend(t, &w, &v, high_pass, dc_null)
 }
 
 /// `t·w + (1 − t)·v`, coefficient by coefficient, keeping a high-pass's
-/// `c·[1, −2, 1]` and a first-order high-pass's DC null exact.
-fn blend(t: f64, w: &Biquad, v: &Biquad, high_pass: bool, first_high_pass: bool) -> Biquad {
+/// `c·[1, −2, 1]` and a DC null (a first-order high-pass, the rest of the
+/// high-pass family) exact.
+fn blend(t: f64, w: &Biquad, v: &Biquad, high_pass: bool, dc_null: bool) -> Biquad {
     let mix = |x: f64, y: f64| t * x + (1.0 - t) * y;
     let b0 = mix(w.b0, v.b0);
     let (b1, b2) = if high_pass {
         (-2.0 * b0, b0)
-    } else if first_high_pass {
+    } else if dc_null {
         // Both numerators vanish at z = 1; keep that null exact.
         let b1 = mix(w.b1, v.b1);
         (b1, -(b0 + b1))
@@ -269,6 +288,23 @@ fn blend(t: f64, w: &Biquad, v: &Biquad, high_pass: bool, first_high_pass: bool)
         b2,
         a1: mix(w.a1, v.a1),
         a2: mix(w.a2, v.a2),
+    }
+}
+
+/// `warped`'s anchor weight for the second-order high-pass family `[n0, n1, 0]` (n0 > 0): 0 at
+/// the high-pass limit `[1, 0, 0]` (the DC-slope anchor, today's high-pass), rising with
+/// `ν = (n1/n0)/√(d2/d0)` (the zero over the pole radius) as `3ν² − 2ν³` to 1 at the pole; 1
+/// for every other section. No list entry has a second-order `[n0, n1, 0]` with n1 > 0, so the
+/// fade can span ν 0 … 1: a narrow fade (ν 1e-3 … 1e-2) left a 10 dB per 0.02 dB/oct cliff at
+/// 0.45·fs beside the even Low Cuts; without the fade the anchor jumps from 0 to f0/fs at the
+/// step (1.46 dB at ν = 1e-9, f0 0.33·fs, Q 0.3: `tests::high_pass_family_limit_is_todays_section`).
+fn anchor_weight(a: &Analog) -> f64 {
+    if a.den[0] != 0.0 && a.num[2] == 0.0 && a.num[0] > 0.0 {
+        let nu = a.num[1] / a.num[0] / (a.den[2] / a.den[0]).sqrt();
+        let x = nu.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    } else {
+        1.0
     }
 }
 
@@ -775,6 +811,7 @@ fn matched_first(a: &Analog, f0: f64, fs: f64) -> Biquad {
 fn matched_second(a: &Analog, rate: &Rate, pole: f64, high_pass: bool) -> (Biquad, f64) {
     let (f0, fs, fm) = (rate.f0, rate.fs, rate.fm);
     if high_pass {
+        // `high_pass` here is the whole high-pass family `[n0, n1, 0]` (`matched`).
         // The fallback also keeps the asymptote and the Nyquist value; it is
         // not reached for any Low Cut section (`tests::low_cut_high_pass_solve_holds`).
         return match high_pass_section(a, f0, fs, fm) {
@@ -847,7 +884,23 @@ fn high_pass_section(a: &Analog, f0: f64, fs: f64, fm: f64) -> Option<Biquad> {
     let (w1, w2) = (TAU * fm / fs, w0 * x2);
     let phi = |w: f64| (0.5 * w).sin().powi(2);
     let (p1, p2) = (phi(w1), phi(w2));
-    let m = |p: f64, x: f64| 0.25 / p - 4.0 * k * k * p / (w0.powi(4) * a.magnitude_sq(x));
+    // With a second zero at `−ν`, `ν = n1/n0`, the numerator is
+    // `c·(1 − z⁻¹)(1 − ρ·z⁻¹)/√ρ`, `ρ = e^(−ν·w0)` (the zero by `z = e^(sT)`, scaled to unity
+    // far above it, as the analog `(s + ν)/s` is), so `|N|² = 4c²φ1((1 − ρ)²/ρ + 4φ1)`: every
+    // change from the `[1, 0, 0]` section is O(ν²) above the zero (unscaled it is O(ν·w0)
+    // everywhere: 1e-3 dB at 1e-4 from the 12 dB/oct step). `c` keeps the x⁴ asymptote. At
+    // ν = 0 exactly today's expressions run (bit for bit); the limit ν → 0 is today's section
+    // (`tests::high_pass_family_limit_is_todays_section`).
+    let nu = a.num[1] / a.num[0];
+    let rho = (-nu * w0).exp();
+    let m = |p: f64, x: f64| {
+        if nu == 0.0 {
+            0.25 / p - 4.0 * k * k * p / (w0.powi(4) * a.magnitude_sq(x))
+        } else {
+            0.25 / p
+                - k * k * ((1.0 - rho).powi(2) / rho + 4.0 * p) / (w0.powi(4) * a.magnitude_sq(x))
+        }
+    };
     let m1 = m(p1, fm / f0);
     let dm = m1 - m(p2, x2);
     let delta = (0.5 * (w2 - w1)).sin() * (0.5 * (w2 + w1)).sin();
@@ -860,11 +913,17 @@ fn high_pass_section(a: &Analog, f0: f64, fs: f64, fm: f64) -> Option<Biquad> {
     let s = mu * delta.sqrt();
     let a2 = 0.25 * mu * mu * dm;
     let a1 = s - 1.0 - a2;
-    let c = k * s / (w0 * w0);
+    let (c, b1, b2) = if nu == 0.0 {
+        let c = k * s / (w0 * w0);
+        (c, -2.0 * c, c)
+    } else {
+        let c = k * s / (w0 * w0 * rho.sqrt());
+        (c, -(1.0 + rho) * c, rho * c)
+    };
     (c.is_finite() && c > 0.0 && a2.abs() < 1.0).then_some(Biquad {
         b0: c,
-        b1: -2.0 * c,
-        b2: c,
+        b1,
+        b2,
         a1,
         a2,
     })
@@ -1192,7 +1251,9 @@ pub fn warped(a: &Analog, f0: f64, fs: f64) -> Biquad {
     let r = if high_pass {
         0.0
     } else {
-        (f0 / fs).min(MAX_REF_FRACTION)
+        // Continuous into the high-pass anchor for the rest of the high-pass family
+        // (`anchor_weight`; 1 for every other section, so `* 1.0` keeps their bits).
+        (f0 / fs).min(MAX_REF_FRACTION) * anchor_weight(a)
     };
     let sa = (PI * r).sin().powi(2);
     let sinc = if r > 0.0 { (PI * r).sin() / r } else { PI };
@@ -1441,6 +1502,72 @@ mod tests {
             }
         }
         assert!(calls > 100_000, "{calls}");
+    }
+
+    // The high-pass family's limit: a pair `[1, ν, 0]` with ν = 1e-9 realises within 1e-12 dB
+    // of today's `[1, 0, 0]` section beyond the analog's own change `1 + ν²/x²` (the
+    // conversion's change is O(ν²) above the zero), over Q 0.3 / 0.707 /
+    // 4, f0 20 Hz … 0.45·fs, 44.1 / 48 / 96 kHz, 10 Hz … 0.4999·fs where today's section is
+    // above −40 dB (measured 3e-15 dB); below that, within 1e-9 dB (measured 7.2e-11 dB, the
+    // `warped` blend's deep stopband at 0.33·fs). Both keep the DC null, so
+    // |N|² is read in its factored form `4φ·((b0 − b2)² + 4·b0·b2·φ)`: summing the coefficients
+    // at `e^(−jw)` loses ε/w² of |N| near DC (5e-10 dB at 10 Hz of 44.1 kHz) for either
+    // section, which is the evaluation, not the design.
+    #[test]
+    fn high_pass_family_limit_is_todays_section() {
+        let dc_null_mag_sq = |b: &Biquad, w: f64| {
+            assert!((b.b0 + b.b1 + b.b2).abs() <= 1e-14 * b.b0, "{b:?}");
+            let phi = (0.5 * w).sin().powi(2);
+            let num = 4.0 * phi * ((b.b0 - b.b2).powi(2) + 4.0 * b.b0 * b.b2 * phi);
+            let den = Biquad {
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
+                ..*b
+            };
+            num * den.magnitude_sq(w)
+        };
+        let (mut checked, mut worst, mut deep) = (0, 0.0f64, 0.0f64);
+        for fs in [44_100.0, 48_000.0, 96_000.0] {
+            for q in [0.3, std::f64::consts::FRAC_1_SQRT_2, 4.0] {
+                let den = [1.0, 1.0 / q, 1.0];
+                let mut f0 = 20.0;
+                while f0 <= 0.45 * fs {
+                    let rate = Rate::new(f0, fs);
+                    let today = Analog {
+                        num: [1.0, 0.0, 0.0],
+                        den,
+                        kind: Kind::Matched,
+                    };
+                    let near = Analog {
+                        num: [1.0, 1e-9, 0.0],
+                        ..today
+                    };
+                    let t = matched(&today, &rate, &mut Trig::default());
+                    let n = matched(&near, &rate, &mut Trig::default());
+                    let mut f = 10.0;
+                    while f < 0.4999 * fs {
+                        let w = TAU * f / fs;
+                        let x = f / f0;
+                        let analog = 10.0 * (1e-18 / (x * x)).ln_1p() / std::f64::consts::LN_10;
+                        let d =
+                            10.0 * (dc_null_mag_sq(&n, w) / dc_null_mag_sq(&t, w)).log10() - analog;
+                        let level = 10.0 * dc_null_mag_sq(&t, w).log10();
+                        if level > -40.0 {
+                            assert!(d.abs() <= 1e-12, "{fs} Q {q} f0 {f0} at {f}: {d:e} dB");
+                            worst = worst.max(d.abs());
+                        } else {
+                            deep = deep.max(d.abs());
+                        }
+                        checked += 1;
+                        f *= 2f64.powf(1.0 / 24.0);
+                    }
+                    f0 *= 2f64.powf(0.5);
+                }
+            }
+        }
+        assert!(deep <= 1e-9, "{deep:e} dB below -40 dB");
+        assert!(checked > 20_000, "{checked}, worst {worst:e} dB");
     }
 
     // `first_order` has a stable real solution for every first-order section

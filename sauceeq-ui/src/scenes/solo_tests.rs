@@ -362,23 +362,22 @@ fn solo_off_draws_as_without_the_flag() {
     assert!(shot(&scene(true)).rgba != off.rgba, "Solo on does show");
 }
 
-/// Continuation ruling 1: a band the processor does not solo (B1 a Low Cut 100 Hz at 0 dB/oct
-/// or at a fractional slope) shows no solo picture: the frame equals the one with Solo off.
+/// Continuation ruling 1: a band the processor does not solo (B1 a Low Cut 100 Hz at 0 dB/oct;
+/// a fractional slope designs and is heard) shows no solo picture: the frame equals the one
+/// with Solo off.
 #[test]
 fn a_band_the_processor_does_not_solo_draws_nothing() {
-    for slope in [0.0, 30.5] {
-        let cut = |solo| {
-            let mut s = scene(solo);
-            s.state.snapshot.bands[0].params = BandParams {
-                shape: Shape::LowCut,
-                slope: Slope::DbPerOct(slope),
-                freq_hz: 100.0,
-                gain_db: 0.0,
-                q: 1.0,
-                enabled: true,
-            };
-            shot(&s)
+    let cut = |solo| {
+        let mut s = scene(solo);
+        s.state.snapshot.bands[0].params = BandParams {
+            shape: Shape::LowCut,
+            slope: Slope::DbPerOct(0.0),
+            freq_hz: 100.0,
+            gain_db: 0.0,
+            q: 1.0,
+            enabled: true,
         };
-        assert!(cut(true).rgba == cut(false).rgba, "{slope} dB/oct");
-    }
+        shot(&s)
+    };
+    assert!(cut(true).rgba == cut(false).rgba, "0 dB/oct");
 }

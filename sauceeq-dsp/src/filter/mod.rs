@@ -8,6 +8,7 @@
 //! in-scope overlays (`tests/reference_curves.rs`). Everything is `f64`,
 //! fixed-size and allocation free.
 
+pub mod brickwall;
 mod cache;
 mod digital;
 pub mod prototype;
@@ -18,7 +19,7 @@ mod rule;
 
 use crate::band::{BandParams, Shape};
 pub(crate) use cache::Cache;
-use prototype::Analog;
+use prototype::{Analog, Kind};
 
 /// Analog → digital mapping of each section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -147,15 +148,12 @@ impl Sections {
 /// Why a band has no design yet (each goes to the task named).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unsupported {
-    /// Brickwall cuts.
+    /// A Brickwall slope on a shape other than Low / High Cut (the brickwall is a cut only:
+    /// [`brickwall`]).
     Brickwall,
-    /// A slope that is not a multiple of 6 dB/oct or above 96, a Bell slope
-    /// below 12, or a Notch / Band Pass slope that is an odd multiple of 6
-    /// from 42 (not a list entry; fractional slopes have no design). Notch and
-    /// Band Pass 6 / 18 / 30 design (Band Pass 6 the ladder;
-    /// `prototype::slope_order`). Every Bell slope from 12 to 96 in
-    /// steps of 6 has a design within [`MAX_SECTIONS`] (the half orders 42…90
-    /// included).
+    /// A slope below 0 or above 96 dB/oct, or a Bell slope below 12. Every shape designs at
+    /// every slope from 0 to 96 dB/oct, the Bell from 12 (between two 6 dB/oct steps the gain
+    /// shapes interpolate the steps' designs; `prototype::slope_order`), within [`MAX_SECTIONS`].
     Slope(f32),
 }
 
@@ -297,6 +295,10 @@ pub fn unsupported(band: &BandParams) -> Option<Unsupported> {
 }
 
 fn digitise(a: &Analog, design: Design, rate: &digital::Rate, trig: &mut digital::Trig) -> Biquad {
+    if a.kind == Kind::Brickwall {
+        // The same bilinear map under both designs (not the shared 0.45·fs prewarp clamp).
+        return brickwall::digitise(a, trig.brickwall_k(rate));
+    }
     match design {
         Design::Bilinear => digital::bilinear(a, rate.f0, rate.fs),
         Design::Matched => digital::matched(a, rate, trig),
@@ -396,23 +398,39 @@ mod tests {
 
     #[test]
     fn unsupported_is_reported() {
-        // Notch 42: an odd multiple of 6 that is not a list entry (Notch 18 designs:
-        // the half-order design).
-        let mut b = band(Shape::Notch, 42.0, 1000.0, 0.0, 1.0);
+        // Bell 9: below the Bell's 12 dB/oct (every shape designs between the steps).
+        let mut b = band(Shape::Bell, 9.0, 1000.0, 6.0, 1.0);
         assert_eq!(
             design(&b, Design::Matched, 48e3),
-            Err(Unsupported::Slope(42.0))
+            Err(Unsupported::Slope(9.0))
         );
-        b.shape = Shape::LowCut;
+        // Brickwall designs on the cuts only (Even Tilt has no slope: it ignores it).
         b.slope = Slope::Brickwall;
-        assert_eq!(
-            design(&b, Design::Matched, 48e3),
-            Err(Unsupported::Brickwall)
-        );
+        for shape in Shape::ALL {
+            b.shape = shape;
+            let cut = matches!(shape, Shape::LowCut | Shape::HighCut);
+            for d in Design::ALL {
+                match design(&b, d, 48e3) {
+                    Ok(s) if cut => assert_eq!(s.as_slice().len(), brickwall::SECTIONS),
+                    Ok(_) if shape == Shape::FlatTilt => {}
+                    Err(Unsupported::Brickwall) if !cut => {}
+                    other => panic!("{shape:?} {d:?}: {other:?}"),
+                }
+            }
+            assert_eq!(unsupported(&b).is_none(), cut || shape == Shape::FlatTilt);
+        }
+        // Between the steps a gain shape designs with the upper step's sections (36: three),
+        // and so does a cut.
+        b.shape = Shape::LowShelf;
         b.slope = Slope::DbPerOct(30.5);
         assert_eq!(
-            design(&b, Design::Matched, 48e3),
-            Err(Unsupported::Slope(30.5))
+            design(&b, Design::Matched, 48e3).map(|s| s.as_slice().len()),
+            Ok(3)
+        );
+        b.shape = Shape::LowCut;
+        assert_eq!(
+            design(&b, Design::Matched, 48e3).map(|s| s.as_slice().len()),
+            Ok(3)
         );
     }
 }

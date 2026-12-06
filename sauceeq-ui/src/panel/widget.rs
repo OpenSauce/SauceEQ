@@ -18,6 +18,7 @@
 //! beneath.
 
 use std::cell::Cell;
+use std::time::Instant;
 
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::layout::{self, Layout};
@@ -284,11 +285,11 @@ pub fn button_lit(
     let wells = |b: &B| {
         matches!(
             b,
-            B::Previous | B::Next | B::Bypass | B::Shape | B::Slope | B::Gear | B::Delete
+            B::Previous | B::Next | B::Bypass | B::Shape | B::Slope | B::ProportionalQ | B::Delete
         )
     };
     let b = on.filter(wells)?;
-    if b == B::Gear && link_dimmed {
+    if b == B::ProportionalQ && link_dimmed {
         None
     } else if buttons.pressed == Some(b) && !press_acts_at_once(b) {
         Some(Lit::Pressed(b))
@@ -308,11 +309,6 @@ pub fn button_lit(
 pub fn press_acts_at_once(b: PanelButton) -> bool {
     b.acts_on_press() || matches!(b, PanelButton::Shape | PanelButton::Slope)
 }
-
-/// Proportional Q's on state for the shown band ("on"): main has no
-/// switch for it yet, so it is off. The on states are drawn from
-/// [`well_state`]'s `link_on` and tested with it set.
-const LINK_ON: bool = false;
 
 /// Whether the Proportional Q well of `m` is dimmed: it is available for a Bell
 /// only (`Dims::gear`, every slope), and dims with the knob group while the band is bypassed.
@@ -340,7 +336,7 @@ impl Well {
     pub fn button(self) -> PanelButton {
         match self {
             Self::Bypass => PanelButton::Bypass,
-            Self::Link => PanelButton::Gear,
+            Self::Link => PanelButton::ProportionalQ,
             Self::Delete => PanelButton::Delete,
         }
     }
@@ -641,7 +637,7 @@ impl Buttons {
 /// A wheel turn of `notches` (up positive, `fine` with Shift) on the panel's slope text, the
 /// menu `menu` open: the slope steps exactly as the parameter box's slope value does
 /// ([`edit::step_slopes`]: the shape's fixed list, up steeper, stopping at both ends, one host
-/// gesture per event, a touchpad's fraction nothing, Shift nothing yet) on the shown band and
+/// gesture per event, a touchpad's fraction nothing; Shift the fine step) on the shown band and
 /// every other selected used band — the bands a slope-menu choice takes (`menus::choose`).
 /// Nothing when no band is shown, when the shown band's slope text is dimmed (no slope: Flat
 /// Tilt), or with the slope menu open.
@@ -730,6 +726,8 @@ pub(crate) struct State {
     buttons: Buttons,
     /// Shift held (the slope-text wheel's `fine`), from the modifier events.
     shift: bool,
+    /// When the panel saw its first slope-text notch: the clock of the notches' `t_ms`.
+    epoch: Option<Instant>,
     /// The hump's border centreline polygon centred on x 0.5, the window height and the
     /// outline it is for (the reference layout's body, [`PanelBody::Hump`]).
     outline: Option<(f32, PanelOutline, Vec<Point>)>,
@@ -744,6 +742,13 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Whole milliseconds (truncated) from the panel's first slope-text notch to `now`: a notch's
+    /// `t_ms` (the undo gate joins notches up to 525 ms apart).
+    fn wheel_ms(&mut self, now: Instant) -> u64 {
+        let since = now.saturating_duration_since(*self.epoch.get_or_insert(now));
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// Whether `p` is inside the hump `outline` centred on `c` in a window `h` tall.
     pub(crate) fn hit_hump(&mut self, h: f32, outline: PanelOutline, c: f32, p: Point) -> bool {
         let (_, _, polygon) = self
@@ -881,8 +886,12 @@ impl Widget<Message, Theme, Renderer> for Panel {
                     shell.request_redraw();
                 }
                 if let Some(notches) = notches {
-                    let fine = state.shift;
-                    shell.publish(Message::PanelSlopeWheel { notches, fine });
+                    let (fine, t_ms) = (state.shift, state.wheel_ms(Instant::now()));
+                    shell.publish(Message::PanelSlopeWheel {
+                        notches,
+                        fine,
+                        t_ms,
+                    });
                 }
                 route
             }
@@ -998,7 +1007,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
             m.multi,
             m.menu,
             lit,
-            LINK_ON,
+            m.gain_q,
             theme::palette(),
         );
         if state.drawn.replace(Some(face)) != Some(face) {
@@ -1075,7 +1084,7 @@ fn draw_under(
         label(frame, k.label(), k.label_line(o, regions), colour);
     }
     if regions.panel_body == PanelBody::Block {
-        draw_wells(frame, o, m, lit, LINK_ON);
+        draw_wells(frame, o, m, lit, m.gain_q);
         draw_wide_wells(frame, o, m, lit);
         draw_number_block(frame, o, m, lit);
     }

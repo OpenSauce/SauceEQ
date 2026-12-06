@@ -170,6 +170,38 @@ const _: () = assert!(BOX_STEP_MARK_SHIFT == 4.0);
 // w − 39 to the right inset w − 6.
 const _: () = assert!(2.0 * BOX_STEP_W + 3.0 == 39.0 - BOX_INSET);
 
+// ---- the shape picker -------------------------------------------------
+
+/// The shape picker's size, px (`--sz-pick-w` × `--sz-pick-h`): five cells by two and the pad.
+pub const PICK_SIZE: (f32, f32) = (126.0, 46.0);
+/// Its corner radius, px (`--sz-pick-r`, the box's `--r-box`).
+pub const PICK_RADIUS: f32 = 12.0;
+/// One cell, px (`--sz-pick-cell-w` × `--sz-pick-cell-h`).
+pub const PICK_CELL: (f32, f32) = (22.0, 18.0);
+/// A cell's corner radius, px (`--sz-pick-cell-r`).
+pub const PICK_CELL_RADIUS: f32 = 5.0;
+/// The first cell's offset from the picker's top-left corner, px (`--sz-pick-pad`).
+pub const PICK_PAD: f32 = 4.0;
+/// Between two cells, across and down, px (`--sz-pick-gap`).
+pub const PICK_GAP: f32 = 2.0;
+/// From one cell to the next across and down, px: a cell and the gap.
+pub const PICK_PITCH: (f32, f32) = (PICK_CELL.0 + PICK_GAP, PICK_CELL.1 + PICK_GAP);
+/// The clear rows between the picker and its box, above it or below it, px (`--sz-pick-off`).
+pub const PICK_OFF: f32 = 4.0;
+/// Cells per row.
+pub const PICK_COLUMNS: usize = 5;
+/// A cell's shape mark, px (`--sz-pick-mark-w` × `-h`): 4o's shape mark.
+pub const PICK_MARK: (f32, f32) = (14.0, 9.0);
+
+const _: () = assert!(PICK_SIZE.0 == 126.0 && PICK_SIZE.1 == 46.0 && PICK_RADIUS == 12.0);
+const _: () = assert!(PICK_CELL.0 == 22.0 && PICK_CELL.1 == 18.0 && PICK_CELL_RADIUS == 5.0);
+const _: () = assert!(PICK_PAD == 4.0 && PICK_PITCH.0 == 24.0 && PICK_PITCH.1 == 20.0);
+const _: () = assert!(PICK_GAP == 2.0 && PICK_OFF == 4.0);
+const _: () = assert!(PICK_COLUMNS == 5 && PICK_MARK.0 == 14.0 && PICK_MARK.1 == 9.0);
+// The pad closes the picker on every side: 4 + 4 · 24 + 22 + 4 = 126, 4 + 20 + 18 + 4 = 46.
+const _: () = assert!(PICK_PAD * 2.0 + 4.0 * PICK_PITCH.0 + PICK_CELL.0 == PICK_SIZE.0);
+const _: () = assert!(PICK_PAD * 2.0 + PICK_PITCH.1 + PICK_CELL.1 == PICK_SIZE.1);
+
 // ---- frame -------------------------------------------------------
 
 /// Outline corner radius (`--r-box`).

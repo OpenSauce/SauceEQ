@@ -22,6 +22,8 @@ pub mod constants;
 pub mod create;
 pub mod drag;
 pub mod gain_q;
+#[cfg(test)]
+mod gain_q_gesture_tests;
 pub mod hit;
 pub mod hover;
 pub mod lasso;
@@ -213,6 +215,12 @@ pub enum Action {
     /// to move after a Ctrl change ([`drag::on_move`]). Not a new gesture: the app's
     /// undo gate keeps one undo state and the gesture's `EndGesture` ends them.
     ExtendGesture(Vec<ParamId>),
+    /// Names parameters of the open gesture, begun in an earlier batch, that this batch's
+    /// `SetBand`s of their bands write instead of [`CONTINUING`]'s (only the named ones), with no
+    /// host begin: the slope menu's drag
+    /// (`menus::Menus`), whose later moves and Escape set the slopes it began. The app's undo
+    /// gate takes it only from the open gesture's owner and for parameters that gesture holds.
+    ContinueGesture(Vec<ParamId>),
     /// Gives a band these values inside the open gesture; changed parameters reach the host.
     SetBand(BandId, BandParams),
     /// Closes the gesture opened on these parameters.
@@ -404,7 +412,8 @@ pub fn handle(
                 let (origin, target) = (*origin, *target);
                 if let Target::Node(band) = target {
                     let from = drag::travel_from((origin, *pressed_ms), (pos, t_ms));
-                    let (d, actions) = drag::start(eq, layout, band, (origin, from), pos, mods);
+                    let (d, actions) =
+                        drag::start(eq, layout, band, (origin, from), pos, mods, eq.gain_q);
                     m.drag_begun = drag::params(&d);
                     m.mode = Mode::DragNode(d);
                     actions
@@ -589,7 +598,7 @@ pub fn handle(
             _ if hit::hit(eq, layout, pos) == Target::FreqScale => Vec::new(),
             _ => {
                 let turn = wheel::Turn::new(notches, mods, t_ms, &mut m.last_q_notch_ms);
-                let mut actions = wheel::on_scroll(eq, layout, pos, turn);
+                let mut actions = wheel::on_scroll(eq, layout, pos, turn, eq.gain_q);
                 if !actions.is_empty() {
                     let (layout, preview) = (*layout, m.preview_at(pos));
                     let readout = m.shows_readout();
@@ -899,7 +908,7 @@ fn curve_drag(
     let freqs = eq.used_bands().into_iter();
     let freqs = freqs.map(|b| eq.snapshot.band(b).params.freq_hz);
     let params = create::on_curve_drag(layout, pos.x, freqs);
-    let (d, start) = drag::start_created(layout, band, params, origin, pos, mods);
+    let (d, start) = drag::start_created(layout, band, params, origin, pos, mods, eq.gain_q);
     m.drag_begun = drag::params(&d);
     m.mode = Mode::DragNode(d);
     // A paired press right after the release acts on this band, as after a click's creation: it
@@ -997,6 +1006,8 @@ pub fn apply(actions: &[Action], eq: &mut EqState, backend: &dyn ParamBackend) {
             // host, it narrows nothing, so the batch's `SetBand` still writes every field that
             // gesture moves ([`CONTINUING`]) — a move that turns on Ctrl also moves the frequency.
             Action::ExtendGesture(ids) => ids.iter().for_each(|&p| backend.begin_edit(p)),
+            // Already begun on the host: names what this batch's `SetBand`s of those bands write.
+            Action::ContinueGesture(ids) => open.extend(ids),
             Action::SetBand(band, to) => set_band(eq, backend, band, &to, &open),
             Action::EndGesture(ids) => {
                 open.retain(|p| !ids.contains(p));

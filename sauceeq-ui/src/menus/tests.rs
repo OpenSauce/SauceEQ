@@ -50,17 +50,17 @@ fn slopes(rows: &[Row]) -> Vec<Slope> {
     rows.iter().map(slope).collect()
 }
 
-// Bell 96, 72, 48, 36, 30, 24, 18, 12 (12 current); Low Cut 96, 72, 48, 36, 30, 24, 18, 12, 6, 0
-// (12 current; no Brickwall row until its filter exists); High Cut identical (72 current, the
-// second row).
+// Bell 96, 72, 48, 36, 30, 24, 18, 12 (12 current); Low Cut Brickwall, 96, 72, 48, 36, 30, 24,
+// 18, 12, 6, 0 (12 current); High Cut identical (72 current, the third row).
 #[test]
 fn slope_menu_rows_bell_and_cuts() {
     let bell = [96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0].map(DB);
-    let cut = [96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(DB);
+    let mut cut = vec![Slope::Brickwall];
+    cut.extend([96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(DB));
     let cases = [
         (Bell, DB(12.0), bell.to_vec(), 7),
-        (LowCut, DB(12.0), cut.to_vec(), 7),
-        (HighCut, DB(72.0), cut.to_vec(), 1),
+        (LowCut, DB(12.0), cut.clone(), 8),
+        (HighCut, DB(72.0), cut, 2),
     ];
     for (shape, slope, want, current) in cases {
         let rows = slope::rows(shape, slope).expect("a slope menu");
@@ -91,9 +91,11 @@ fn slope_menu_rows_of_the_other_shapes_unverified() {
         assert_eq!(slopes(&rows), want, "{shape:?}");
     }
     assert_eq!(slope::rows(FlatTilt, DB(12.0)), None);
-    // A slope no row shows marks none (INFERRED).
+    // A slope in between marks its nearest row on the host index, which shows it (#21: the
+    // wheel's and the drag's live text; it marked none before).
     let rows = slope::rows(Bell, DB(14.3)).expect("menu");
-    assert!(rows.iter().all(|r| !r.current));
+    let marked: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].current).collect();
+    assert_eq!(marked, [7], "14.3 marks the 12 row");
     // One shown as a row's value marks that row.
     let rows = slope::rows(Bell, DB(12.04)).expect("menu");
     assert!(rows[7].current);
@@ -111,23 +113,24 @@ fn set_slope(actions: &[crate::graph::interaction::Action]) -> Option<Slope> {
     slope
 }
 
-// Until the brickwall cut is built no path sets Brickwall on a Low or High Cut: its slope menu
-// starts at 96 dB/oct; the typed text "brickwall", a slope row asking for Brickwall, the wheel
-// at the top of the list and a loaded preset holding Brickwall all end at 96 dB/oct; the
-// Alt+Shift step from the top wraps to 6, as on every other list.
+// Every path reaches Brickwall on a Low or High Cut: its slope menu starts with the Brickwall
+// row; the typed text "brickwall" and that row set it (nothing when it already is); the wheel
+// steps up to it and no further; the Alt+Shift step goes 96 → Brickwall → 6; a loaded preset
+// holding the word keeps it. On a Bell the same row asks 96 dB/oct (no Brickwall row there).
 #[test]
-fn brickwall_reaches_no_cut_until_its_filter_exists() {
+fn brickwall_is_reached_on_a_cut_by_every_path() {
     use crate::graph::interaction::clicks::steeper_slope;
     use crate::param_display::edit::step_slopes;
     use crate::widgets::entry_logic::{FieldId, FieldValue, parse_field};
-    let list = [96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(DB);
+    let mut list = vec![Slope::Brickwall];
+    list.extend([96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(DB));
     for cut in [LowCut, HighCut] {
         let rows = slope::rows(cut, DB(12.0)).expect("a slope menu");
         assert_eq!(slopes(&rows), list, "{cut:?}: the rows");
-        for from in [12.0, 96.0] {
+        for from in [DB(12.0), DB(96.0), Slope::Brickwall] {
             let mut eq = EqState::default();
             let params = BandParams {
-                slope: DB(from),
+                slope: from,
                 ..BandParams::default_for(cut)
             };
             let band = eq.create_band(params).expect("a free slot");
@@ -135,18 +138,23 @@ fn brickwall_reaches_no_cut_until_its_filter_exists() {
             let typed = parse_field(FieldId::Slope, "brickwall");
             assert_eq!(typed, Some(FieldValue::Slope(Slope::Brickwall)));
             let asked = choose(&eq, band, Item::Slope(Slope::Brickwall));
-            let want = (from != 96.0).then_some(DB(96.0));
+            let want = (from != Slope::Brickwall).then_some(Slope::Brickwall);
             assert_eq!(
                 set_slope(&asked),
                 want,
-                "{cut:?} from {from}: typed or a row"
+                "{cut:?} from {from:?}: typed or a row"
             );
-            // The wheel: up to 96 and no further.
+            // The wheel: up to Brickwall and no further (12 → Brickwall is 8 steps).
             let wheel = step_slopes(&eq, &[band], 12.0, false);
-            assert_eq!(set_slope(&wheel), want, "{cut:?} from {from}: the wheel");
+            assert_eq!(set_slope(&wheel), want, "{cut:?} from {from:?}: the wheel");
         }
         assert_eq!(steeper_slope(cut, DB(72.0)), DB(96.0), "{cut:?}");
-        assert_eq!(steeper_slope(cut, DB(96.0)), DB(6.0), "{cut:?}: the wrap");
+        assert_eq!(steeper_slope(cut, DB(96.0)), Slope::Brickwall, "{cut:?}");
+        assert_eq!(
+            steeper_slope(cut, Slope::Brickwall),
+            DB(6.0),
+            "{cut:?}: the wrap"
+        );
         let text = format!(
             r#"{{ "format": 1, "bands": [ {{ "band": 1, "shape": "{}", "slope": "brickwall",
                 "freq_hz": 1000, "gain_db": 0, "q": 1, "enabled": true }} ],
@@ -158,10 +166,14 @@ fn brickwall_reaches_no_cut_until_its_filter_exists() {
         let band = preset.bands[0].expect("band 1");
         assert_eq!(
             (band.shape, band.slope),
-            (cut, DB(96.0)),
+            (cut, Slope::Brickwall),
             "{cut:?}: a loaded preset"
         );
     }
+    let mut eq = EqState::default();
+    let bell = (eq.create_band(BandParams::default_for(Bell))).expect("a free slot");
+    let asked = choose(&eq, bell, Item::Slope(Slope::Brickwall));
+    assert_eq!(set_slope(&asked), Some(DB(96.0)), "Bell: 96, not Brickwall");
 }
 
 // Row clicks apply the Ctrl+Alt dot click's shape rule (`AltClick::CycleShape`): the slope is

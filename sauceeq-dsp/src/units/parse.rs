@@ -791,6 +791,11 @@ mod tests {
             ("18 dB", Slope::DbPerOct(18.0)),
             // Decimal comma; "3.5 dB/oct".
             ("3,5", Slope::DbPerOct(3.5)),
+            // In-between slopes, as typed and as shown (approach §5).
+            ("7,75", Slope::DbPerOct(7.75)),
+            ("7.75", Slope::DbPerOct(7.75)),
+            ("7.8 dB/oct", Slope::DbPerOct(7.8)),
+            ("15.0 dB/oct", Slope::DbPerOct(15.0)),
             // "Brickwall", case-insensitive.
             ("Brickwall", Slope::Brickwall),
             ("brickwall", Slope::Brickwall),

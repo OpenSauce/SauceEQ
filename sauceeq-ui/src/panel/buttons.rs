@@ -73,8 +73,8 @@ pub enum PanelButton {
     Shape,
     /// The slope text: opens / closes the slope menu (`crate::menus`).
     Slope,
-    /// Gain-Q gear (extended; inert).
-    Gear,
+    /// The Proportional Q well (the gear's cell): its click toggles `EqState::gain_q`.
+    ProportionalQ,
     /// ‹: the previous band.
     Previous,
     /// The band number (click UNVERIFIED; inert).
@@ -114,7 +114,7 @@ pub const BLOCK_CELLS: [(PanelButton, Cells); 7] = [
     (PanelButton::Bypass, cells(60.0, 85.0, 8.0, 33.0)),
     (PanelButton::Shape, cells(92.0, 216.0, 8.0, 33.0)),
     (PanelButton::Slope, cells(223.0, 302.0, 9.0, 32.0)),
-    (PanelButton::Gear, cells(309.0, 334.0, 8.0, 33.0)),
+    (PanelButton::ProportionalQ, cells(309.0, 334.0, 8.0, 33.0)),
     (PanelButton::Previous, cells(11.0, 28.0, 90.0, 111.0)),
     (PanelButton::Next, cells(33.0, 50.0, 90.0, 111.0)),
     (PanelButton::Delete, cells(407.0, 432.0, 8.0, 33.0)),
@@ -192,7 +192,8 @@ pub fn on_click(eq: &EqState, button: PanelButton) -> Vec<Action> {
         PanelButton::Previous => step(eq, false),
         PanelButton::Next => step(eq, true),
         PanelButton::Delete => delete(eq),
-        // ⏻ (its press), the number (UNVERIFIED), gear, stereo, scissors.
+        // ⏻ (its press), the number (UNVERIFIED), stereo, scissors; Proportional Q is no
+        // parameter (`SauceApp` toggles `EqState::gain_q`).
         _ => Vec::new(),
     }
 }

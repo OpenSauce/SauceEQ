@@ -80,8 +80,8 @@ pub enum SlopeStep {
     Shallower,
 }
 
-/// Filter slope: any fractional dB/oct in 0..=96, or Brickwall (no shape allows it until its
-/// filter exists: [`Shape::allows_brickwall`]).
+/// Filter slope: any fractional dB/oct in 0..=96, or Brickwall (Low Cut and High Cut only:
+/// [`Shape::allows_brickwall`]).
 ///
 /// The derived `PartialEq` compares the raw `f32`, so it is not reflexive for
 /// NaN and treats 6.0 and 6.04 as different. Equality is only meaningful for
@@ -92,17 +92,16 @@ pub enum SlopeStep {
 pub enum Slope {
     /// Slope in dB per octave.
     DbPerOct(f32),
-    /// Brickwall: the cuts' steepest setting once its filter is built; until then every shape
-    /// clamps it to 96 dB/oct ([`Shape::clamp_slope`]).
+    /// Brickwall: the cuts' steepest setting, the elliptic cut of `filter::brickwall`; every
+    /// other shape clamps it to 96 dB/oct ([`Shape::clamp_slope`]).
     Brickwall,
 }
 
 // Fixed slope lists, steepest first (the slope-menu order).
-// Low Cut and High Cut list: 96, 72, 48, 36, 30, 24, 18, 12, 6, 0 dB/oct; other shapes = the
-// same list filtered by the shape's minimum.
-// The cuts' Brickwall row (first, above 96) returns when the brickwall filter exists; until
-// then no list offers it and `Shape::clamp_slope` maps it to 96.
-const FIXED_CUT: [Slope; 10] = [
+// Low Cut and High Cut list: Brickwall, 96, 72, 48, 36, 30, 24, 18, 12, 6, 0 dB/oct; other
+// shapes = the same list without Brickwall, filtered by the shape's minimum.
+const FIXED_CUT: [Slope; 11] = [
+    Slope::Brickwall,
     Slope::DbPerOct(96.0),
     Slope::DbPerOct(72.0),
     Slope::DbPerOct(48.0),
@@ -114,13 +113,14 @@ const FIXED_CUT: [Slope; 10] = [
     Slope::DbPerOct(6.0),
     Slope::DbPerOct(0.0),
 ];
-// Cut points into FIXED_CUT: 0..=7 = 96…12 dB/oct, 8 = 6 dB/oct, 9 = 0 dB/oct.
-// Band Pass: min 0, the cuts' list.
-const FIXED_MIN_0: &[Slope] = &FIXED_CUT;
-// Shelves, tilts, All Pass: min 6, [..9] (96…6).
-const FIXED_MIN_6: &[Slope] = FIXED_CUT.split_at(9).0;
-// Bell, Notch: min 12, [..8] (96…12).
-const FIXED_MIN_12: &[Slope] = FIXED_CUT.split_at(8).0;
+// Cut points into FIXED_CUT: 0 = Brickwall (dropped for every non-cut list), 1..=8 = 96…12
+// dB/oct, 9 = 6 dB/oct, 10 = 0 dB/oct.
+// Band Pass: min 0, [1..] (96…0).
+const FIXED_MIN_0: &[Slope] = FIXED_CUT.split_at(1).1;
+// Shelves, tilts, All Pass: min 6, [1..10] (96…6).
+const FIXED_MIN_6: &[Slope] = FIXED_CUT.split_at(1).1.split_at(9).0;
+// Bell, Notch: min 12, [1..9] (96…12).
+const FIXED_MIN_12: &[Slope] = FIXED_CUT.split_at(1).1.split_at(8).0;
 
 impl Shape {
     /// All ten shapes in the shape menu's order.
@@ -182,11 +182,10 @@ impl Shape {
         }
     }
 
-    /// Whether Brickwall is available: on no shape until the brickwall filter exists (then on
-    /// Low Cut and High Cut).
+    /// Whether Brickwall is available: on Low Cut and High Cut only (the brickwall filter is a
+    /// cut; every other shape holds 96 dB/oct instead, [`Shape::clamp_slope`]).
     pub const fn allows_brickwall(self) -> bool {
-        let _ = self;
-        false
+        matches!(self, Shape::LowCut | Shape::HighCut)
     }
 
     /// The fixed ("traditional") slope settings for wheel stepping and the
@@ -243,31 +242,39 @@ impl Slope {
         }
     }
 
-    /// The slope at display precision: dB/oct rounded to 0.1 (−0.0 becomes
-    /// 0.0); Brickwall unchanged. The single quantiser behind
-    /// [`format_slope`](crate::units::format::format_slope),
-    /// [`Slope::q_adjustable`] and any equality the UI relies on, so the
-    /// string shown and the behaviour can never disagree. NaN stays NaN.
-    // Slope shown with at most 1 decimal, "7.7 dB/oct".
+    /// The slope at display precision; Brickwall unchanged. dB/oct in two stages: first to 3
+    /// decimals (removes the noise of an `f32` host index: 7.7499995 → 7.750), then to 0.1, half
+    /// away from zero (→ 7.8); −0.0 becomes 0.0. The single quantiser behind
+    /// [`format_slope`](crate::units::format::format_slope), [`Slope::q_adjustable`] and
+    /// [`Slope::next_fixed`], so the number shown and the behaviour never disagree. NaN stays
+    /// NaN.
     pub fn quantised(self) -> Slope {
         match self {
-            Slope::DbPerOct(s) => Slope::DbPerOct((s * 10.0).round() / 10.0 + 0.0),
+            Slope::DbPerOct(s) => {
+                let thousandths = (f64::from(s) * 1000.0).round() / 1000.0;
+                Slope::DbPerOct(((thousandths * 10.0).round() / 10.0 + 0.0) as f32)
+            }
             Slope::Brickwall => Slope::Brickwall,
         }
     }
 
-    /// Whether the Q parameter can be adjusted at this slope: false for every
-    /// slope that displays as "6 dB/oct", i.e. that [`Slope::quantised`]
-    /// rounds to 6.0 (5.95 ≤ s < 6.05 up to f32 rounding at the edges), so
-    /// 5.96 and 6.04 disable Q too. True at Brickwall and at 0 dB/oct
-    /// (UNVERIFIED).
+    /// Whether the Q parameter can be adjusted at this slope on `shape`: false for every slope
+    /// that quantises to 6 dB/oct ([`Slope::quantised`]: 5.95 ≤ s < 6.05 up to the rounding at
+    /// the edges, shown "6 dB/oct" or "6.0 dB/oct"), and on a Low Cut or High Cut also below it
+    /// (the cut's ladder below 6 dB/oct has no Q). Band Pass never locks Q: its bandwidth follows
+    /// Q at every slope, the ladder at 6 included. True at Brickwall and at 0 dB/oct on other
+    /// shapes (UNVERIFIED).
     // "The Q cannot be adjusted when a 6
     // dB/octave slope is used."
     // UNVERIFIED — assumption: the rule applies to every slope
-    // displayed as "6 dB/oct" (0.1 dB/oct quantiser); the rule for fractional
+    // displayed as 6 dB/oct (0.1 dB/oct quantiser); the rule for fractional
     // slopes near 6 is not known.
-    pub fn q_adjustable(self) -> bool {
-        self.quantised() != Slope::DbPerOct(6.0)
+    pub fn q_adjustable(self, shape: Shape) -> bool {
+        match self.quantised() {
+            _ if shape == Shape::BandPass => true,
+            Slope::DbPerOct(s) if matches!(shape, Shape::LowCut | Shape::HighCut) => s > 6.0,
+            q => q != Slope::DbPerOct(6.0),
+        }
     }
 
     /// Ordering key: dB/oct, Brickwall steepest of all. NaN sorts below
@@ -284,8 +291,8 @@ impl Slope {
     /// list value strictly steeper/shallower than `self` *as displayed*
     /// ([`Slope::quantised`], the quantiser behind
     /// [`format_slope`](crate::units::format::format_slope)), so every step
-    /// visibly changes the shown slope: 11.99 (shown "12") Steeper is 18,
-    /// 95.96 (shown "96") Steeper stays at 96. A fractional slope
+    /// visibly changes the shown slope: 11.99 (shown "12.0") Steeper is 18,
+    /// 95.96 (shown "96.0") Steeper is Brickwall on a cut, 96 elsewhere. A fractional slope
     /// snaps to the neighbouring fixed value. At either end of the list the
     /// end value is returned (no wrap-around).
     ///
@@ -417,6 +424,62 @@ impl Default for BandParams {
     }
 }
 
+/// The host Slope index's list (dB/oct at the integer indices 0 … 9; index 10 is Brickwall).
+/// Between two entries the index maps linearly: `i + (d − L[i]) / (L[i + 1] − L[i])`.
+pub const SLOPE_INDEX_DB: [f64; 10] = [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 48.0, 72.0, 96.0];
+/// The top of the host Slope index (Brickwall).
+pub const SLOPE_INDEX_MAX: f64 = 10.0;
+/// From this index up the slope is Brickwall (the nearest-step rule an integer index applied,
+/// so an old lane at 0.95 … 1.0 normalised still means Brickwall); 9 ≤ index < 9.5 is 96 dB/oct.
+pub const SLOPE_INDEX_BRICKWALL: f64 = 9.5;
+/// The fine slope step of the gestures (#21), in index units: 1/20 of a list step.
+pub const SLOPE_FINE_STEP: f64 = 0.05;
+const _: () = assert!(SLOPE_INDEX_BRICKWALL > 9.0 && SLOPE_INDEX_BRICKWALL < SLOPE_INDEX_MAX);
+
+/// How near a 6 dB/oct step a slope is that step, in dB/oct: the slope text shows the step
+/// ([`format_slope`](crate::units::format::format_slope)) and the filter designs it
+/// ([`order_for_slope`](crate::filter::prototype::order_for_slope)), so "shown as a step" and
+/// "designed as a step" agree on every path. It absorbs `f32` noise (an index or dB value a few
+/// ulps off: one ulp of 96 is 7.6e-6), never a value a gesture or typing sets on purpose.
+pub const SLOPE_STEP_TOLERANCE: f64 = 1e-4;
+const _: () = assert!(SLOPE_STEP_TOLERANCE == 1e-4);
+
+/// A slope → its host index (0 … 10, Brickwall = 10). dB/oct outside 0 … 96 clamps to the ends.
+#[must_use]
+pub fn slope_index(slope: Slope) -> f64 {
+    let Slope::DbPerOct(db) = slope else {
+        return SLOPE_INDEX_MAX;
+    };
+    let d = f64::from(db).clamp(0.0, 96.0);
+    let mut i = 0;
+    while i + 2 < SLOPE_INDEX_DB.len() && d >= SLOPE_INDEX_DB[i + 1] {
+        i += 1;
+    }
+    let (lo, hi) = (SLOPE_INDEX_DB[i], SLOPE_INDEX_DB[i + 1]);
+    i as f64 + (d - lo) / (hi - lo)
+}
+
+/// A host index → its slope: exact at every integer index; index ≥ 9.5 is Brickwall, 9 … 9.5
+/// is 96 dB/oct; out of range clamps. The band's shape then clamps Brickwall
+/// ([`Shape::clamp_slope`]).
+#[must_use]
+pub fn slope_from_index(index: f64) -> Slope {
+    let v = if index.is_nan() {
+        0.0
+    } else {
+        index.clamp(0.0, SLOPE_INDEX_MAX)
+    };
+    if v >= SLOPE_INDEX_BRICKWALL {
+        return Slope::Brickwall;
+    }
+    if v >= 9.0 {
+        return Slope::DbPerOct(96.0);
+    }
+    let i = v.floor() as usize;
+    let (lo, hi) = (SLOPE_INDEX_DB[i], SLOPE_INDEX_DB[i + 1]);
+    Slope::DbPerOct((lo + (v - i as f64) * (hi - lo)) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +489,27 @@ mod tests {
     }
 
     // Order.
+    #[test]
+    fn slope_index_round_trips_and_the_top_rule() {
+        for (i, &db) in SLOPE_INDEX_DB.iter().enumerate() {
+            assert_eq!(slope_index(Slope::DbPerOct(db as f32)), i as f64);
+            assert_eq!(slope_from_index(i as f64), Slope::DbPerOct(db as f32));
+        }
+        assert_eq!(slope_index(Slope::Brickwall), 10.0);
+        assert_eq!(slope_from_index(10.0), Slope::Brickwall);
+        assert_eq!(slope_from_index(9.5), Slope::Brickwall);
+        assert_eq!(slope_from_index(9.49), Slope::DbPerOct(96.0));
+        assert!((slope_index(Slope::DbPerOct(7.75)) - 1.291_666_666).abs() < 1e-6);
+        assert!((slope_index(Slope::DbPerOct(60.0)) - 7.5).abs() < 1e-12);
+        let Slope::DbPerOct(d) = slope_from_index(1.291_666_6) else {
+            panic!()
+        };
+        assert!((d - 7.75).abs() < 1e-5);
+        assert_eq!(slope_from_index(-3.0), Slope::DbPerOct(0.0));
+        assert_eq!(slope_from_index(f64::NAN), Slope::DbPerOct(0.0));
+        assert_eq!(slope_index(Slope::DbPerOct(200.0)), 9.0);
+    }
+
     #[test]
     fn order_and_names() {
         let names: Vec<&str> = Shape::ALL.iter().map(|s| s.name()).collect();
@@ -471,17 +555,19 @@ mod tests {
         }
     }
 
-    // 0–96, fractional allowed, Brickwall on no shape until its filter exists.
+    // 0–96, fractional allowed, Brickwall on the cuts only.
     #[test]
     fn range_and_brickwall() {
         for shape in Shape::ALL {
-            assert!(!shape.allows_brickwall(), "{shape:?}");
+            let cut = matches!(shape, Shape::LowCut | Shape::HighCut);
+            assert_eq!(shape.allows_brickwall(), cut, "{shape:?}");
             assert_eq!(shape.clamp_slope(db(200.0)), db(96.0));
             assert_eq!(shape.clamp_slope(db(-5.0)), db(shape.min_slope()));
             // Fractional values pass through.
             assert_eq!(shape.clamp_slope(db(37.3)), db(37.3));
             let bw = shape.clamp_slope(Slope::Brickwall);
-            assert_eq!(bw, db(96.0), "{shape:?}");
+            let expected = if cut { Slope::Brickwall } else { db(96.0) };
+            assert_eq!(bw, expected, "{shape:?}");
         }
         assert_eq!(Shape::LowCut.clamp_slope(db(3.5)), db(3.5));
     }
@@ -491,6 +577,7 @@ mod tests {
     #[test]
     fn fixed_slopes_per_shape() {
         let cut = [
+            Slope::Brickwall,
             db(96.0),
             db(72.0),
             db(48.0),
@@ -504,9 +591,9 @@ mod tests {
         ];
         assert_eq!(Shape::LowCut.fixed_slopes(), &cut);
         assert_eq!(Shape::HighCut.fixed_slopes(), &cut);
-        assert_eq!(Shape::BandPass.fixed_slopes(), &cut);
-        assert_eq!(Shape::Bell.fixed_slopes(), &cut[..8]);
-        assert_eq!(Shape::Notch.fixed_slopes(), &cut[..8]);
+        assert_eq!(Shape::BandPass.fixed_slopes(), &cut[1..]);
+        assert_eq!(Shape::Bell.fixed_slopes(), &cut[1..9]);
+        assert_eq!(Shape::Notch.fixed_slopes(), &cut[1..9]);
         for shape in [
             Shape::LowShelf,
             Shape::HighShelf,
@@ -514,7 +601,7 @@ mod tests {
             Shape::FlatTilt,
             Shape::AllPass,
         ] {
-            assert_eq!(shape.fixed_slopes(), &cut[..9], "{shape:?}");
+            assert_eq!(shape.fixed_slopes(), &cut[1..10], "{shape:?}");
         }
         for shape in Shape::ALL {
             let list = shape.fixed_slopes();
@@ -529,8 +616,8 @@ mod tests {
         let lc = Shape::LowCut;
         assert_eq!(db(12.0).next_fixed(lc, Steeper), db(18.0));
         assert_eq!(db(12.0).next_fixed(lc, Shallower), db(6.0));
-        assert_eq!(db(96.0).next_fixed(lc, Steeper), db(96.0));
-        assert_eq!(Slope::Brickwall.next_fixed(lc, Steeper), db(96.0));
+        assert_eq!(db(96.0).next_fixed(lc, Steeper), Slope::Brickwall);
+        assert_eq!(Slope::Brickwall.next_fixed(lc, Steeper), Slope::Brickwall);
         assert_eq!(Slope::Brickwall.next_fixed(lc, Shallower), db(96.0));
         assert_eq!(db(0.0).next_fixed(lc, Shallower), db(0.0));
         // Fractional snaps to the neighbour in the step direction.
@@ -565,32 +652,53 @@ mod tests {
     }
 
     // Q not adjustable at a 6 dB/oct slope;
-    // SauceEQ reads "6 dB/oct" as every slope displayed as "6 dB/oct"
-    // (UNVERIFIED). Brickwall and 0 dB/oct keep Q (UNVERIFIED).
+    // SauceEQ reads "6 dB/oct" as every slope that quantises to 6 (UNVERIFIED). Brickwall and
+    // 0 dB/oct keep Q on a Bell (UNVERIFIED). A cut below 6 dB/oct runs the ladder, which has
+    // no Q: Q is locked there; Band Pass from 0 to 6 keeps it (review finding 9).
     #[test]
     fn q_adjustable_rules() {
-        assert!(!db(6.0).q_adjustable());
-        assert!(db(12.0).q_adjustable());
-        assert!(db(0.0).q_adjustable());
-        assert!(db(6.5).q_adjustable());
-        assert!(Slope::Brickwall.q_adjustable());
-        // UNVERIFIED assumption: anything displayed as
-        // "6 dB/oct" disables Q; 6.05 shows "6.1 dB/oct" and keeps it.
-        assert!(!db(5.96).q_adjustable());
-        assert!(!db(6.04).q_adjustable());
-        assert!(db(5.94).q_adjustable());
-        assert!(db(6.05).q_adjustable());
+        let bell = Shape::Bell;
+        assert!(!db(6.0).q_adjustable(bell));
+        assert!(db(12.0).q_adjustable(bell));
+        assert!(db(0.0).q_adjustable(bell));
+        assert!(db(6.5).q_adjustable(bell));
+        assert!(Slope::Brickwall.q_adjustable(bell));
+        // UNVERIFIED assumption: anything quantised to 6 disables Q; 6.05 shows
+        // "6.1 dB/oct" and keeps it.
+        assert!(!db(5.96).q_adjustable(bell));
+        assert!(!db(6.04).q_adjustable(bell));
+        assert!(db(5.94).q_adjustable(bell));
+        assert!(db(6.05).q_adjustable(bell));
         assert_eq!(
             crate::units::format::format_slope(db(6.04)),
-            "6 dB/oct",
+            "6.0 dB/oct",
             "display and q_adjustable share the quantiser"
         );
+        for cut in [Shape::LowCut, Shape::HighCut] {
+            for s in [0.0, 3.0, 5.94, 5.96, 6.0, 6.04] {
+                assert!(!db(s).q_adjustable(cut), "{cut:?} {s}");
+            }
+            for s in [6.05, 7.5, 12.0, 96.0] {
+                assert!(db(s).q_adjustable(cut), "{cut:?} {s}");
+            }
+            assert!(Slope::Brickwall.q_adjustable(cut));
+        }
+        // Band Pass never locks Q, the ladder at 6 included (its bandwidth follows Q).
+        for s in [0.0, 3.0, 5.94, 5.96, 6.0, 6.04, 7.5, 96.0] {
+            assert!(db(s).q_adjustable(Shape::BandPass), "Band Pass {s}");
+        }
     }
 
+    // Two-stage rounding (review finding 8): to 3 decimals, then to 1, half away from zero —
+    // the f32 read-back of a typed 7.75 (7.7499995) quantises to 7.8, as the text shows it.
     #[test]
     fn quantised_rounds_to_tenths() {
         assert_eq!(db(7.74).quantised(), db(7.7));
         assert_eq!(db(7.76).quantised(), db(7.8));
+        assert_eq!(db(7.749_999_5).quantised(), db(7.8));
+        assert_eq!(db(7.75).quantised(), db(7.8));
+        assert_eq!(db(7.7494).quantised(), db(7.7));
+        assert_eq!(db(12.04).quantised(), db(12.0));
         assert_eq!(db(-0.01).quantised(), db(0.0));
         assert!(
             db(-0.01)
@@ -600,6 +708,7 @@ mod tests {
                 .is_sign_positive()
         );
         assert_eq!(Slope::Brickwall.quantised(), Slope::Brickwall);
+        assert!(db(f32::NAN).quantised().db_per_oct().unwrap().is_nan());
     }
 
     // Review rev 3 (M1): next_fixed compares the *displayed* (quantised)
@@ -609,25 +718,22 @@ mod tests {
     fn next_fixed_steps_from_displayed_value() {
         use SlopeStep::*;
         let lc = Shape::LowCut;
-        // 11.99 shows "12": Steeper must give 18, not 12.
+        // 11.99 shows "12.0": Steeper must give 18, not 12.
         assert_eq!(db(11.99).next_fixed(lc, Steeper), db(18.0));
-        // 12.04 shows "12": Shallower must give 6, not 12.
+        // 12.04 shows "12.0": Shallower must give 6, not 12.
         assert_eq!(db(12.04).next_fixed(lc, Shallower), db(6.0));
-        // 6.04 shows "6": Shallower must give 0, not 6.
+        // 6.04 shows "6.0": Shallower must give 0, not 6.
         assert_eq!(db(6.04).next_fixed(lc, Shallower), db(0.0));
-        // 5.96 shows "6": Steeper must give 12, not 6.
+        // 5.96 shows "6.0": Steeper must give 12, not 6.
         assert_eq!(db(5.96).next_fixed(lc, Steeper), db(12.0));
-        // 95.96 shows "96", the top of the list: Steeper stays at 96.
-        assert_eq!(db(95.96).next_fixed(lc, Steeper), db(96.0));
+        // 95.96 shows "96.0": Steeper must give Brickwall, not 96.
+        assert_eq!(db(95.96).next_fixed(lc, Steeper), Slope::Brickwall);
         // Every step changes the displayed string.
         for start in [11.99, 12.04, 6.04, 5.96, 95.96, 0.04, 47.96] {
             for step in [Steeper, Shallower] {
                 let from = db(start);
                 let to = from.next_fixed(lc, step);
-                let at_end = matches!(
-                    (step, from.quantised()),
-                    (Shallower, Slope::DbPerOct(0.0)) | (Steeper, Slope::DbPerOct(96.0))
-                );
+                let at_end = matches!((step, from.quantised()), (Shallower, Slope::DbPerOct(0.0)));
                 if !at_end {
                     assert_ne!(
                         crate::units::format::format_slope(from),
@@ -660,7 +766,10 @@ mod tests {
         // NaN sorts below every slope: the shape minimum both ways.
         assert_eq!(db(f32::NAN).next_fixed(bell, Steeper), db(12.0));
         assert_eq!(db(f32::NAN).next_fixed(bell, Shallower), db(12.0));
-        assert_eq!(db(500.0).next_fixed(Shape::LowCut, Steeper), db(96.0));
+        assert_eq!(
+            db(500.0).next_fixed(Shape::LowCut, Steeper),
+            Slope::Brickwall
+        );
         assert_eq!(db(500.0).next_fixed(Shape::LowCut, Shallower), db(96.0));
         for shape in Shape::ALL {
             for s in [
@@ -858,35 +967,44 @@ mod tests {
         );
     }
 
-    // Until the brickwall cut is built, a Low or High Cut asked for Brickwall holds 96 dB/oct:
-    // no slope list offers it, every step stops at 96, and the clamp every path ends in maps it
-    // to 96.
+    // A Low or High Cut offers Brickwall above 96 dB/oct: first in its list, one step steeper
+    // than 96, kept by the clamp every path ends in; every other shape holds 96 instead.
     #[test]
-    fn brickwall_on_a_cut_is_96_until_its_filter_exists() {
+    fn brickwall_is_the_cuts_steepest_slope() {
         use SlopeStep::*;
         let list = [96.0, 72.0, 48.0, 36.0, 30.0, 24.0, 18.0, 12.0, 6.0, 0.0].map(db);
         for cut in [Shape::LowCut, Shape::HighCut] {
-            assert!(!cut.allows_brickwall(), "{cut:?}");
-            assert_eq!(cut.fixed_slopes(), &list, "{cut:?}: the list starts at 96");
-            assert_eq!(cut.clamp_slope(Slope::Brickwall), db(96.0), "{cut:?}");
-            assert_eq!(db(96.0).next_fixed(cut, Steeper), db(96.0), "{cut:?}");
-            assert_eq!(db(95.96).next_fixed(cut, Steeper), db(96.0), "{cut:?}");
+            assert!(cut.allows_brickwall(), "{cut:?}");
+            assert_eq!(cut.fixed_slopes().len(), 11, "{cut:?}");
+            assert_eq!(cut.fixed_slopes()[0], Slope::Brickwall, "{cut:?}");
+            assert_eq!(&cut.fixed_slopes()[1..], &list, "{cut:?}");
+            assert_eq!(cut.clamp_slope(Slope::Brickwall), Slope::Brickwall);
+            assert_eq!(db(96.0).next_fixed(cut, Steeper), Slope::Brickwall);
             assert_eq!(db(72.0).next_fixed(cut, Steeper), db(96.0), "{cut:?}");
-            assert_eq!(Slope::Brickwall.next_fixed(cut, Steeper), db(96.0));
             assert_eq!(Slope::Brickwall.next_fixed(cut, Shallower), db(96.0));
             let band = BandParams {
                 slope: Slope::Brickwall,
                 ..BandParams::default_for(cut)
             };
-            assert_eq!(band.clamp().slope, db(96.0), "{cut:?}");
+            assert_eq!(band.clamp().slope, Slope::Brickwall, "{cut:?}");
+        }
+        for shape in Shape::ALL {
+            if !matches!(shape, Shape::LowCut | Shape::HighCut) {
+                assert!(!shape.fixed_slopes().contains(&Slope::Brickwall));
+                let band = BandParams {
+                    slope: Slope::Brickwall,
+                    ..BandParams::default_for(shape)
+                };
+                assert_eq!(band.clamp().slope, db(96.0), "{shape:?}");
+            }
         }
     }
 
-    // A cut asked for Brickwall filters as the 96 dB/oct cut does: the processor's impulse
-    // response is the 96 dB/oct cut's, sample for sample, and one octave past 1 kHz the cut is
-    // below -90 dB (96 dB/oct), where before it passed the signal unchanged.
+    // A cut asked for Brickwall runs the brickwall filter, not the 96 dB/oct cut: the
+    // processor's impulse response differs from the 96 cut's, and 0.25 octave past 1 kHz the
+    // heard response is in the brickwall's stop band (≤ -89 dB), where the 96 cut is near -24 dB.
     #[test]
-    fn a_cut_asked_for_brickwall_filters_as_a_96_cut() {
+    fn a_cut_asked_for_brickwall_runs_the_brickwall() {
         use crate::filter::Design;
         use crate::process::EqProcessor;
         use crate::response::magnitude_db;
@@ -899,7 +1017,11 @@ mod tests {
             p.process(&mut [&mut x[..]]);
             (x, p.band_status(0))
         };
-        for (cut, past) in [(Shape::LowCut, 500.0), (Shape::HighCut, 2000.0)] {
+        let quarter = 2f64.powf(0.25);
+        for (cut, past) in [
+            (Shape::LowCut, 1000.0 / quarter),
+            (Shape::HighCut, 1000.0 * quarter),
+        ] {
             let at = |slope| BandParams {
                 slope,
                 ..BandParams::default_for(cut)
@@ -910,16 +1032,16 @@ mod tests {
             assert!(
                 wall.iter()
                     .zip(&steep)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                    .any(|(a, b)| a.to_bits() != b.to_bits()),
+                "{cut:?}: not the 96 cut"
             );
-            assert!(wall.iter().skip(1).any(|&s| s != 0.0), "{cut:?}: filtered");
-            let drawn = magnitude_db(
+            let heard = magnitude_db(
                 &at(Slope::Brickwall).clamp(),
                 Design::Matched,
                 48_000.0,
                 past,
             );
-            assert!(drawn < -90.0, "{cut:?}: {drawn} dB at {past} Hz");
+            assert!(heard <= -89.0, "{cut:?}: {heard} dB at {past} Hz");
         }
     }
 }

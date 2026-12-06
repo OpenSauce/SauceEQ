@@ -3,7 +3,12 @@
 //! the old processor logic `bit_exact` compares the live processor with. Verbatim below the
 //! `// ---- frozen` line except this mechanical edit:
 //! - lines 41-45 (`mod solo;`, `#[cfg(test)] mod tests;`, `pub use solo::solo_listen_band;`)
-//!   read `use super::solo_listen_band;` (`solo.rs` is unchanged since).
+//!   read `use super::solo_listen_band;` (`solo.rs` changed since only in what a Brickwall
+//!   cut listens through, its own slope instead of 96 dB/oct: a listen rule, not logic).
+//!
+//! **Re-frozen once, on purpose (#22, the brickwall cut offered):** `start_fade` also zeroes
+//! the incoming set's state when either set is a brickwall cut (the two `Slope::Brickwall`
+//! lines below, the live `start_fade`'s), so the copy keeps pinning the live logic.
 //!
 //! **Designs are live:** line 48,
 //! `use crate::filter::{self, Design, MAX_SECTIONS, Sections, Unsupported};`, is 24c0fbd's own
@@ -18,7 +23,24 @@
 //! The copy ends at the `// ---- end of the frozen block` line; below it, test access for
 //! `bit_exact` (`BAND_SIZE`, `fingerprint`) that is not part of the copy.
 //!
-//! Pins 24c0fbd's processor logic: delete or re-freeze in any task that changes the processor's
+//! **Re-frozen a second time, on purpose (#20, the slope glides):** the slope is the smoother's
+//! fourth coordinate (`SNAP`, `coords`, `Smoother::params`), `set_target` / `start_held` glide
+//! whenever the live `glides` says so, every re-design goes through `follow` (state kept,
+//! re-derived through `Path::replace` from the node history `Path::run` records, or a
+//! crossfade from the last design), `start_fade` shares `begin_fade`, and `run_range` /
+//! `flush` keep `hist_valid`: each mirrors the live function of the same name, in this copy's
+//! style (`filter::design`, one channel per `run`). The pure helpers the live processor
+//! classifies designs with (`structure`, `change`, `Change`, `slope_index`, `slope_at`,
+//! `tdf2_state`, `split`, `record`) are used from `super`, as the designs are: the process
+//! tests pin them on their own.
+//!
+//! **The slope map is the band's since #41** (not a re-freeze): the live processor's own
+//! `slope_index` / `slope_at` gave way to `band::slope_index` / `band::slope_from_index`, which
+//! return the same bits on every value the processor passes them
+//! (`the_slope_map_is_the_bands_bit_for_bit`, process tests); the import above reads
+//! `slope_from_index as slope_at`, the copy below is unchanged.
+//!
+//! Pins the processor's logic: delete or re-freeze in any task that changes the processor's
 //! logic on purpose (not its designs).
 // Not every item of the verbatim copy is called by the tests.
 #![allow(dead_code)]
@@ -64,6 +86,10 @@
 )]
 
 use super::solo_listen_band;
+use super::{
+    Change, HIST, History, JUMP_INDEX, Structure, change, record, slope_from_index as slope_at,
+    slope_index, split, structure, tdf2_state,
+};
 
 use crate::band::{BandParams, MAX_BANDS, Shape, Slope};
 use crate::filter::{self, Design, MAX_SECTIONS, Sections, Unsupported};
@@ -84,9 +110,9 @@ pub const SMOOTH_TAU_S: f64 = 0.020;
 // UNVERIFIED (no outside timing reference).
 pub const FADE_S: f64 = 0.010;
 
-/// Snap distances: [octaves (log2 Hz), dB, ln Q].
+/// Snap distances: [octaves (log2 Hz), dB, ln Q, slope index].
 // UNVERIFIED (no outside timing reference).
-const SNAP: [f64; 3] = [1e-4, 1e-3, 1e-4];
+const SNAP: [f64; 4] = [1e-4, 1e-3, 1e-4, 1e-2];
 
 /// State magnitudes below this are zeroed after each block (ARCHITECTURE §4).
 const DENORMAL_FLOOR: f64 = 1e-20;
@@ -94,7 +120,7 @@ const DENORMAL_FLOOR: f64 = 1e-20;
 // Provisional constants pinned to the spec's values.
 const _: () = assert!(CHUNK == 16 && SMOOTH_TAU_S > 0.0199 && SMOOTH_TAU_S < 0.0201);
 const _: () = assert!(FADE_S > 0.0099 && FADE_S < 0.0101 && DENORMAL_FLOOR == 1e-20);
-const _: () = assert!(SNAP[0] == 1e-4 && SNAP[1] == 1e-3 && SNAP[2] == 1e-4);
+const _: () = assert!(SNAP[0] == 1e-4 && SNAP[1] == 1e-3 && SNAP[2] == 1e-4 && SNAP[3] == 1e-2);
 
 /// The design every band runs.
 // Matched for every family.
@@ -113,31 +139,58 @@ enum Topology {
     On(Shape, Slope),
 }
 
+/// The live `glides` on this copy's `Topology`.
+fn glides(a: Topology, b: Topology) -> bool {
+    match (a, b) {
+        (Topology::Off, Topology::Off) => true,
+        (Topology::On(sa, la), Topology::On(sb, lb)) => {
+            sa == sb && (la == Slope::Brickwall) == (lb == Slope::Brickwall)
+        }
+        _ => false,
+    }
+}
+
 /// One section set with its per-channel state.
 #[derive(Clone, Copy, Debug)]
 struct Path {
     topology: Topology,
+    structure: Structure,
     sections: Sections,
     state: [State; MAX_CHANNELS],
+    hist: [History; MAX_CHANNELS],
+    hist_valid: bool,
 }
 
 impl Path {
     const OFF: Path = Path {
         topology: Topology::Off,
+        structure: Structure::Ladder,
         sections: Sections::EMPTY,
         state: [[[0.0; 2]; MAX_SECTIONS]; MAX_CHANNELS],
+        hist: [[[0.0; HIST]; MAX_SECTIONS + 1]; MAX_CHANNELS],
+        hist_valid: false,
     };
 
     fn count(&self) -> usize {
         self.sections.as_slice().len()
     }
 
-    /// TDF-II cascade over `buf`, in place.
+    /// TDF-II cascade over `buf`, in place; records the node history.
     fn run(&mut self, ch: usize, buf: &mut [f64]) {
-        let Some(state) = self.state.get_mut(ch) else {
+        let (Some(state), Some(hist)) = (self.state.get_mut(ch), self.hist.get_mut(ch)) else {
             return;
         };
-        for (s, z) in self.sections.as_slice().iter().zip(state.iter_mut()) {
+        let mut nodes = hist.iter_mut();
+        if let Some(h) = nodes.next() {
+            record(h, buf);
+        }
+        for ((s, z), h) in self
+            .sections
+            .as_slice()
+            .iter()
+            .zip(state.iter_mut())
+            .zip(nodes)
+        {
             let [mut z1, mut z2] = *z;
             for x in buf.iter_mut() {
                 let y = s.b0 * *x + z1;
@@ -146,6 +199,63 @@ impl Path {
                 *x = y;
             }
             *z = [z1, z2];
+            record(h, buf);
+        }
+    }
+
+    fn replace(&mut self, sections: Sections, change: Change) {
+        let old_count = self.count();
+        // After a shift or a regroup the history no longer lines up with the sections.
+        let hist_valid = self.hist_valid;
+        self.hist_valid &= matches!(change, Change::Keep | Change::Step);
+        self.sections = sections;
+        let new = sections.as_slice();
+        if change == Change::LadderStart {
+            self.state = Path::OFF.state;
+            return;
+        }
+        let rederive = hist_valid && change != Change::Keep;
+        let (at, len, span) = match change {
+            Change::Birth { at, up: true } => (at, 2, 1),
+            Change::Birth { at, up: false } => (at, 1, 2),
+            Change::Regroup => (new.len().saturating_sub(2), 2, 2),
+            Change::LadderEnd => (0, new.len().min(2), old_count),
+            Change::Keep | Change::Step | Change::LadderStart => (usize::MAX, 0, 0),
+        };
+        for (state, hist) in self.state.iter_mut().zip(self.hist.iter()) {
+            let node = |i: usize| hist.get(i.min(old_count)).copied().unwrap_or_default();
+            for (k, z) in state.iter_mut().enumerate() {
+                let Some(s) = new.get(k) else {
+                    *z = [0.0; 2];
+                    continue;
+                };
+                if !rederive || (k >= at && k < at + len) {
+                    continue;
+                }
+                let j = if k < at { k } else { k + span - len };
+                *z = tdf2_state(s, &node(j), &node(j + 1));
+            }
+            if !rederive || len == 0 {
+                continue;
+            }
+            let (x, y) = (node(at), node(at + span));
+            match (new.get(at), new.get(at + 1), len) {
+                (Some(a), _, 1) => {
+                    if let Some(z) = state.get_mut(at) {
+                        *z = tdf2_state(a, &x, &y);
+                    }
+                }
+                (Some(a), Some(b), 2) => {
+                    let v = split(a, b, &x, &y).unwrap_or(x);
+                    if let Some(z) = state.get_mut(at) {
+                        *z = tdf2_state(a, &x, &v);
+                    }
+                    if let Some(z) = state.get_mut(at + 1) {
+                        *z = tdf2_state(b, &v, &y);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -162,15 +272,15 @@ impl Path {
     }
 }
 
-/// `[log2 Hz, dB, ln Q]` of a band.
-fn coords(p: &BandParams) -> [f64; 3] {
-    [p.freq_hz.log2(), p.gain_db, p.q.ln()]
+/// `[log2 Hz, dB, ln Q, slope index]` of a band.
+fn coords(p: &BandParams) -> [f64; 4] {
+    [p.freq_hz.log2(), p.gain_db, p.q.ln(), slope_index(p.slope)]
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Smoother {
-    cur: [f64; 3],
-    target: [f64; 3],
+    cur: [f64; 4],
+    target: [f64; 4],
 }
 
 impl Smoother {
@@ -193,14 +303,18 @@ impl Smoother {
     }
 
     /// `p` with each still-moving parameter at its smoothed value; snapped
-    /// ones keep `p`'s exact value.
+    /// ones keep `p`'s exact value; `p` itself once nothing moves.
     fn params(&self, p: &BandParams) -> BandParams {
-        let [f, g, q] = self.cur;
-        let [tf, tg, tq] = self.target;
+        if !self.moving() {
+            return *p;
+        }
+        let [f, g, q, s] = self.cur;
+        let [tf, tg, tq, ts] = self.target;
         BandParams {
             freq_hz: if f == tf { p.freq_hz } else { f.exp2() },
             gain_db: if g == tg { p.gain_db } else { g },
             q: if q == tq { p.q } else { q.exp() },
+            slope: if s == ts { p.slope } else { slope_at(s) },
             ..*p
         }
     }
@@ -226,6 +340,7 @@ struct Band {
     /// when the topology is unchanged (held while a fade runs). Only the solo
     /// path sets it: a switch between soloed slots never glides.
     restart: bool,
+    held: bool,
 }
 
 impl Band {
@@ -234,47 +349,53 @@ impl Band {
         glide: None,
         status: None,
         smoother: Smoother {
-            cur: [0.0; 3],
-            target: [0.0; 3],
+            cur: [0.0; 4],
+            target: [0.0; 4],
         },
         active: Path::OFF,
         old: Path::OFF,
         fade_left: 0,
         restart: false,
+        held: false,
     };
 
-    /// Sets `target` (clamped, `None` = unused): a glide within the active
-    /// topology, else a crossfade, held while a fade runs.
     fn set_target(&mut self, params: Option<BandParams>, fs: f64, fade_len: usize) {
         let designed = params.map(|p| filter::design(&p, DESIGN, fs));
         self.status = designed.and_then(Result::err);
         self.target = params;
-        let designed = designed.and_then(Result::ok);
-        let same = !self.restart && self.wanted() == self.active.topology;
+        let same = !self.restart && glides(self.wanted(), self.active.topology) && !self.jumps();
         match (self.fade_left > 0, same) {
-            (_, true) => self.retarget(designed),
-            (false, false) => self.start_fade(designed, fade_len),
-            // Held: starts when the current fade ends; `glide` keeps the
-            // active set's params until then.
+            (_, true) => self.retarget(fs, fade_len),
+            (false, false) => self.start_fade(fs, fade_len),
             (true, false) => {}
         }
     }
 
-    /// At rest on `target`: zero state, smoothers snapped, no fade (a held
-    /// change applies at once).
     fn reset(&mut self, fs: f64) {
         self.active = Path::OFF;
         self.old = Path::OFF;
         self.fade_left = 0;
         self.restart = false;
+        self.held = false;
         self.active.topology = self.wanted();
         if let (Topology::On(..), Some(p)) = (self.active.topology, self.target) {
             self.active.sections = filter::design(&p, DESIGN, fs).unwrap_or(Sections::EMPTY);
+            self.active.structure = structure(&p);
         }
         self.glide = self.target;
         if let Some(p) = self.glide {
             self.smoother.snap(&p);
         }
+    }
+
+    fn jumps(&self) -> bool {
+        matches!(
+            (self.active.topology, self.target),
+            (Topology::On(..), Some(p))
+                if slope_index(p.slope) <= self.smoother.cur[3] - JUMP_INDEX
+                    || (p.shape == Shape::Bell
+                        && slope_index(p.slope) >= self.smoother.cur[3] + JUMP_INDEX)
+        )
     }
 
     /// The topology `target` asks for.
@@ -285,36 +406,47 @@ impl Band {
         }
     }
 
-    /// Starts a crossfade from the active set to `wanted()`, whose design is
-    /// `designed`. The new set starts at the target with its smoothers
-    /// snapped; its state is zeroed when the band was off (no replay of old
-    /// audio), the section count changed or a restart was asked for, else
-    /// kept.
-    fn start_fade(&mut self, designed: Option<Sections>, fade_len: usize) {
+    fn start_fade(&mut self, fs: f64, fade_len: usize) {
         let topology = self.wanted();
-        let sections = match topology {
-            Topology::On(..) => designed.unwrap_or(Sections::EMPTY),
-            Topology::Off => Sections::EMPTY,
+        let (sections, structure) = match (topology, self.target) {
+            (Topology::On(..), Some(p)) => (
+                filter::design(&p, DESIGN, fs).unwrap_or(Sections::EMPTY),
+                structure(&p),
+            ),
+            _ => (Sections::EMPTY, Path::OFF.structure),
         };
-        self.old = self.active;
-        if std::mem::take(&mut self.restart)
-            || self.active.topology == Topology::Off
-            || sections.as_slice().len() != self.active.count()
-        {
-            self.active.state = Path::OFF.state;
-        }
-        self.active.topology = topology;
-        self.active.sections = sections;
+        self.begin_fade(topology, structure, sections, fade_len);
         self.glide = self.target;
         if let Some(p) = self.glide {
             self.smoother.snap(&p);
         }
+    }
+
+    fn begin_fade(
+        &mut self,
+        topology: Topology,
+        structure: Structure,
+        sections: Sections,
+        fade_len: usize,
+    ) {
+        self.old = self.active;
+        if std::mem::take(&mut self.restart)
+            || self.active.topology == Topology::Off
+            || sections.as_slice().len() != self.active.count()
+            || matches!(self.active.topology, Topology::On(_, Slope::Brickwall))
+            || matches!(topology, Topology::On(_, Slope::Brickwall))
+        {
+            self.active.state = Path::OFF.state;
+        }
+        self.active.topology = topology;
+        self.active.structure = structure;
+        self.active.sections = sections;
+        self.active.hist_valid = false;
+        self.held = false;
         self.fade_left = fade_len;
     }
 
-    /// A change within the active topology: glide towards `target`.
-    /// `designed` = `design(target)`, used as is when nothing moves.
-    fn retarget(&mut self, designed: Option<Sections>) {
+    fn retarget(&mut self, fs: f64, fade_len: usize) {
         self.glide = self.target;
         let Some(p) = self.glide else {
             return;
@@ -327,37 +459,58 @@ impl Band {
         if !p.shape.has_gain() {
             self.smoother.cur[1] = self.smoother.target[1];
         }
-        if let (false, Some(s)) = (self.smoother.moving(), designed) {
-            self.active.sections = s;
+        if p.shape == Shape::FlatTilt || p.slope == Slope::Brickwall {
+            self.smoother.cur[3] = self.smoother.target[3];
+        }
+        if self.smoother.moving() {
+            return;
+        }
+        self.follow(&p, fs, fade_len);
+    }
+
+    fn follow(&mut self, now: &BandParams, fs: f64, fade_len: usize) {
+        let to = structure(now);
+        let (change, fades) = change(self.active.structure, to, now);
+        if fades && self.fade_left > 0 {
+            self.held = true;
+            return;
+        }
+        self.held = false;
+        let Ok(s) = filter::design(now, DESIGN, fs) else {
+            return;
+        };
+        let last = self.active;
+        self.active.replace(s, change);
+        self.active.topology = Topology::On(now.shape, now.slope);
+        self.active.structure = to;
+        if fades {
+            self.old = last;
+            self.fade_left = fade_len;
         }
     }
 
-    /// Starts a held topology change (or restart) once no fade is running.
     fn start_held(&mut self, fs: f64, fade_len: usize) {
-        if self.fade_left == 0 && (self.restart || self.wanted() != self.active.topology) {
-            let designed = self
-                .target
-                .and_then(|p| filter::design(&p, DESIGN, fs).ok());
-            self.start_fade(designed, fade_len);
+        if self.fade_left > 0 {
+            return;
+        }
+        if self.restart || !glides(self.wanted(), self.active.topology) || self.jumps() {
+            self.start_fade(fs, fade_len);
+        } else if std::mem::take(&mut self.held)
+            && let Some(p) = self.glide
+        {
+            let now = self.smoother.params(&p);
+            self.follow(&now, fs, fade_len);
         }
     }
 
-    /// Chunk boundary: start a held topology change, step the smoothers and
-    /// re-design the active set from `glide` (never from a held `target`).
     fn tick(&mut self, k: f64, fs: f64, fade_len: usize) {
         self.start_held(fs, fade_len);
         if let (Topology::On(..), Some(p), true) =
             (self.active.topology, self.glide, self.smoother.moving())
         {
             self.smoother.step(k);
-            let now = if self.smoother.moving() {
-                self.smoother.params(&p)
-            } else {
-                p
-            };
-            if let Ok(s) = filter::design(&now, DESIGN, fs) {
-                self.active.sections = s;
-            }
+            let now = self.smoother.params(&p);
+            self.follow(&now, fs, fade_len);
         }
     }
 
@@ -379,8 +532,10 @@ impl Band {
     /// Filters `range` of each channel's chunk; a fade, if any, covers it all.
     fn run_range(&mut self, bufs: &mut [[f64; CHUNK]], range: Range<usize>, fade_len: usize) {
         if self.fade_left == 0 && self.active.count() == 0 {
+            self.active.hist_valid = false;
             return;
         }
+        self.active.hist_valid = true;
         let done = fade_len.saturating_sub(self.fade_left);
         for (ch, buf) in bufs.iter_mut().enumerate() {
             let Some(x) = buf.get_mut(range.clone()) else {
@@ -412,6 +567,7 @@ impl Band {
         if !(self.active.flush() & (!fading || self.old.flush())) {
             self.active.state = Path::OFF.state;
             self.old.state = Path::OFF.state;
+            self.active.hist_valid = false;
         }
     }
 }

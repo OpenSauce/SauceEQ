@@ -52,6 +52,8 @@ pub mod window_size;
 #[cfg(test)]
 pub(crate) mod lists_product_tests;
 #[cfg(test)]
+mod slope_gesture_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use std::cell::RefCell;
@@ -67,7 +69,7 @@ use iced::widget::canvas::{self, Frame, Path, Stroke, Text};
 use iced::widget::text::{Alignment, LineHeight};
 use iced::{Color, Element, Event as IcedEvent, Font, Length, Pixels, Point, Rectangle, Renderer};
 use iced::{Size, Theme, keyboard, mouse, window};
-use sauceeq_dsp::band::{BandId, BandParams, Shape, Slope};
+use sauceeq_dsp::band::{BandId, BandParams, MAX_BANDS, Shape, Slope};
 
 use crate::app::Message;
 use crate::backend::{BandParam, ParamId};
@@ -77,6 +79,7 @@ use crate::graph::interaction::Action;
 use crate::model::EqState;
 use crate::panel::buttons::{Cells, PanelButton, hit_in};
 use crate::panel::{self, shown_band};
+use crate::param_display::picker::{self, PickerFrom};
 use crate::regions::{ListPad, Regions};
 use crate::theme;
 use crate::widgets::list;
@@ -185,6 +188,16 @@ pub enum Event {
     /// nothing opened or acted on) cut the closed menu's fade-out (`Fade::cut`): nothing of it
     /// is drawn from now on.
     FadeCut,
+    /// A wheel turn of this many notches (up positive) over the open slope menu: the band's
+    /// slope nudges ([`slope::nudged`]); the menu stays open (#21).
+    Wheel(f32),
+    /// The press on the slope menu's current row, past its dead zone, is this many row pitches
+    /// above the press (below negative): the band's slope follows ([`slope::dragged`]).
+    Drag(f32),
+    /// That drag's release: the value stays, the menu stays open.
+    DragEnd,
+    /// Escape during that drag: the slopes from before the press come back; the menu stays open.
+    DragCancel,
 }
 
 /// What an open menu hangs from.
@@ -200,6 +213,9 @@ pub enum Anchor {
     /// (`regions::BoxSlopeMenu::ThreePlaces`): a click on its
     /// slope value or slope well opened it from this box ([`MenuBox::from_box`]).
     BoxPlaces(FromBox),
+    /// The parameter box's shape button: a click on it opened the shape menu as the box's
+    /// shape picker, a grid of cells at this place (`param_display::picker`).
+    Picker(PickerFrom),
 }
 
 /// The box a slope menu opens from by the three places ([`Anchor::BoxPlaces`]), window px.
@@ -269,6 +285,32 @@ pub struct Menus {
     /// The band of the box's slope menu a click on a row closed, while its fade-out may be drawn
     /// (to `fade_until`); cleared by the next menu opening ([`Menus::slope_shown_beside_box`]).
     chosen: Option<BandId>,
+    /// The drag on the slope menu's current row, once live ([`Event::Drag`]).
+    held: Option<Held>,
+}
+
+/// A live drag on the slope menu's current row (#21): the opening it belongs to and each band's
+/// slope at the press (the bands a row's click sets, [`choose`]), so every position is read
+/// from there and Escape can bring them back. Its gesture holds those bands' slopes from its
+/// first [`Event::Drag`] to [`Event::DragEnd`] or [`Event::DragCancel`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    serial: u64,
+    from: [Option<Slope>; MAX_BANDS],
+}
+
+impl Held {
+    /// The bands it holds and their slopes at the press.
+    fn bands(&self) -> impl Iterator<Item = (BandId, Slope)> + '_ {
+        (self.from.iter().enumerate()).filter_map(|(i, s)| Some((BandId::try_from(i).ok()?, (*s)?)))
+    }
+
+    /// The parameters its gesture holds.
+    fn ids(&self) -> Vec<ParamId> {
+        (self.bands())
+            .map(|(b, _)| ParamId::Band(b, BandParam::Slope))
+            .collect()
+    }
 }
 
 impl Menus {
@@ -300,6 +342,7 @@ impl Menus {
         let now = Instant::now();
         let ms = std::time::Duration::from_millis(FADE_IN_DELAY_MS + FADE_IN_MS);
         (self.fade_until, self.opened, self.chosen) = (Some(now + ms), Some(now), None);
+        self.held = None;
     }
 
     /// Whether `band`'s slope menu hung from the parameter box is drawn now:
@@ -352,12 +395,45 @@ impl Menus {
             .map(|o| o.kind)
     }
 
-    /// Whether the open menu hangs beside the parameter box ([`Anchor::Box`]): the app keeps the
-    /// box's band hovered under it, as under the band menu its ⌄ opens.
+    /// Whether the open menu hangs from the parameter box (its slope menu, [`Anchor::Box`],
+    /// [`Anchor::BoxPlaces`], or its shape picker, [`Anchor::Picker`]): the app keeps the
+    /// box's band hovered under it, as under the band menu its ⌄ opens, so the box stays shown.
     #[must_use]
     pub fn beside_box(&self) -> bool {
+        self.open.is_some_and(|o| {
+            matches!(
+                o.anchor,
+                Anchor::Box(_) | Anchor::BoxPlaces(_) | Anchor::Picker(_)
+            )
+        })
+    }
+
+    /// Whether `band`'s box has its shape picker open: its shape button is drawn engaged.
+    #[must_use]
+    pub fn picker_open(&self, band: BandId) -> bool {
         self.open
-            .is_some_and(|o| matches!(o.anchor, Anchor::Box(_) | Anchor::BoxPlaces(_)))
+            .is_some_and(|o| o.band == band && matches!(o.anchor, Anchor::Picker(_)))
+    }
+
+    /// A click on the shape button of `band`'s parameter box: opens `band`'s shape picker at
+    /// `from` (`param_display::picker_from`), the shape menu's rows as its cells, instead of any
+    /// menu open (one menu at a time). Nothing for a band not used. Opening it changes nothing.
+    /// The picker opens and closes at once: no fade either way ([`Fade::at_once`]).
+    pub fn open_picker(&mut self, eq: &EqState, band: BandId, from: PickerFrom) {
+        if !eq.is_used(band) {
+            return;
+        }
+        self.serial += 1;
+        self.open = Some(Open {
+            kind: MenuKind::Shape,
+            band,
+            serial: self.serial,
+            anchor: Anchor::Picker(from),
+        });
+        // It opens at once: no fade-in to run frames for, and a fade-out of the menu a row
+        // closed is cut, as by any opening.
+        (self.fade_until, self.opened, self.chosen) = (None, Some(Instant::now()), None);
+        self.held = None;
     }
 
     /// Closes the open menu: another menu opened (one menu at a time).
@@ -425,7 +501,18 @@ impl Menus {
     /// A cut fade-out ([`Event::FadeCut`]) ends what [`Menus::animating`] and
     /// [`Menus::slope_shown_beside_box`] read for the closed menu, at once; with a menu open (a
     /// stale message) it does nothing.
+    ///
+    /// The slope menu's wheel and drag (#21) leave it open: [`Event::Wheel`] is one gesture
+    /// per wheel event, [`Event::Drag`] … [`Event::DragEnd`] one gesture, [`Event::DragCancel`]
+    /// sets the slopes back and ends it (so it records nothing).
     pub fn on_event(&mut self, eq: &EqState, event: Event) -> Vec<Action> {
+        match event {
+            Event::Wheel(notches) => return self.wheel(eq, notches),
+            Event::Drag(rows) => return self.drag(eq, rows),
+            Event::DragEnd => return self.end_drag(eq, false),
+            Event::DragCancel => return self.end_drag(eq, true),
+            _ => {}
+        }
         if event == Event::FadeCut {
             if self.open.is_none() {
                 (self.fade_until, self.chosen) = (None, None);
@@ -435,7 +522,10 @@ impl Menus {
         let Some(open) = self.open.take() else {
             return Vec::new();
         };
-        if matches!(event, Event::Choose(_)) {
+        if matches!(event, Event::Choose(_)) && matches!(open.anchor, Anchor::Picker(_)) {
+            // The picker closes at once, with no fade-out.
+            (self.fade_until, self.chosen) = (None, None);
+        } else if matches!(event, Event::Choose(_)) {
             self.fading(FADE_OUT_DELAY_MS, FADE_OUT_MS);
             let boxed = matches!(open.anchor, Anchor::Box(_) | Anchor::BoxPlaces(_));
             self.chosen = (open.kind == MenuKind::Slope && boxed).then_some(open.band);
@@ -447,6 +537,98 @@ impl Menus {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The open slope menu, `None` with no slope menu open.
+    fn slope_menu(&self) -> Option<Open> {
+        self.open.filter(|o| o.kind == MenuKind::Slope)
+    }
+
+    /// [`Event::Wheel`]: each of [`targets`]' bands nudged by `notches` ([`slope::nudged`]), in
+    /// one host gesture on the slopes that change; nothing during a drag, at a clamp, or with no
+    /// slope menu open.
+    fn wheel(&self, eq: &EqState, notches: f32) -> Vec<Action> {
+        let Some(open) = self.slope_menu().filter(|_| self.held.is_none()) else {
+            return Vec::new();
+        };
+        let sets: Vec<(BandId, BandParams)> = (targets(eq, open.band))
+            .map(|b| (b, eq.snapshot.band(b).params))
+            .filter(|(_, p)| rows(MenuKind::Slope, p).is_some())
+            .map(|(b, p)| (b, p, slope::nudged(p.shape, p.slope, notches)))
+            .filter(|&(_, p, to)| to != p.slope)
+            .map(|(b, p, slope)| (b, BandParams { slope, ..p }))
+            .collect();
+        if sets.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<ParamId> = (sets.iter())
+            .map(|&(b, _)| ParamId::Band(b, BandParam::Slope))
+            .collect();
+        let mut actions = vec![Action::BeginGesture(ids.clone())];
+        actions.extend(sets.into_iter().map(|(b, p)| Action::SetBand(b, p)));
+        actions.push(Action::EndGesture(ids));
+        actions
+    }
+
+    /// [`Event::Drag`]: the first one of an opening holds [`targets`]' slopes and begins their
+    /// gesture; each sets every held band's slope `rows_up` row pitches from its slope at the
+    /// press ([`slope::dragged`]) where it differs. Nothing with no slope menu open.
+    fn drag(&mut self, eq: &EqState, rows_up: f32) -> Vec<Action> {
+        let Some(open) = self.slope_menu() else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        let held = match self.held.filter(|h| h.serial == open.serial) {
+            // A later batch of the gesture names the slopes it began, so its sets write them
+            // (`Action::ContinueGesture`).
+            Some(held) => {
+                actions.push(Action::ContinueGesture(held.ids()));
+                held
+            }
+            None => {
+                let mut from = [None; MAX_BANDS];
+                for b in targets(eq, open.band) {
+                    let p = eq.snapshot.band(b).params;
+                    if rows(MenuKind::Slope, &p).is_some() {
+                        from[b.index()] = Some(p.slope);
+                    }
+                }
+                let held = Held {
+                    serial: open.serial,
+                    from,
+                };
+                actions.push(Action::BeginGesture(held.ids()));
+                self.held = Some(held);
+                held
+            }
+        };
+        for (b, from) in held.bands() {
+            let p = eq.snapshot.band(b).params;
+            let slope = slope::dragged(p.shape, from, rows_up);
+            if eq.is_used(b) && slope != p.slope {
+                actions.push(Action::SetBand(b, BandParams { slope, ..p }));
+            }
+        }
+        actions
+    }
+
+    /// [`Event::DragEnd`] (`cancel` false) or [`Event::DragCancel`]: ends the drag's gesture,
+    /// first setting each band back to its slope at the press when cancelled. Nothing with no
+    /// drag held.
+    fn end_drag(&mut self, eq: &EqState, cancel: bool) -> Vec<Action> {
+        let Some(held) = self.held.take() else {
+            return Vec::new();
+        };
+        // A later batch of the gesture: Escape's restore writes the slopes it began.
+        let mut actions = vec![Action::ContinueGesture(held.ids())];
+        for (b, from) in held.bands().filter(|_| cancel) {
+            let p = eq.snapshot.band(b).params;
+            if eq.is_used(b) && p.slope != from {
+                actions.push(Action::SetBand(b, BandParams { slope: from, ..p }));
+            }
+        }
+        actions.push(Action::EndGesture(held.ids()));
+        actions
     }
 
     /// Whether the open menu takes the pointer at `p` in a `size` window on `regions` over `eq`
@@ -476,7 +658,7 @@ impl Menus {
             Anchor::Panel => shown_band(eq) != Some(open.band),
             // Not fixed here: a host restore that switches the
             // parameter box off leaves an open slope menu beside an invisible box.
-            Anchor::Box(_) | Anchor::BoxPlaces(_) => !eq.is_used(open.band),
+            Anchor::Box(_) | Anchor::BoxPlaces(_) | Anchor::Picker(_) => !eq.is_used(open.band),
         };
         if gone || rows(open.kind, &p).is_none() {
             self.open = None;
@@ -501,14 +683,8 @@ impl Menus {
 // (`param_display::edit::bands`): a box band outside the selection takes it alone.
 #[must_use]
 pub fn choose(eq: &EqState, band: BandId, item: Item) -> Vec<Action> {
-    if !eq.is_used(band) {
-        return Vec::new();
-    }
-    let others = eq.selection.bands().iter().copied();
-    let others = others.filter(|&b| b != band && eq.is_used(b) && eq.selection.contains(band));
-    let bands = std::iter::once(band).chain(others);
     let (mut ids, mut sets) = (Vec::new(), Vec::new());
-    for b in bands {
+    for b in targets(eq, band) {
         let from = eq.snapshot.band(b).params;
         let to = item.apply(from);
         let changed = [
@@ -531,6 +707,16 @@ pub fn choose(eq: &EqState, band: BandId, item: Item) -> Vec<Action> {
     actions.extend(sets);
     actions.push(Action::EndGesture(ids));
     actions
+}
+
+/// The bands a row of the menu opened for `band` sets ([`choose`]), and the slope menu's wheel
+/// and drag move: `band` first, then, if `band` is selected, every other selected used band;
+/// none when `band` is not used.
+fn targets(eq: &EqState, band: BandId) -> impl Iterator<Item = BandId> + '_ {
+    let used = eq.is_used(band);
+    let others = eq.selection.bands().iter().copied();
+    let others = others.filter(move |&b| b != band && eq.is_used(b) && eq.selection.contains(band));
+    std::iter::once(band).chain(others).filter(move |_| used)
 }
 
 /// A menu's box in panel-local cells (dx from P, dy from the panel's top border row): the dark
@@ -782,12 +968,18 @@ pub struct Place {
     /// The layout the panel hangs on: its control's press cell is that layout's
     /// ([`Regions::panel_cells`]).
     pub regions: &'static Regions,
+    /// The box's shape picker ([`Anchor::Picker`]): its cells are the rows, its control the
+    /// box's shape button (`param_display::picker::spot`); `None` for every other menu.
+    pub picker: Option<PickerFrom>,
 }
 
 impl Place {
     /// What window point `p` is on this menu.
     #[must_use]
     pub fn spot(self, p: Point) -> Spot {
+        if let Some(from) = self.picker {
+            return picker::spot(from, self.frame.rows, p);
+        }
         let cells = self.regions.panel_cells;
         let control = |pp: Point| hit_in(cells, p, pp.x, pp.y) == Some(self.kind.control());
         match self.frame.spot(p.x - self.origin.x, p.y - self.origin.y) {
@@ -834,6 +1026,9 @@ pub struct Model {
     pub panel: Option<panel::Model>,
     /// Top to bottom.
     pub rows: Vec<Row>,
+    /// The band's slope now: the slope menu's current row shows it ([`slope::draw`]), a list
+    /// value or one in between.
+    pub slope: Slope,
     /// The layout the panel hangs on (the app's: `SauceApp::regions`).
     pub regions: &'static Regions,
 }
@@ -851,16 +1046,19 @@ impl Model {
                 open,
                 panel: None,
                 rows,
+                slope: p.slope,
                 regions,
             });
         }
         let panel = panel::Model::of(eq)?;
         let rows = rows(open.kind, &panel.shown)?;
+        let slope = panel.shown.slope;
         let panel = Some(panel);
         Some(Self {
             open,
             panel,
             rows,
+            slope,
             regions,
         })
     }
@@ -881,10 +1079,12 @@ impl Model {
     #[must_use]
     pub fn place(&self, size: Size) -> Option<Place> {
         let (kind, frame, regions) = (self.open.kind, self.frame(), self.regions);
-        let beside = match self.open.anchor {
-            Anchor::Box(at) => Some(frame.beside(at, size)),
-            Anchor::BoxPlaces(from) => Some(frame.from_box(from, size)),
-            Anchor::Panel => None,
+        let (beside, picker) = match self.open.anchor {
+            Anchor::Box(at) => (Some(frame.beside(at, size)), None),
+            Anchor::BoxPlaces(from) => (Some(frame.from_box(from, size)), None),
+            // Placed by the box when it opened (`param_display::picker::place`).
+            Anchor::Picker(from) => (Some(from.rect.position()), Some(from)),
+            Anchor::Panel => (None, None),
         };
         if let Some(origin) = beside {
             let panel = None;
@@ -894,6 +1094,7 @@ impl Model {
                 origin,
                 panel,
                 regions,
+                picker,
             });
         }
         let panel = panel::widget::origin(self.panel.as_ref()?, size, regions)?;
@@ -907,6 +1108,7 @@ impl Model {
             origin: frame.hung(panel, anchor.beside, size),
             panel: Some(panel),
             regions,
+            picker: None,
         })
     }
 }
@@ -1056,6 +1258,13 @@ impl Routing {
     pub fn is_open(&self, serial: u64) -> bool {
         self.closed != Some(serial)
     }
+
+    /// The row the held left press landed on, if one is held: the shape picker draws that cell
+    /// pressed. Read for drawing only.
+    #[must_use]
+    pub fn pressed_row(&self) -> Option<usize> {
+        self.pressed
+    }
 }
 
 /// [`Routing::route`]'s output: a row index, mapped to its [`Item`] by the layer.
@@ -1143,6 +1352,8 @@ enum Since {
 /// - The fade-in is the press's ([`Fade::pressed`]): a menu that opens with no mouse
 ///   button event since the last frame — already open when the layer is built (a scene's or a
 ///   test's fresh interface), or opened by the app's messages alone — is drawn settled.
+/// - The box's shape picker has neither: it is drawn whole from the first frame it is open and
+///   not at all from the first frame after it closed ([`Fade::at_once`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fade {
     /// The layer has seen its first event.
@@ -1185,6 +1396,12 @@ impl Fade {
     /// A mouse button was pressed or released: a menu it opens fades in.
     pub fn pressed(&mut self) {
         self.input = true;
+    }
+
+    /// The open menu opens at once, with no fade-in (the box's shape picker): called on every
+    /// event after [`Fade::see`] while it is open.
+    pub fn at_once(&mut self) {
+        self.entering = None;
     }
 
     /// The open menu was closed by a click on a row: it fades out.
@@ -1281,6 +1498,57 @@ fn is_escape(event: &IcedEvent) -> bool {
     )
 }
 
+/// A wheel event's notches, up positive: a line is a notch, pixels by the display's
+/// `WHEEL_PX_PER_NOTCH` (the range drop-down's rule).
+fn wheel_notches(delta: mouse::ScrollDelta) -> f32 {
+    match delta {
+        mouse::ScrollDelta::Lines { y, .. } => y,
+        mouse::ScrollDelta::Pixels { y, .. } => {
+            y / crate::graph::interaction::constants::WHEEL_PX_PER_NOTCH as f32
+        }
+    }
+}
+
+/// The drag on the open slope menu's current row (`menu`, `None` with no slope menu open) for
+/// the pointer `event` at `at` (#21): a move of a held press past the dead zone publishes the
+/// travel ([`Event::Drag`]) and is taken (`true`); the left release of a live drag publishes
+/// [`Event::DragEnd`] and forgets the pressed row, so it chooses nothing; a new press ends a
+/// live drag whose release was lost. The press that starts a drag is the layer's, after routing.
+fn on_slope_drag(
+    state: &mut State,
+    menu: Option<&Model>,
+    event: &mouse::Event,
+    at: Option<Point>,
+    shell: &mut Shell<'_, Message>,
+) -> bool {
+    match event {
+        mouse::Event::ButtonPressed(_) => {
+            if state.drag.take().is_some_and(slope::RowDrag::live) {
+                shell.publish(Message::Menu(Event::DragEnd));
+            }
+            false
+        }
+        mouse::Event::CursorMoved { .. } => {
+            let (Some(d), Some(m), Some(p)) = (state.drag.as_mut(), menu, at) else {
+                return false;
+            };
+            let Some(rows) = d.moved(p.y, m.frame().pitch) else {
+                return false;
+            };
+            shell.publish(Message::Menu(Event::Drag(rows)));
+            true
+        }
+        mouse::Event::ButtonReleased(mouse::Button::Left) => {
+            if state.drag.take().is_some_and(slope::RowDrag::live) {
+                state.routing.pressed = None;
+                shell.publish(Message::Menu(Event::DragEnd));
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// The menu layer: closed, it draws and captures nothing.
 pub struct MenuLayer {
     model: Option<Model>,
@@ -1302,10 +1570,14 @@ struct State {
     place: Option<Place>,
     pairing: Pairing,
     hover: Hover,
+    /// The row of the held left press after the last event ([`Routing::pressed_row`]).
+    pressed: Option<usize>,
+    /// A held left press on the slope menu's current row ([`slope::RowDrag`], #21).
+    drag: Option<slope::RowDrag>,
     fade: Fade,
     /// The menu a click on a row closed, as it was drawn then: its model, origin and lit row,
     /// drawn while [`Fade::closing`] lasts.
-    left: Option<(Model, Point, Option<usize>)>,
+    left: Option<(Model, Point, Option<usize>, Option<usize>)>,
     cache: canvas::Cache,
     /// What the cache drew: the menu, its origin, the lit row, the palette it was filled in
     /// (the state outlives a closed menu, so a reopened one checks the mode) and
@@ -1313,8 +1585,16 @@ struct State {
     drawn: RefCell<Option<Drawn>>,
 }
 
-/// What a menu's cache drew ([`State::drawn`]).
-type Drawn = (Model, Point, Option<usize>, &'static theme::Palette, f32);
+/// What a menu's cache drew ([`State::drawn`]): the menu, its origin, the lit row, the pressed
+/// row, the palette and the fade's opacity.
+type Drawn = (
+    Model,
+    Point,
+    Option<usize>,
+    Option<usize>,
+    &'static theme::Palette,
+    f32,
+);
 
 impl Widget<Message, Theme, Renderer> for MenuLayer {
     fn tag(&self) -> tree::Tag {
@@ -1370,6 +1650,12 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             state.fade.pressed();
         }
         state.fade.see(open);
+        // The box's shape picker opens and closes at once: no fade either way.
+        let picker =
+            (self.model.as_ref()).is_some_and(|m| matches!(m.open.anchor, Anchor::Picker(_)));
+        if picker {
+            state.fade.at_once();
+        }
         if let IcedEvent::Window(window::Event::RedrawRequested(now)) = event {
             state.fade.frame(*now);
             if state.fade.animating() {
@@ -1384,6 +1670,27 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             });
         if state.hover.update(event, under) {
             shell.request_redraw();
+        }
+        // A drag whose menu closed under it (rule 4, a key) ends there, its value kept.
+        if let Some(d) = state.drag
+            && open != Some(d.serial)
+        {
+            state.drag = None;
+            if d.live() {
+                shell.publish(Message::Menu(Event::DragEnd));
+            }
+        }
+        // Escape during the drag on the current row puts the slope back and ends the drag; the
+        // menu stays open, and the held press's release chooses nothing.
+        if is_escape(event)
+            && let Some(d) = state.drag.filter(|d| d.live())
+            && open == Some(d.serial)
+        {
+            state.drag = None;
+            state.routing.pressed = None;
+            shell.publish(Message::Menu(Event::DragCancel));
+            shell.capture_event();
+            return;
         }
         // Escape closes the open menu with no change, taken here.
         // VERIFIED (pointer traces) for the box's
@@ -1409,18 +1716,45 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             .zip(at)
             .map_or(Spot::Outside, |(pl, p)| pl.spot(p));
         let lit = serial.and_then(|s| state.hover.row(s));
+        let slope_menu = (self.model.as_ref())
+            .filter(|m| m.open.kind == MenuKind::Slope && open == Some(m.open.serial));
+        if on_slope_drag(state, slope_menu, event, at, shell) {
+            shell.capture_event();
+        }
+        // The wheel over the open slope menu nudges its band's slope (#21); the menu stays open.
+        if let (mouse::Event::WheelScrolled { delta }, Some(_)) = (event, slope_menu)
+            && spot.on_menu()
+        {
+            shell.publish(Message::Menu(Event::Wheel(wheel_notches(*delta))));
+        }
         let (routing, pairing) = (&mut state.routing, &mut state.pairing);
         let (out, capture) = route_paired(routing, pairing, event, at, serial, spot);
         // A row's click closes the menu with a fade-out of it as drawn; the second press of a
         // double-click on that row (rule 5: taken, the menu closed) ends the fade at once, and
         // says so, so the app's reading of the fade ends in the same frame (`Event::FadeCut`).
-        if let (Some(RowEvent::Choose(_)), Some(m), Some(pl)) = (out, &self.model, place) {
-            state.left = Some((m.clone(), pl.origin, lit));
+        // The picker's cell closes it at once: nothing of it is drawn after.
+        if let (Some(RowEvent::Choose(_)), Some(m), Some(pl)) = (out, &self.model, place)
+            && !picker
+        {
+            state.left = Some((m.clone(), pl.origin, lit, None));
             state.fade.clicked();
         }
         let cut = capture && open.is_none() && matches!(event, mouse::Event::ButtonPressed(_));
         if cut {
             state.fade.cut();
+        }
+        // The picker draws its held cell pressed: a change of it is a new frame.
+        // A left press on the slope menu's current row may become its drag.
+        if let (mouse::Event::ButtonPressed(mouse::Button::Left), Some(m), None, Some(p)) =
+            (event, slope_menu, out, at)
+            && let Spot::Row(row) = spot
+            && m.rows.get(row).is_some_and(|r| r.current)
+        {
+            state.drag = Some(slope::RowDrag::new(m.open.serial, p.y));
+        }
+        let pressed = state.routing.pressed_row();
+        if pressed != std::mem::replace(&mut state.pressed, pressed) {
+            shell.request_redraw();
         }
         let item = |row: usize| self.model.as_ref().map(|m| m.rows[row].item);
         let message = match out {
@@ -1474,15 +1808,16 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         let state = tree.state.downcast_ref::<State>();
         // The open menu at its fade-in's opacity, else the menu a click closed while it fades
         // out ([`Fade`]).
-        let (m, o, lit, opacity) = match (&self.model, &state.left, state.fade.closing()) {
+        let (m, o, lit, pressed, opacity) = match (&self.model, &state.left, state.fade.closing()) {
             (Some(m), ..) => {
                 let Some(o) = m.origin(bounds.size()) else {
                     return;
                 };
                 let lit = state.hover.row(m.open.serial);
-                (m, o, lit, state.fade.opening())
+                let pressed = state.routing.pressed_row();
+                (m, o, lit, pressed, state.fade.opening())
             }
-            (None, Some((m, o, lit)), Some(opacity)) => (m, *o, *lit, opacity),
+            (None, Some((m, o, lit, pressed)), Some(opacity)) => (m, *o, *lit, *pressed, opacity),
             _ => return,
         };
         if opacity <= 0.0 {
@@ -1491,16 +1826,24 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         let palette = theme::palette();
         let same = matches!(
             &*state.drawn.borrow(),
-            Some((dm, dp, dl, dpal, da))
-                if dm == m && *dp == o && *dl == lit && *dpal == palette && *da == opacity
+            Some((dm, dp, dl, dpr, dpal, da))
+                if dm == m && *dp == o && *dl == lit && *dpr == pressed && *dpal == palette
+                    && *da == opacity
         );
         if !same {
             state.cache.clear();
-            *state.drawn.borrow_mut() = Some((m.clone(), o, lit, palette, opacity));
+            *state.drawn.borrow_mut() = Some((m.clone(), o, lit, pressed, palette, opacity));
         }
         let geometry = state.cache.draw(renderer, bounds.size(), |f| {
             let o = o + iced::Vector::new(bounds.x, bounds.y);
             let ink = Ink(opacity);
+            // The box's shape picker: its own block and cells (`param_display::picker`).
+            if let Anchor::Picker(from) = m.open.anchor {
+                let rect = Rectangle::new(o, from.rect.size());
+                let band = m.open.band.index();
+                picker::draw(f, rect, band, &m.rows, lit, pressed, opacity);
+                return;
+            }
             draw_block(f, o, m.frame(), ink);
             match m.open.kind {
                 MenuKind::Shape => shape::draw(f, o, m, lit, ink),

@@ -91,7 +91,7 @@ impl Dims {
     pub fn of(p: &BandParams) -> Self {
         let slope = p.slope.quantised();
         let q = p.shape == Shape::FlatTilt
-            || !p.slope.q_adjustable()
+            || !p.slope.q_adjustable(p.shape)
             || slope == Slope::DbPerOct(0.0)
             || slope == Slope::Brickwall;
         Self {
@@ -132,6 +132,8 @@ pub struct Model {
     /// The open menu: its control draws pressed (shape button) or brightened (slope
     /// text).
     pub menu: Option<MenuKind>,
+    /// Proportional Q is on ([`EqState::gain_q`]): the link well draws engaged.
+    pub gain_q: bool,
 }
 
 impl Model {
@@ -159,6 +161,7 @@ impl Model {
             gain_locked: gesture::gain_locked(eq),
             q_locked: gesture::q_locked(eq),
             menu: None,
+            gain_q: eq.gain_q,
         })
     }
 

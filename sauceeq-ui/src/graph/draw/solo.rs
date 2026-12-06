@@ -34,9 +34,9 @@ impl Solo {
     /// The solo picture of `bands`: the used band whose slot has Solo on, with its region. At
     /// most one band is soloed (the app holds one 🎧, the plugin keeps one soloed band); if
     /// several ever were, the lowest-numbered is the one shown. `None` with no band soloed, and
-    /// for a band the processor does not solo (a cut at 0 dB/oct or at a fractional slope: the
-    /// EQ keeps playing, [`solo_region`] gives no region): the display then draws exactly as
-    /// with Solo off.
+    /// for a band the processor does not solo (a cut at 0 dB/oct: the EQ keeps playing,
+    /// [`solo_region`] gives no region; a fractional slope is soloed): the display then draws
+    /// exactly as with Solo off.
     // INFERRED (nothing is soloed, so nothing is shown; unmeasured).
     #[must_use]
     pub fn of(bands: &Bands) -> Option<Self> {
@@ -237,18 +237,16 @@ pub(crate) mod tests {
         assert_eq!(Some(two.region), solo_region(&b.slots[1].params));
     }
 
-    /// Continuation ruling 1: a cut the processor does not solo (0 dB/oct, fractional slope)
-    /// shows no picture — and nothing is dimmed.
+    /// Continuation ruling 1: a cut the processor does not solo (0 dB/oct; a fractional slope
+    /// designs and is heard) shows no picture — and nothing is dimmed.
     #[test]
     fn a_band_the_processor_does_not_solo_shows_nothing() {
-        for slope in [0.0, 30.5] {
-            let mut b = three(false);
-            b.slots[0] = slot(Shape::LowCut, slope, 100.0, 0.0, true);
-            let solo = Solo::of(&b);
-            assert_eq!(solo, None, "{slope} dB/oct");
-            let dim = Dim::of(solo.as_ref());
-            assert_eq!((dim.band(1), dim.overall()), (1.0, 1.0));
-        }
+        let mut b = three(false);
+        b.slots[0] = slot(Shape::LowCut, 0.0, 100.0, 0.0, true);
+        let solo = Solo::of(&b);
+        assert_eq!(solo, None, "0 dB/oct");
+        let dim = Dim::of(solo.as_ref());
+        assert_eq!((dim.band(1), dim.overall()), (1.0, 1.0));
     }
 
     /// The dimming: with no solo everything at 1; with a band soloed

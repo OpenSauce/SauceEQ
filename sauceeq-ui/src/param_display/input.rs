@@ -38,6 +38,8 @@
 //! - The slope menu: a click on the slope value (a left press
 //!   that did not pass the value's drag threshold, released on the slope value) or on ⇕ (a left
 //!   press and release on ⇕) is [`Event::SlopeMenu`] at [`slope_anchor`], on the release.
+//! - The shape picker: a click on the shape button (a left press and release on it) is
+//!   [`Event::Picker`], on the release.
 
 use iced::{Point, Rectangle, Size, mouse};
 use sauceeq_dsp::band::{BandId, BandParams};
@@ -117,6 +119,9 @@ pub enum Event {
     /// or at the place a layout gives it from the box as placed in the canvas's `size` (the
     /// window's as the box layer sees it; the app may not have heard of a resize yet).
     SlopeMenu { band: BandId, at: Point, size: Size },
+    /// A click (press and release on it) on the shape button of `band`'s box: open its shape
+    /// picker, placed from the box as placed in the canvas's `size` (`super::picker_from`).
+    Picker { band: BandId, size: Size },
 }
 
 /// What the canvas knows of a mouse event beyond the event itself.
@@ -434,7 +439,8 @@ impl Pointer {
                     // click, and so do the slope value and ⇕ (the slope menu): on the release on
                     // the same place.
                     (Target::Value(_) | Target::Power | Target::Delete, None) => Event::Over(band),
-                    // T04c: the shape strip.
+                    // The press only keeps the band hovered: the shape button and ⇕ act on the
+                    // release on them.
                     (Target::Icon | Target::UpDown | Target::Empty, None) => Event::Over(band),
                 };
                 (true, Some(event))
@@ -480,6 +486,13 @@ impl Pointer {
                     Some((band, Target::Power)) => Some(Event::Bypass(band)),
                     Some((band, Target::Delete)) => Some(Event::Delete(band)),
                     Some((band, Target::UpDown)) => slope_menu(band),
+                    // A click on the shape button opens the shape picker,
+                    // as ⇕ its slope menu: on the release on it, so the button shows its press
+                    // tint until the picker is open.
+                    Some((band, Target::Icon)) => Some(Event::Picker {
+                        band,
+                        size: ctx.size,
+                    }),
                     _ => None,
                 };
                 (taken, event)
@@ -1174,8 +1187,8 @@ mod tests {
     /// value moved 10 px (past the value's 3 px threshold) is the value's drag — its steps, then
     /// its end at the release on the value — and opens nothing; a press on the slope value or ⇕
     /// released off the box or on another place of it opens nothing; a click on any other place
-    /// (the other values, the icon, the empty box) opens nothing; a wheel notch on the slope value
-    /// is still the value's notch.
+    /// (the other values, the empty box) opens nothing, and one on the icon (the shape button)
+    /// opens its shape picker; a wheel notch on the slope value is still the value's notch.
     #[test]
     fn only_a_click_opens_the_slope_menu() {
         let mut p = Pointer::default();
@@ -1217,8 +1230,14 @@ mod tests {
             let mut p = Pointer::default();
             let on = Some((B0, t));
             p.route(&press(LEFT), on, slope_ctx(243.0, 0.0));
-            let up = p.route(&release(LEFT), on, slope_ctx(243.0, 90.0));
-            assert_eq!(up, (true, None), "{t:?}");
+            let ctx = slope_ctx(243.0, 90.0);
+            let up = p.route(&release(LEFT), on, ctx);
+            let picker = Event::Picker {
+                band: B0,
+                size: ctx.size,
+            };
+            let opens = (t == Target::Icon).then_some(picker);
+            assert_eq!(up, (true, opens), "{t:?}");
         }
         let mut p = Pointer::default();
         let (_, notch) = p.route(&WHEEL, SLOPE, slope_ctx(243.0, 0.0));

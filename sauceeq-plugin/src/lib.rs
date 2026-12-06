@@ -43,7 +43,7 @@ use window_editor::WindowModel;
 use audio::{AnalyzerTaps, SharedAnalyzerConsumers};
 use meter::MeterTap;
 pub use params::SauceEqParams;
-use sauceeq_dsp::band::{BandParams, MAX_BANDS};
+use sauceeq_dsp::band::{BandParams, MAX_BANDS, SLOPE_INDEX_MAX};
 use sauceeq_dsp::process::{EqProcessor, MAX_CHANNELS};
 
 /// Global Bypass: a linear crossfade in amplitude between the processed path
@@ -145,6 +145,9 @@ pub struct SauceEq {
     /// re-evaluates it when the band changes, so sending only changes is
     /// enough.
     sent_solo: u8,
+    /// Last `SauceEqParams::slope_drags` handed to `processor.set_slope_drag` (0 = none live,
+    /// as a new processor).
+    sent_drags: u32,
     /// Bypass crossfade position: the processed path's weight × `fade_len`
     /// for the next sample, from 0 (dry) to `fade_len` (processed).
     wet: u32,
@@ -218,6 +221,7 @@ impl SauceEq {
             processor: EqProcessor::new(f64::from(DEFAULT_SAMPLE_RATE), MAX_CHANNELS),
             sent: [None; MAX_BANDS],
             sent_solo: 0,
+            sent_drags: 0,
             wet: ramp_len(BYPASS_FADE_S, DEFAULT_SAMPLE_RATE),
             fade_len: ramp_len(BYPASS_FADE_S, DEFAULT_SAMPLE_RATE),
             output,
@@ -272,6 +276,12 @@ unsafe fn serialized_value(ptr: ParamPtr) -> ParamValue {
             },
         }
     }
+}
+
+/// Whether `id` is a band's Slope, `band_slope_<n>` (`<n>` a decimal slot number).
+fn is_band_slope_id(id: &str) -> bool {
+    id.strip_prefix("band_slope_")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether nice-plug's restore sets a parameter serialized as `default` from `stored`: the same
@@ -604,6 +614,16 @@ impl SauceEq {
     /// processor glides and fades (no second smoother). Allocation-free
     /// (atomic loads, a multiply per band and `set_band`).
     fn sync_bands(&mut self) {
+        // The slope drags live (#40) first: a drag's values then glide rate-limited.
+        let drags = self.params.slope_drags.load(Ordering::Relaxed);
+        if drags != self.sent_drags {
+            for i in 0..MAX_BANDS {
+                if (drags ^ self.sent_drags) >> i & 1 == 1 {
+                    self.processor.set_slope_drag(i, drags >> i & 1 == 1);
+                }
+            }
+            self.sent_drags = drags;
+        }
         let scale = f64::from(self.params.gain_scale.value());
         // The range cannot produce a non-finite value; 100 % if it ever did.
         let scale = if scale.is_finite() { scale } else { 1.0 };
@@ -800,7 +820,18 @@ impl Plugin for SauceEq {
     /// `SauceEqParams::default()`: no file and no store is read, because nice-plug may call this
     /// from `process` for a state the editor sends (nice-plug 0.4.2 `wrapper/clap/wrapper.rs:2287-2289`,
     /// `:1645-1650`), inside its `permit_alloc`, where the persisted fields already allocate.
+    ///
+    /// Before that check, a Slope saved by 0.1 – 0.3 (an integer list index, `{"i32": 4}`) is
+    /// rewritten to the same index as the continuous parameter's float: 0 … 9 → 0, 6 … 96
+    /// dB/oct, 10 → Brickwall (96 on a shape without it), out of range clamped to 0 … 10.
     fn filter_state(state: &mut PluginState) {
+        for (id, value) in &mut state.params {
+            if let ParamValue::I32(index) = *value
+                && is_band_slope_id(id)
+            {
+                *value = ParamValue::F32(index.clamp(0, SLOPE_INDEX_MAX as i32) as f32);
+            }
+        }
         let defaults = SauceEqParams::default();
         for (id, ptr, _group) in defaults.param_map() {
             // SAFETY: `ptr` points into `defaults`, which lives to the end of this function and
@@ -850,6 +881,7 @@ impl Plugin for SauceEq {
         self.meter.set_channels(channels.min(MAX_CHANNELS));
         self.sent = [None; MAX_BANDS];
         self.sent_solo = 0;
+        self.sent_drags = 0;
         self.fade_len = ramp_len(BYPASS_FADE_S, sample_rate);
         self.wet = if self.params.bypass.value() {
             0
@@ -983,6 +1015,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
+    use nice_plug::params::InternalParamMut;
     use nice_plug::plugin::ParamValue;
     use sauceeq_dsp::band::Shape;
 
@@ -1254,6 +1287,82 @@ mod tests {
         plugin
     }
 
+    /// The level (dB re the input, a 20 Hz sine at 0.5) in the 0.1 s from 0.4 s after the start
+    /// of a 0.1 s host move of band 0's Slope index 9 → 1 (96 → 6 dB/oct) on a 30 Hz Low Cut at
+    /// 48 kHz, through `process`'s order in host buffers of `buffer` samples, one value per
+    /// buffer as a host delivers a GUI drag: with `drag` the editor's slope-drag bit is set with
+    /// each value but the last, which lands one buffer after the release (the bit already
+    /// clear); without it, never (automation).
+    fn level_after_a_slope_move(drag: bool, buffer: usize) -> f64 {
+        let mut plugin = with_params(|p| {
+            let band = &mut p.bands[0];
+            band.used = BoolParam::new("u", true);
+            // Shape 2 is the Low Cut (`sync_bands_sends_scaled_gain_bands_only`).
+            band.shape = IntParam::new("s", 2, band.shape.range());
+            // The Frequency's plain value is log2 Hz.
+            band.freq = FloatParam::new("f", 30f32.log2(), band.freq.range());
+            band.slope = FloatParam::new("sl", 9.0, band.slope.range());
+        });
+        plugin.reset();
+        let band = plugin.params.band(0);
+        assert_eq!((band.shape, band.freq_hz), (Shape::LowCut, 30.0));
+        let values = 4_800usize.div_ceil(buffer);
+        let window = 19_200 + buffer..24_000 + buffer;
+        let mut tail = Vec::new();
+        for k in 0..30_000usize.div_ceil(buffer) {
+            if (1..=values).contains(&k) {
+                let index = 9.0 - 8.0 * k as f32 / values as f32;
+                let live = drag && k < values;
+                plugin
+                    .params
+                    .slope_drags
+                    .store(u32::from(live), Ordering::Relaxed);
+                // SAFETY: the pointer is into `plugin.params`, alive; nothing else holds it.
+                unsafe {
+                    plugin.params.bands[0]
+                        .slope
+                        ._internal_set_plain_value(index)
+                };
+            }
+            let sine = |n: usize| {
+                let t = (k * buffer + n) as f64 / 48_000.0;
+                (0.5 * (std::f64::consts::TAU * 20.0 * t).sin()) as f32
+            };
+            let mut left: Vec<f32> = (0..buffer).map(sine).collect();
+            let mut right = left.clone();
+            plugin.sync_bands();
+            plugin.sync_solo();
+            plugin.run(&mut [&mut left[..], &mut right[..]], false, false, false);
+            for (n, v) in left.into_iter().enumerate() {
+                if window.contains(&(k * buffer + n)) {
+                    tail.push(v);
+                }
+            }
+        }
+        let rms =
+            (tail.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / tail.len() as f64).sqrt();
+        20.0 * (rms / (0.5 / 2f64.sqrt())).log10()
+    }
+
+    // #40 through the plug-in: with the editor's slope-drag bit set, the processor rate-limits the
+    // slope (8 index/s per 100 Hz: at 30 Hz 2.4 index/s), so 0.4 – 0.5 s after the move starts
+    // the Low Cut is still near 70 dB/oct and a 20 Hz sine stays far down; the same values as
+    // automation have arrived at 6 dB/oct, where 20 Hz is about 5 dB down. One value per 64
+    // samples, per 512, per 16 ms (768) and per 1024, the last landing after the release.
+    #[test]
+    fn a_slope_drag_through_the_plugin_is_rate_limited_and_automation_is_not() {
+        for buffer in [64, 512, 768, 1024] {
+            let dragged = level_after_a_slope_move(true, buffer);
+            let automated = level_after_a_slope_move(false, buffer);
+            eprintln!("a value per {buffer}: dragged {dragged:.1} dB, automated {automated:.1} dB");
+            assert!(dragged < -35.0, "per {buffer}, dragged: {dragged:.1} dB");
+            assert!(
+                automated > -10.0,
+                "per {buffer}, automated: {automated:.1} dB"
+            );
+        }
+    }
+
     /// One host block of `len` samples of silence in `process`'s order:
     /// parameters read once, bands and solo synced, then `run`.
     fn block(plugin: &mut SauceEq, len: usize) {
@@ -1369,6 +1478,74 @@ mod tests {
         let ramp = plugin.auto_gain.ramp;
         assert_eq!((ramp.from, ramp.to, ramp.pos), (before.value(), t9, 64));
         assert_eq!(plugin.auto_gain.hold, 254 - 64);
+    }
+
+    // A 0.1 – 0.3 session stores each Slope as an integer list index, `"band_slope_<n>":
+    // {"i32": i}`. Loaded now — the JSON, `filter_state`, the stored value as the host
+    // parameter's plain value — the integer becomes the same float index: 4 is 24 dB/oct, 10
+    // (what a session that asked for Brickwall holds; 0.2 / 0.3 played it as 96) is Brickwall on
+    // a Low Cut and on a High Cut and 96 dB/oct on a Bell; 99 and −3 clamp to 10 and 0. Without
+    // the rewrite the kind check would reset every one to 12 dB/oct.
+    #[test]
+    fn a_saved_integer_slope_loads_as_the_same_index() {
+        use nice_plug::params::persist::deserialize_field;
+        use nice_plug::prelude::{FloatParam, FloatRange, IntParam, IntRange};
+        use sauceeq_dsp::band::Slope;
+        let json = r#"{"version": "0.3.0", "params": {
+            "band_used_1": {"bool": true}, "band_shape_1": {"i32": 2}, "band_slope_1": {"i32": 10},
+            "band_used_2": {"bool": true}, "band_shape_2": {"i32": 4}, "band_slope_2": {"i32": 10},
+            "band_used_3": {"bool": true}, "band_shape_3": {"i32": 0}, "band_slope_3": {"i32": 10},
+            "band_used_4": {"bool": true}, "band_shape_4": {"i32": 0}, "band_slope_4": {"i32": 4},
+            "band_used_5": {"bool": true}, "band_shape_5": {"i32": 2}, "band_slope_5": {"i32": 99},
+            "band_used_6": {"bool": true}, "band_shape_6": {"i32": 6}, "band_slope_6": {"i32": -3},
+            "band_used_7": {"bool": true}, "band_shape_7": {"i32": 2}, "band_slope_7": {"f32": 7.5}
+        }, "fields": {}}"#;
+        let mut state: PluginState = deserialize_field(json).expect("a state");
+        <SauceEq as Plugin>::filter_state(&mut state);
+        let mut params = SauceEqParams::default();
+        let stored = [10.0, 10.0, 10.0, 4.0, 10.0, 0.0, 7.5];
+        for (i, want) in stored.into_iter().enumerate() {
+            let n = i + 1;
+            let ParamValue::I32(shape) = state.params[&format!("band_shape_{n}")] else {
+                panic!("band {n}: the shape stays an integer");
+            };
+            let ParamValue::F32(slope) = state.params[&format!("band_slope_{n}")] else {
+                panic!("band {n}: the slope is a float");
+            };
+            assert_eq!(slope, want, "band {n}");
+            let band = &mut params.bands[i];
+            band.shape = IntParam::new("s", shape, IntRange::Linear { min: 0, max: 9 });
+            let range = FloatRange::Linear {
+                min: 0.0,
+                max: 10.0,
+            };
+            band.slope = FloatParam::new("l", slope, range);
+        }
+        // An absent Slope gets the float default (index 2, 12 dB/oct). The rewrite touches the
+        // Slope only: the shapes stay integers (the `let … else` above, bands 1 – 7).
+        assert!(matches!(state.params["band_slope_8"], ParamValue::F32(v) if v == 2.0));
+        let read = |i: usize| (params.band(i).shape, params.band(i).slope);
+        assert_eq!(read(0), (Shape::LowCut, Slope::Brickwall));
+        assert_eq!(read(1), (Shape::HighCut, Slope::Brickwall));
+        assert_eq!(read(2), (Shape::Bell, Slope::DbPerOct(96.0)));
+        assert_eq!(read(3), (Shape::Bell, Slope::DbPerOct(24.0)));
+        assert_eq!(read(4), (Shape::LowCut, Slope::Brickwall));
+        assert_eq!(read(5), (Shape::BandPass, Slope::DbPerOct(0.0)));
+        assert_eq!(read(6), (Shape::LowCut, Slope::DbPerOct(60.0)));
+    }
+
+    #[test]
+    fn band_slope_ids() {
+        assert!(is_band_slope_id("band_slope_1") && is_band_slope_id("band_slope_24"));
+        for id in [
+            "band_slope",
+            "band_slope_",
+            "band_slope_x",
+            "band_shape_1",
+            "slope_1",
+        ] {
+            assert!(!is_band_slope_id(id), "{id}");
+        }
     }
 
     fn state(params: &[(&str, ParamValue)]) -> PluginState {

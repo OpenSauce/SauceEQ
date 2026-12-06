@@ -68,9 +68,8 @@ fn bits(p: &Preset) -> Vec<u64> {
     out
 }
 
-/// All 24 slots used: every shape, each with a legal slope (Brickwall where a shape allows it —
-/// none until its filter exists — fractional and end values elsewhere), extreme and awkward
-/// numbers.
+/// All 24 slots used: every shape, each with a legal slope (Brickwall on the cuts, fractional
+/// and end values elsewhere), extreme and awkward numbers.
 fn full_preset() -> Preset {
     let freqs = [
         10.0,
@@ -90,6 +89,7 @@ fn full_preset() -> Preset {
     let bands = std::array::from_fn(|i| {
         let shape = Shape::ALL[i % Shape::ALL.len()];
         let slope = match i % 4 {
+            0 if shape.allows_brickwall() => Slope::Brickwall,
             0 => Slope::DbPerOct(96.0),
             1 => Slope::DbPerOct(shape.min_slope()),
             2 => Slope::DbPerOct(shape.min_slope() + 7.7),
@@ -117,13 +117,14 @@ fn full_preset() -> Preset {
 fn a_preset_round_trips_bit_for_bit_in_every_field() {
     let full = full_preset();
     assert!(full.bands.iter().all(Option::is_some), "24 slots used");
-    // Every slope legal: no Brickwall until its filter exists (the word's write and read are in
-    // `the_written_text_is_pinned`).
-    assert!(
+    // Brickwall on the cuts (slots 5 and 13) round-trips too.
+    assert_eq!(
         full.bands
             .iter()
             .flatten()
-            .all(|b| b.slope != Slope::Brickwall)
+            .filter(|b| b.slope == Slope::Brickwall)
+            .count(),
+        2
     );
     let shapes: Vec<Shape> = full.bands.iter().flatten().map(|b| b.shape).collect();
     assert!(Shape::ALL.iter().all(|s| shapes.contains(s)), "every shape");
@@ -195,12 +196,8 @@ fn the_written_text_is_pinned() {
 }
 "#;
     assert_eq!(file::write(&p), want);
-    // Read back, the Low Cut's Brickwall is 96 dB/oct until the brickwall filter exists.
-    let mut loaded = p.clone();
-    if let Some(cut) = loaded.bands[2].as_mut() {
-        cut.slope = Slope::DbPerOct(96.0);
-    }
-    assert_eq!(file::read(want), Ok(loaded));
+    // Read back, the Low Cut's Brickwall is Brickwall.
+    assert_eq!(file::read(want), Ok(p));
 }
 
 #[test]
@@ -573,6 +570,51 @@ fn is_in_compares_at_the_hosts_storage_precision() {
     other.bands[2].solo = true;
     assert!(p.is_in(&other));
     assert_eq!(MAX_BANDS, p.bands.len());
+}
+
+// The slope reads back through the host's f32 slope index: an in-between slope (61.2, 90.001)
+// or one typed with 4 decimals (37.1234) can come back one f32 step off, and is still the
+// preset's (the bar's name stays undimmed); a slope 0.01 dB/oct away, or Brickwall for 96, is not.
+#[test]
+fn a_slope_one_f32_step_off_is_still_the_presets() {
+    for (shape, written) in [
+        (Shape::Bell, 61.2f32),
+        (Shape::Bell, 90.001),
+        (Shape::LowCut, 37.1234),
+        (Shape::LowCut, 96.0),
+    ] {
+        let mut p = Preset::default();
+        p.bands[1] = Some(BandParams {
+            shape,
+            slope: Slope::DbPerOct(written),
+            ..BandParams::default()
+        });
+        let mut s = crate::backend::EqSnapshot::default();
+        p.apply(&mut s);
+        assert!(p.is_in(&s), "{written}");
+        for read in [written.next_up(), written.next_down()] {
+            s.bands[1].params.slope = Slope::DbPerOct(read);
+            assert!(p.is_in(&s), "{written} read back as {read}");
+        }
+        for changed in [
+            Slope::DbPerOct(written - 0.01),
+            Slope::DbPerOct(written + 0.01),
+        ] {
+            s.bands[1].params.slope = changed;
+            assert!(!p.is_in(&s), "{written} changed to {changed:?}");
+        }
+    }
+    let mut p = Preset::default();
+    p.bands[0] = Some(BandParams {
+        shape: Shape::LowCut,
+        slope: Slope::Brickwall,
+        ..BandParams::default()
+    });
+    let mut s = crate::backend::EqSnapshot::default();
+    p.apply(&mut s);
+    assert!(p.is_in(&s), "Brickwall");
+    s.bands[0].params.slope = Slope::DbPerOct(96.0);
+    assert!(!p.is_in(&s), "Brickwall is not 96 dB/oct");
 }
 
 // ---- The store's rules: the save name, unreadable files, the size cap, case, temp files, the
@@ -1117,27 +1159,33 @@ fn a_save_skips_a_taken_temporary_name_and_never_writes_through_it() {
     }
 }
 
-/// Until the brickwall cut is built, a cut's `"brickwall"` loads as 96 dB/oct (as it already
-/// does on a shape without one).
+/// A cut's `"brickwall"` (written by every version, read as 96 dB/oct by 0.2 / 0.3) loads as
+/// Brickwall; on a Bell, a shape without one, as 96 dB/oct.
 #[test]
-fn brickwall_on_a_cut_loads_as_96_db_per_oct() {
+fn brickwall_on_a_cut_loads_as_brickwall_and_on_a_bell_as_96() {
     let text = r#"{ "format": 1, "bands": [
         { "band": 1, "shape": "low_cut", "slope": "brickwall" },
         { "band": 2, "shape": "high_cut", "slope": "brickwall" },
         { "band": 3, "shape": "bell", "slope": "brickwall" }
     ] }"#;
     let p = file::read(text).expect("reads");
-    for (i, band) in p.bands.iter().take(3).enumerate() {
-        let slope = band.map(|b| b.slope);
-        assert_eq!(slope, Some(Slope::DbPerOct(96.0)), "band {}", i + 1);
-    }
+    let slopes: Vec<_> = p.bands.iter().take(3).map(|b| b.map(|b| b.slope)).collect();
+    let want = [
+        Some(Slope::Brickwall),
+        Some(Slope::Brickwall),
+        Some(Slope::DbPerOct(96.0)),
+    ];
+    assert_eq!(slopes, want);
     let t = TempStore::new("brickwall");
     t.put("Cut.json", text);
     let loaded = t.store.load("Cut").expect("loads");
-    assert_eq!(
-        loaded.bands[1].map(|b| b.slope),
-        Some(Slope::DbPerOct(96.0))
-    );
+    let slopes: Vec<_> = loaded
+        .bands
+        .iter()
+        .take(3)
+        .map(|b| b.map(|b| b.slope))
+        .collect();
+    assert_eq!(slopes, want);
 }
 
 /// No migration: a format other than 1, older or newer, is not read.

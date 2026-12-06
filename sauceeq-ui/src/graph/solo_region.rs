@@ -49,7 +49,7 @@ pub struct SoloRegion {
 /// or Low Shelf (heard through a High Cut) only a high edge; a High Cut or High Shelf (heard
 /// through a Low Cut) only a low edge, a cut's pass band being its 0 dB plateau.
 ///
-/// `None` when the listen filter has no design or no sections (a fractional or 0 dB/oct cut):
+/// `None` when the listen filter has no sections (a 0 dB/oct cut; a fractional one designs):
 /// the processor then plays the EQ's output, not a solo (`EqProcessor::set_solo`), so there is no
 /// region to show.
 // INFERRED (the −3 dB edges of SauceEQ's own listen filter; the boundary
@@ -240,18 +240,25 @@ mod tests {
     }
 
     /// As the processor (`EqProcessor::solo_listen`): a 0 dB/oct cut's listen filter has no
-    /// sections and a fractional one no design; neither is a solo, so neither has a region.
+    /// sections, so it is no solo and has no region. A fractional slope designs and is heard, so
+    /// it has one: a Low Cut 30.5 dB/oct at 1 kHz listens through High Cut 30.5, half power at
+    /// f0 (the in-between cut keeps −3.01 dB there at Q 1), no low edge.
     #[test]
     fn unheard_listen_filters_have_no_region() {
         for shape in [Shape::LowCut, Shape::HighCut] {
-            for slope in [s(0.0), s(30.5)] {
-                let b = band(shape, slope, 1000.0, 0.0, 1.0);
-                assert_eq!(solo_region(&b), None, "{shape:?} {slope:?}");
-            }
+            let b = band(shape, s(0.0), 1000.0, 0.0, 1.0);
+            assert_eq!(solo_region(&b), None, "{shape:?}");
         }
+        let frac = solo_region(&band(Shape::LowCut, s(30.5), 1000.0, 0.0, 1.0))
+            .expect("a fractional cut is heard, so it has a region");
+        near(frac.high_hz, 1000.0, "Low Cut 30.5 high");
+        assert_eq!(frac.low_hz, None);
+        // A Brickwall cut listens through the opposite brickwall: its half-power edge lies
+        // 0.022854 octave past f0 (the table's response, f0 the passband edge), 304.790 Hz.
         let brick = band(Shape::LowCut, Slope::Brickwall, 300.0, 0.0, 1.0);
-        let r = solo_region(&brick).expect("Brickwall listens through 96 dB/oct");
-        near(r.high_hz, 300.0, "Brickwall high");
+        let r = solo_region(&brick).expect("Brickwall listens through the opposite brickwall");
+        near(r.high_hz, 304.790_198, "Brickwall high");
+        assert_eq!(r.low_hz, None);
     }
 
     /// Every shape at every fixed slope, at the frequency and Q limits, returns without panicking:

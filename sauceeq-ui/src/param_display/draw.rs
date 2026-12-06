@@ -497,7 +497,8 @@ pub(crate) fn draw_placed(frame: &mut Frame, placed: &PlacedBox, model: &Model, 
         }
     };
     let holes = (chip.iter().copied()).chain(wells.iter().map(|w| w.rect));
-    draw_block(frame, &placed.placement, ground, holes, a);
+    let radii = (k::CORNER_RADIUS, k::CELL_CORNER_RADIUS);
+    draw_block(frame, placed.rect(), radii, ground, holes, a);
     match interior {
         BoxInterior::Tailed => {
             for item in &placed.items {
@@ -663,8 +664,8 @@ fn draw_chip(frame: &mut Frame, chip: Rectangle, index: usize, ground: Color, a:
     }
 }
 
-/// The box's block at `p`: w × h, r
-/// [`k::CORNER_RADIUS`], filled with the box's ground (`--bc-bg`, the palette's `param_box_bg`),
+/// The box's block at `outline` (w × h; the shape picker's too, `super::picker`), its corner and
+/// its holes' corners `radii` (the box's [`k::CORNER_RADIUS`], [`k::CELL_CORNER_RADIUS`]), filled with the box's ground (`--bc-bg`, the palette's `param_box_bg`),
 /// the band's pop tone `band` at the box tint's α (`--bc-box-tint-op`, `param_display_tint`) over
 /// the whole outline, and the edge (`--mn-edge`, `menu_border`) [`theme::MENU_EDGE_W`] wide inside the
 /// outline on its four sides — the outline inset by half that width, stroked — over the tint and
@@ -676,33 +677,33 @@ fn draw_chip(frame: &mut Frame, chip: Rectangle, index: usize, ground: Color, a:
 /// their rounded corners). Below α 1 every region is filled once at α in its colour at α 1: the
 /// block less `holes` (the wells and the chip) as one even-odd region, the edge's ring (the
 /// outline less the outline inset by the edge's width) as another — no two fills overlap.
-fn draw_block(
+pub(super) fn draw_block(
     frame: &mut Frame,
-    p: &Placement,
+    outline: Rectangle,
+    (radius, hole_radius): (f32, f32),
     ground: Color,
     holes: impl Iterator<Item = Rectangle>,
     a: f32,
 ) {
     let edge_colour = over(theme::palette().menu_border, 1.0, ground);
-    let outline = Rectangle::new(Point::new(p.x0, p.top), Size::new(p.w, p.h));
     let w = theme::MENU_EDGE_W;
     if a >= 1.0 {
-        frame.fill(&rounded(outline, k::CORNER_RADIUS), ground);
+        frame.fill(&rounded(outline, radius), ground);
         let half = w / 2.0;
-        let edge = rounded(inset(outline, half), k::CORNER_RADIUS - half);
+        let edge = rounded(inset(outline, half), radius - half);
         let stroke = Stroke::default().with_color(edge_colour).with_width(w);
         frame.stroke(&edge, stroke);
         return;
     }
-    let inner = (inset(outline, w), k::CORNER_RADIUS - w);
+    let inner = (inset(outline, w), radius - w);
     let block = Path::new(|b| {
         b.rounded_rectangle(inner.0.position(), inner.0.size(), inner.1.into());
         for h in holes {
-            b.rounded_rectangle(h.position(), h.size(), k::CELL_CORNER_RADIUS.into());
+            b.rounded_rectangle(h.position(), h.size(), hole_radius.into());
         }
     });
     let ring = Path::new(|b| {
-        b.rounded_rectangle(outline.position(), outline.size(), k::CORNER_RADIUS.into());
+        b.rounded_rectangle(outline.position(), outline.size(), radius.into());
         b.rounded_rectangle(inner.0.position(), inner.0.size(), inner.1.into());
     });
     for (path, colour) in [(block, ground), (ring, edge_colour)] {
@@ -725,7 +726,7 @@ fn inset(r: Rectangle, d: f32) -> Rectangle {
 }
 
 /// The rounded rectangle `r`, radius `radius`.
-fn rounded(r: Rectangle, radius: f32) -> Path {
+pub(super) fn rounded(r: Rectangle, radius: f32) -> Path {
     Path::rounded_rectangle(r.position(), r.size(), radius.into())
 }
 
@@ -836,7 +837,11 @@ fn wells(items: &[Item], model: &Model, live: Live, ground: Color) -> Vec<WellDr
 
 /// A well's look in `state` on the box of the band at `index` over the block's `ground`: its
 /// state's colours ([`well_look`]), the fill over `ground` and the tint, if any, over the fill.
-fn state_look((state, tint): (Well, Option<Tint>), index: usize, ground: Color) -> WellLook {
+pub(super) fn state_look(
+    (state, tint): (Well, Option<Tint>),
+    index: usize,
+    ground: Color,
+) -> WellLook {
     let look = well_look(state, index);
     let fill = over(look.fill, 1.0, ground);
     WellLook {
@@ -872,7 +877,8 @@ pub(crate) enum Tint {
 ///   is held the state that press makes ("bypass: engaged from the press"; released off
 ///   it, the state before: the press is gone); solo while held (`Model::solo`, or its press); the
 ///   band-menu well while the band menu of the band is open, however it was opened; the slope
-///   well while the box's slope menu is drawn ([`BoxOpen::SlopeMenu`]). No tint on a well
+///   well while the box's slope menu is drawn ([`BoxOpen::SlopeMenu`]); the shape button while its
+///   picker is open ([`BoxOpen::Picker`]). No tint on a well
 ///   engaged by its menu.
 /// - **pressed** (a press that does not act at once: delete, the shape button, the band-menu
 ///   well and the slope well until their menu is open): the press tint while that press is held;
@@ -889,10 +895,11 @@ pub(crate) fn well_state(target: Target, model: &Model, live: Live) -> (Well, Op
         Target::Solo => model.solo || pressed,
         Target::Menu => live.open == Some(BoxOpen::BandMenu),
         Target::UpDown => live.open == Some(BoxOpen::SlopeMenu),
-        Target::Delete | Target::Icon | Target::Value(_) | Target::Empty => false,
+        Target::Icon => live.open == Some(BoxOpen::Picker),
+        Target::Delete | Target::Value(_) | Target::Empty => false,
     };
     let acts_at_once = matches!(target, Target::Power | Target::Solo);
-    let menu_engaged = engaged && matches!(target, Target::Menu | Target::UpDown);
+    let menu_engaged = engaged && matches!(target, Target::Menu | Target::UpDown | Target::Icon);
     let pointed = live.pointed == Some(target) && live.pressed.is_none() && live.open.is_none();
     let tint = if menu_engaged {
         None
@@ -909,7 +916,7 @@ pub(crate) fn well_state(target: Target, model: &Model, live: Live) -> (Well, Op
 
 /// The top-left of a glyph's `size` box centred in the well `r`, on a whole pixel: a
 /// half pixel goes right and down, as the slope well's mark is rounded to (w − 28, 18).
-fn glyph_at(r: Rectangle, size: Size) -> Point {
+pub(super) fn glyph_at(r: Rectangle, size: Size) -> Point {
     Point::new(
         (r.x + (r.width - size.width) / 2.0).round(),
         (r.y + (r.height - size.height) / 2.0).round(),
@@ -973,7 +980,7 @@ pub(crate) fn well_look(state: Well, index: usize) -> WellLook {
 }
 
 /// `c` with its opacity times `a`.
-fn faded(c: Color, a: f32) -> Color {
+pub(super) fn faded(c: Color, a: f32) -> Color {
     Color { a: c.a * a, ..c }
 }
 

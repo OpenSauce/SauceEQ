@@ -6,6 +6,58 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+Filters: slopes between the steps that glide while audio plays, Brickwall back, and Proportional
+Q.
+
+### Added
+
+- **In-between slopes:** a band's slope can be any value from 0 (6 on shelves and the all-pass,
+  12 on bells and notches) to 96 dB/oct, not just the steps of the list. Type it, set it from the
+  host, automate it; it is saved with the session. A slope off a step reads with one decimal
+  (`15.0 dB/oct`, `7.8 dB/oct`). In the host's Slope parameter the list steps keep their places;
+  between 96 dB/oct and the top the first half is a flat 96 and the last half step switches to
+  Brickwall on low and high cuts (other shapes stay at 96).
+- **Fine slope adjustment:** Shift + wheel on a band's dot, on the hover box's slope value or on
+  the slope in the band controls moves the slope by a twentieth of a list step per notch; the
+  plain wheel still steps through the list. On low and high cuts one notch moves between
+  96 dB/oct and Brickwall. With the slope menu open, the wheel nudges the slope the same way and
+  the menu stays open; dragging the menu's current row up or down sets any slope, and Escape
+  during the drag puts it back.
+- **Slopes glide while audio plays:** a slope moved by automation, a drag or the wheel changes
+  without clicks, and the filter keeps its state as it goes. A large jump toward a gentler slope,
+  and any large jump on a bell, crossfades; a pick toward a steeper slope sweeps in about 140 ms.
+  While a slope is dragged, the heard slope follows at a limited speed, faster on higher bands,
+  so a quick drag never opens a boost. A full fast drag on a low band settles a moment after the
+  drag: up to about 3 s at 30 Hz, 1 s at 100 Hz. Until it has caught up, a pick, a typed value or
+  automation on that band follows at the same limited speed.
+- **Brickwall** is back at the top of the low and high cuts' slopes, with its own filter.
+- **Proportional Q:** the switch in the band controls works. When it is on, moving a bell's gain
+  away from 0 dB (a boost or a cut) narrows it, and moving it back toward 0 dB widens it; changing
+  its Q moves its gain too. This works on the dot drag, the wheel and the gain and Q knobs, for
+  one band or a selected group, and each gesture is one undo step. A typed value or a reset sets
+  exactly that value. The switch belongs to the plug-in instance: it is not an undo step or a
+  host parameter.
+- The hover box's shape button opens a shape picker.
+
+### Changed
+
+- **Breaking for CLAP hosts that store raw parameter values:** Slope automation written with
+  0.1 – 0.3 must be redrawn. The host's Slope parameter is now continuous, so its raw range
+  changed. Saved sessions and VST3 automation keep their slopes; a VST3 lane drawn as a ramp
+  between two steps now sweeps through the slopes in between instead of stepping.
+- A low or high cut that a session asked to be Brickwall, and that played as a 96 dB/oct cut since
+  0.2.0, now plays the brickwall filter.
+- The Q control is unavailable on a low or high cut below 6 dB/oct, where it has no effect.
+
+### Fixed
+
+- A slope one step of float precision off its shown value no longer marks a preset as changed,
+  shows the A and B slots as different, or reads as a new host value.
+- Slope wheel notches in the band controls undo as one step while they come in quick
+  succession, as on the dot and the hover box.
+
 ## [0.3.0] - 2026-12-05
 
 Analyzer and output: the two panels in the bar work.

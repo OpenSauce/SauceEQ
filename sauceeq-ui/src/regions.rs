@@ -458,6 +458,22 @@ pub struct HoverBox {
     /// drag) or its solo is held, placed again by the rule at the release (
     /// "While things move"; `param_display::geometry_held`).
     pub hold_while_pressed: bool,
+    /// Where a click on its shape button opens the shape picker
+    /// (`param_display::picker::place`).
+    pub picker: BoxPicker,
+}
+
+/// Where a layout's box opens its shape picker ([`HoverBox::picker`]): above the box only when
+/// the box is above its node and the picker's top row there is ≥ `min_top`; otherwise
+/// below it. Either way its near row is `rows_apart` rows from the box's near row (above: its
+/// bottom row the box's top row − 5; below: its top row the box's bottom row + 5), its columns
+/// the box's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxPicker {
+    /// Rows from the box's near outline row to the picker's near row.
+    pub rows_apart: f32,
+    /// The smallest top row (window px) a picker above its box may have.
+    pub min_top: f32,
 }
 
 /// The inside of a layout's parameter box ([`HoverBox::interior`]).
@@ -794,6 +810,13 @@ impl Regions {
             layer: BoxLayer::OverBandControls,
             slope_menu: BoxSlopeMenu::ThreePlaces,
             hold_while_pressed: true,
+            // The picker: `PICK_OFF` clear rows from the box, so rows t − 50 … t − 5 above,
+            // else from the box's last row + 5; above only with its top row `PICK_OFF` under
+            // the bar's (t ≥ 79).
+            picker: BoxPicker {
+                rows_apart: param_box::PICK_OFF + 1.0,
+                min_top: BAR_HEIGHT + param_box::PICK_OFF,
+            },
         },
         // The menus and lists: part b gives the product the list form:
         // 21 px rows, a 4 px block pad and a 2 px well pad, wells 4 apart (a separator
@@ -824,6 +847,11 @@ impl Regions {
 }
 
 const _: () = assert!(Regions::PRODUCT.plot_top + Regions::PRODUCT.plot_bottom_inset == 25.0);
+// The picker 5 rows from its box and above it only from row 29 (the slice's numbers).
+const _: () = assert!(
+    Regions::PRODUCT.hover_box.picker.rows_apart == 5.0
+        && Regions::PRODUCT.hover_box.picker.min_top == 29.0
+);
 
 // A dark menu's outline runs from its anchor's first column over its frame's width
 // (`menus::frame_on`): in each layout the anchor's last column agrees with that width, so the

@@ -14,7 +14,9 @@
 // Tests may index and unwrap: a panic is a failed test, not an audio-path bug.
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
 
-use crate::band::Shape::{BandPass, Bell, HighCut, HighShelf, Notch, TiltShelf};
+use crate::band::Shape::{
+    AllPass, BandPass, Bell, HighCut, HighShelf, LowCut, LowShelf, Notch, TiltShelf,
+};
 use crate::band::{BandParams, Shape, Slope};
 use crate::filter::{self, Design, Sections, Unsupported, prototype};
 
@@ -92,11 +94,47 @@ const EXCLUDED: &[(&str, Shape, f32)] = &[
     ("notch-law", Notch, 96.0),
 ];
 
-/// `true` when the frozen pins skip `b` (its shape and slope are on [`EXCLUDED`]).
+/// The shapes whose `Slope::Brickwall` the frozen pins skip: 24c0fbd had no design for a
+/// brickwall (`Err(Brickwall)`); the cuts' elliptic brickwall is a new design, pinned by
+/// `filter::brickwall`'s tests and `tests/brickwall.rs`. Brickwall on every other shape still
+/// fails as at 24c0fbd and stays compared.
+const EXCLUDED_BRICKWALL: &[Shape] = &[LowCut, HighCut];
+
+/// The shapes that design between the 6 dB/oct steps (fractional-slopes): 24c0fbd had no design
+/// there (`Err(Slope)`), and none for Notch / Band Pass at the odd LP orders 42, 54 … 90; the
+/// in-between designs are new, pinned by `tests/fractional_cuts.rs`. Notch 0 (below its
+/// minimum, unreachable) now runs the 12 like Notch 6. Every list entry keeps its bits
+/// ([`entries_are_bit_identical_to_24c0fbd`]). Notch / Band Pass 30 move again (their zero on
+/// the newborn real pole): already on [`EXCLUDED`] for odd-slopes. The gain shapes (Bell from
+/// 12 dB/oct, shelves, Tilt Shelf, All Pass) design between the steps too, pinned by
+/// `tests/fractional_gain_shapes.rs`; a Bell below 12 dB/oct still fails as at 24c0fbd and stays
+/// compared.
+const EXCLUDED_FRACTIONAL: &[Shape] = &[
+    LowCut, HighCut, Notch, BandPass, Bell, LowShelf, HighShelf, TiltShelf, AllPass,
+];
+
+/// `true` for a band [`EXCLUDED_FRACTIONAL`] skips: one of its shapes at a slope off the
+/// 6 dB/oct steps (a Bell from 12 dB/oct), Notch / Band Pass at an odd LP order from 42 dB/oct,
+/// or Notch 0.
+fn fractional(b: &BandParams) -> bool {
+    let Slope::DbPerOct(s) = b.slope else {
+        return false;
+    };
+    EXCLUDED_FRACTIONAL.contains(&b.shape)
+        && !(b.shape == Bell && s < 12.0)
+        && ((s / 6.0).fract() != 0.0
+            || (b.shape == Notch && s == 0.0)
+            || (matches!(b.shape, Notch | BandPass) && s >= 42.0 && (s / 6.0) % 2.0 == 1.0))
+}
+
+/// `true` when the frozen pins skip `b` (its shape and slope are on [`EXCLUDED`], it is a
+/// brickwall on [`EXCLUDED_BRICKWALL`], or [`fractional`]).
 fn excluded(b: &BandParams) -> bool {
-    EXCLUDED
-        .iter()
-        .any(|&(_, shape, db)| b.shape == shape && b.slope == Slope::DbPerOct(db))
+    (b.slope == Slope::Brickwall && EXCLUDED_BRICKWALL.contains(&b.shape))
+        || fractional(b)
+        || EXCLUDED
+            .iter()
+            .any(|&(_, shape, db)| b.shape == shape && b.slope == Slope::DbPerOct(db))
 }
 
 /// The entries of `excluded` that their task has not claimed in `claims`, or that repeat.
@@ -122,6 +160,23 @@ fn unclaimed(
 fn every_excluded_pair_is_claimed_by_its_task() {
     let bad = unclaimed(EXCLUDED, CLAIMS);
     assert!(bad.is_empty(), "unclaimed or repeated exclusions: {bad:?}");
+    // The brickwall exclusion: the cuts only, which design now where 24c0fbd refused; every
+    // other shape's Brickwall still fails, live and frozen alike (Even Tilt ignores its slope).
+    for shape in Shape::ALL.into_iter().filter(|&s| s != Shape::FlatTilt) {
+        let b = BandParams {
+            shape,
+            slope: Slope::Brickwall,
+            freq_hz: 1000.0,
+            gain_db: 6.0,
+            q: 1.0,
+            enabled: true,
+        };
+        let cut = matches!(shape, LowCut | HighCut);
+        assert_eq!(excluded(&b), cut, "{shape:?}");
+        assert_eq!(filter::unsupported(&b).is_none(), cut, "{shape:?}");
+        let frozen = super::design(&b, Design::Matched, 48e3).err();
+        assert_eq!(frozen, Some(Unsupported::Brickwall), "{shape:?}");
+    }
     // Every claim names a pair that designs (a typo such as 13 dB/oct would claim nothing).
     for &(task, shape, dbs) in CLAIMS {
         for &db in dbs {
@@ -270,6 +325,32 @@ fn design_is_bit_identical_to_24c0fbd() {
     assert!(count > 300_000, "{count} ({skipped} bands excluded)");
 }
 
+// The same comparison on the list entries only (every slope a multiple of 6 dB/oct, and
+// Brickwall): the in-between designs are new, the entries keep their bits (only Notch / Band
+// Pass 30 change, their zero moved to the newborn real pole, and they are on `EXCLUDED`).
+#[test]
+fn entries_are_bit_identical_to_24c0fbd() {
+    let (mut count, mut skipped) = (0usize, 0usize);
+    grid(|b| {
+        let off_step = matches!(b.slope, Slope::DbPerOct(s) if (s / 6.0).fract() != 0.0);
+        if excluded(&b) || off_step {
+            skipped += 1;
+            return;
+        }
+        for fs in RATES {
+            for d in Design::ALL {
+                let (live, frozen) = (filter::design(&b, d, fs), super::design(&b, d, fs));
+                assert!(
+                    same(&live, &frozen),
+                    "{b:?} {d:?} @ {fs}: {live:?} vs {frozen:?}"
+                );
+                count += 1;
+            }
+        }
+    });
+    assert!(count > 100_000, "{count} ({skipped} bands skipped)");
+}
+
 // `prototype::sections` (the UI's analog curves) equals the frozen prototype on the grid.
 #[test]
 fn sections_are_bit_identical_to_24c0fbd() {
@@ -316,7 +397,8 @@ fn design_errors_on_the_slope_sweep_are_24c0fbds() {
             }
         }
     });
-    assert!(errors > 2000, "{errors}");
+    // The failures that remain (sub-12 Bell, above 96 dB/oct, Brickwall on a shape that is no cut).
+    assert!(errors >= 264, "{errors}");
 }
 
 // ---- live against live, on every pair ----
@@ -336,8 +418,9 @@ fn unsupported_is_the_live_designs_err() {
             }
         }
     });
-    // Both kinds of failure ran (fractional, odd-order Notch / Band Pass, sub-12 Bell, Brickwall).
-    assert!(errors > 2000, "{errors}");
+    // Both kinds of failure ran (sub-12 Bell, above 96 dB/oct, Brickwall on a shape that is no
+    // cut: 41 bands × 8; every shape designs between the steps).
+    assert!(errors >= 328, "{errors}");
     let mut count = 0usize;
     grid(|b| {
         let status = filter::unsupported(&b);

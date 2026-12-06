@@ -16,7 +16,7 @@ pub mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use sauceeq_dsp::band::{BandParams, MAX_BANDS, SLOPE_MAX, Slope};
+use sauceeq_dsp::band::{BandParams, MAX_BANDS, SLOPE_STEP_TOLERANCE, Slope};
 
 use crate::backend::params::{GAIN_SCALE_MAX, GAIN_SCALE_MIN};
 use crate::backend::{BandSlot, EqSnapshot, OutputState};
@@ -65,6 +65,21 @@ pub const STORED_FREQ_Q_REL: f64 = 1e-5;
 pub const STORED_GAIN_ABS: f64 = 1e-4;
 const _: () = assert!(STORED_FREQ_Q_REL == 1e-5 && STORED_GAIN_ABS == 1e-4);
 
+/// Whether two slopes are the same stored value: Brickwall only as Brickwall, dB/oct within
+/// [`SLOPE_STEP_TOLERANCE`] (1e-4 dB/oct), so a slope read back one `f32` step off through the
+/// host's slope index (61.2, 90.001, a value typed with 4 decimals) is still the one written,
+/// while a change a gesture or typing makes (0.01 dB/oct and up) is not.
+#[must_use]
+pub fn stored_slope_same(a: Slope, b: Slope) -> bool {
+    match (a, b) {
+        (Slope::DbPerOct(x), Slope::DbPerOct(y)) => {
+            x == y || (f64::from(x) - f64::from(y)).abs() <= SLOPE_STEP_TOLERANCE
+        }
+        (Slope::Brickwall, Slope::Brickwall) => true,
+        _ => false,
+    }
+}
+
 impl Preset {
     /// The preset fields of `snapshot`: used slots with their parameters, the output's four.
     #[must_use]
@@ -83,16 +98,12 @@ impl Preset {
     }
 
     /// Every value in its range: band parameters through [`BandParams::clamp`], the output gain
-    /// through `bar::output::clamp_gain`, Depth to its range (NaN: the default). Until the
-    /// brickwall cut is built, a cut's Brickwall becomes [`SLOPE_MAX`] dB/oct (the file format
-    /// keeps the word).
+    /// through `bar::output::clamp_gain`, Depth to its range (NaN: the default). A cut's
+    /// Brickwall stays Brickwall; on any other shape it becomes 96 dB/oct (the band's clamp).
     #[must_use]
     pub fn clamped(mut self) -> Self {
         for params in self.bands.iter_mut().flatten() {
             *params = params.clamp();
-            if params.slope == Slope::Brickwall {
-                params.slope = Slope::DbPerOct(SLOPE_MAX);
-            }
         }
         self.gain_db = if self.gain_db.is_nan() {
             OutputState::default().gain_db
@@ -128,16 +139,17 @@ impl Preset {
         output.phase_invert = self.phase_invert;
     }
 
-    /// Whether `snapshot` holds this preset: the same slots used with the same shape, slope and
+    /// Whether `snapshot` holds this preset: the same slots used with the same shape and
     /// switches, the same output switches, and every number within the host's storage precision
-    /// ([`STORED_FREQ_Q_REL`], [`STORED_GAIN_ABS`]).
+    /// ([`STORED_FREQ_Q_REL`], [`STORED_GAIN_ABS`], the slope [`stored_slope_same`]).
     #[must_use]
     pub fn is_in(&self, snapshot: &EqSnapshot) -> bool {
         let rel =
             |a: f64, b: f64| a == b || (a - b).abs() <= STORED_FREQ_Q_REL * a.abs().max(b.abs());
         let abs = |a: f64, b: f64| a == b || (a - b).abs() <= STORED_GAIN_ABS;
         let band = |a: &BandParams, b: &BandParams| {
-            (a.shape, a.slope, a.enabled) == (b.shape, b.slope, b.enabled)
+            (a.shape, a.enabled) == (b.shape, b.enabled)
+                && stored_slope_same(a.slope, b.slope)
                 && rel(a.freq_hz, b.freq_hz)
                 && rel(a.q, b.q)
                 && abs(a.gain_db, b.gain_db)

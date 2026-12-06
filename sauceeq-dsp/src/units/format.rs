@@ -13,7 +13,7 @@
 //! readouts.
 
 use super::note;
-use crate::band::Slope;
+use crate::band::{SLOPE_INDEX_DB, SLOPE_STEP_TOLERANCE, Slope};
 
 /// Placeholder returned by the `format_*` functions for undisplayable input
 /// (NaN, ±inf, magnitude above [`DISPLAY_MAX`]). SauceEQ choice.
@@ -132,19 +132,30 @@ pub fn format_q(q: f64) -> String {
     format!("Q: {q:.3}")
 }
 
-/// Slope: integer or one decimal + " dB/oct" (`12 dB/oct`, `7.7 dB/oct`), or
-/// `Brickwall`. Goes through [`Slope::quantised`] (0.1 dB/oct), the same
-/// quantiser [`Slope::q_adjustable`] uses, so what is shown and whether Q is
-/// enabled always agree. Undisplayable dB/oct gives [`INVALID_VALUE`].
+/// Slope + " dB/oct", or `Brickwall`. On a list step (within [`SLOPE_STEP_TOLERANCE`]) the
+/// whole number (`12 dB/oct`); anywhere else one decimal, ".0" kept (`15.0 dB/oct`,
+/// `12.0 dB/oct` for 12.04, `7.8 dB/oct` for 7.7499995): the decimal tells the slope is not
+/// the step. The decimal is [`Slope::quantised`]'s, the quantiser [`Slope::q_adjustable`] and
+/// [`Slope::next_fixed`] use, so what is shown and the behaviour always agree. Undisplayable
+/// dB/oct gives [`INVALID_VALUE`].
 // "12 dB/oct", "7.7 dB/oct",
 // "Brickwall"; slopes 0–96.
 pub fn format_slope(slope: Slope) -> String {
-    match slope.quantised() {
-        Slope::Brickwall => "Brickwall".to_owned(),
-        Slope::DbPerOct(q) => match displayable(f64::from(q)) {
-            Some(q) => format!("{} dB/oct", integer_or_one_decimal(q)),
-            None => INVALID_VALUE.to_owned(),
-        },
+    let Slope::DbPerOct(raw) = slope else {
+        return "Brickwall".to_owned();
+    };
+    let Some(raw) = displayable(f64::from(raw)) else {
+        return INVALID_VALUE.to_owned();
+    };
+    if let Some(step) = SLOPE_INDEX_DB
+        .iter()
+        .find(|&&step| (raw - step).abs() < SLOPE_STEP_TOLERANCE)
+    {
+        return format!("{step:.0} dB/oct");
+    }
+    match slope.quantised().db_per_oct() {
+        Some(q) => format!("{q:.1} dB/oct"),
+        None => INVALID_VALUE.to_owned(),
     }
 }
 
@@ -280,12 +291,23 @@ mod tests {
             (Slope::DbPerOct(0.0), "0 dB/oct"),   // vid@1:35 menu
             (Slope::DbPerOct(3.5), "3.5 dB/oct"), // manual "3.5 dB/oct"
             (Slope::Brickwall, "Brickwall"),      // vid@1:35 menu
-            (Slope::DbPerOct(11.96), "12 dB/oct"),
-            (Slope::DbPerOct(-0.01), "0 dB/oct"),
-            // Review rev 2: shared 0.1 dB/oct quantiser (Slope::quantised).
-            (Slope::DbPerOct(5.96), "6 dB/oct"),
-            (Slope::DbPerOct(6.04), "6 dB/oct"),
+            // Off a step: one decimal, ".0" kept (approach §5).
+            (Slope::DbPerOct(15.0), "15.0 dB/oct"),
+            (Slope::DbPerOct(42.0), "42.0 dB/oct"),
+            (Slope::DbPerOct(60.0), "60.0 dB/oct"),
+            (Slope::DbPerOct(12.04), "12.0 dB/oct"),
+            (Slope::DbPerOct(11.96), "12.0 dB/oct"),
+            (Slope::DbPerOct(7.75), "7.8 dB/oct"),
+            (Slope::DbPerOct(7.749_999_5), "7.8 dB/oct"),
+            (Slope::DbPerOct(-0.01), "0.0 dB/oct"),
+            // The shared quantiser (Slope::quantised): 6.04 is "6.0", 6.05 "6.1".
+            (Slope::DbPerOct(5.96), "6.0 dB/oct"),
+            (Slope::DbPerOct(6.04), "6.0 dB/oct"),
             (Slope::DbPerOct(6.05), "6.1 dB/oct"),
+            // f32 index noise within the step tolerance still reads as the step; 1e-3 off
+            // does not.
+            (Slope::DbPerOct(18.000_002), "18 dB/oct"),
+            (Slope::DbPerOct(47.999), "48.0 dB/oct"),
         ];
         for &(slope, want) in cases {
             assert_eq!(format_slope(slope), want, "{slope:?}");
@@ -429,6 +451,8 @@ mod tests {
             "7.7 dB/oct",
             "18 dB/oct",
             "3.5 dB/oct",
+            "15.0 dB/oct",
+            "7.8 dB/oct",
             "Brickwall",
         ] {
             let v = parse::parse_slope(s).unwrap();

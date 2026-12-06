@@ -58,7 +58,9 @@ use crate::model::undo::{Change, SavePin, UndoEntry, UndoStack, WheelSource};
 use crate::model::{EqState, apply_snapshot_through, slots_equal};
 use crate::panel;
 use crate::param_display;
-use crate::preset::{self, Preset, PresetError, STORED_FREQ_Q_REL, STORED_GAIN_ABS};
+use crate::preset::{
+    self, Preset, PresetError, STORED_FREQ_Q_REL, STORED_GAIN_ABS, stored_slope_same,
+};
 use crate::regions::Regions;
 
 /// Spike-only measurement switch: `SAUCEEQ_SPIKE_FILLS=selected` fills only the
@@ -516,9 +518,9 @@ pub enum Message {
     /// A press of such a button ended off it (released elsewhere, the pointer left the window, a
     /// new press elsewhere): its change is taken back with no undo state.
     PanelCancel { button: panel::PanelButton },
-    /// A wheel turn on the panel's slope text: its notches (up positive) and Shift
-    /// (`panel::widget::slope_wheel`).
-    PanelSlopeWheel { notches: f32, fine: bool },
+    /// A wheel turn on the panel's slope text: its notches (up positive), Shift
+    /// (`panel::widget::slope_wheel`) and its time, whole ms on the panel's own clock.
+    PanelSlopeWheel { notches: f32, fine: bool, t_ms: u64 },
     /// The open menu's layer: a row chosen or a press outside (`crate::menus`).
     Menu(menus::Event),
     /// The window was resized to this logical size (the editor persists it;
@@ -645,7 +647,8 @@ struct UndoGate {
 }
 
 /// A wheel event the gate carries out ([`UndoGate::apply_from`]): its wheel and its time, whole ms
-/// on that wheel's clock (the display's `t_ms`, the box's `Event::Wheel::t_ms`).
+/// on that wheel's clock (the display's `t_ms`, the box's `Event::Wheel::t_ms`, the panel's
+/// `Message::PanelSlopeWheel::t_ms`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Notch {
     source: WheelSource,
@@ -671,7 +674,9 @@ impl OpenNotch {
     // notch on another band of the selection begins the same set and joins; a notch beginning a
     // subset joins (the slope wheels begin only the slopes that change, so a band at its end drops
     // out mid-burst), one beginning another parameter (another band or field, Ctrl's gain, a
-    // cut's slope) starts a new state; Shift on the same parameters joins.
+    // cut's slope) starts a new state; Shift on the same parameters joins. Under Proportional Q a
+    // Bell's plain (Q) and Ctrl (gain) notches both begin [Gain, Q], so within the gap they join
+    // one state.
     fn joins(&self, undo: &UndoStack) -> bool {
         let Some(group) = undo.wheel_group() else {
             return false;
@@ -703,6 +708,9 @@ enum Owner {
     ParamDisplay,
     /// The output drawer's Depth slider (`app::output_panel`; never [`Owner::Bar`]).
     OutputPanel,
+    /// The slope menu's drag on its current row (`menus::Event::Drag` … `DragEnd`): a gesture
+    /// held across batches, its own owner so no one-shot change joins or continues it.
+    Menu,
 }
 
 impl UndoGate {
@@ -769,9 +777,25 @@ impl UndoGate {
                         }
                         self.owner = Some(owner);
                     }
+                    // The slope menu's current-row drag is the one drag that moves a Slope
+                    // today (the box's value drag does not yet, `param_display::edit`; once it
+                    // does it reports here too): the plug-in rate-limits it while live (#40).
+                    if matches!(owner, Owner::ParamDisplay | Owner::Menu) {
+                        for p in ids {
+                            if let ParamId::Band(band, BandParam::Slope) = *p {
+                                backend.slope_drag_began(band);
+                            }
+                        }
+                    }
                     self.open.extend(ids);
                     chunk.push(action.clone());
                 }
+                // A continuing batch naming the slopes of the menu's drag
+                // (`Action::ContinueGesture`): taken only from the open gesture's owner and for
+                // parameters it holds; otherwise dropped, so its `SetBand`s write only what a
+                // continuing set may.
+                Action::ContinueGesture(ids)
+                    if self.owner != Some(owner) || !ids.iter().all(|p| self.open.contains(p)) => {}
                 // The wheel's Q joins the open dot drag's gesture. Not a new gesture
                 // (`starts` gives none, so no stale close): its parameters are held until the
                 // gesture's `EndGesture` and its changes join the gesture's one undo state. Taken
@@ -1138,7 +1162,8 @@ fn left_switch_seen(live: &EqSnapshot, left: &EqSnapshot, entered: &EqSnapshot) 
 
 /// Whether `a` and `b` hold the same value of the host parameter `p` as [`slots_equal`] compares
 /// it: a band's frequency and Q within [`STORED_FREQ_Q_REL`] (relative), its gain, the output
-/// gain and Depth within [`STORED_GAIN_ABS`], everything else exactly; a band unused in both
+/// gain and Depth within [`STORED_GAIN_ABS`], its slope by [`stored_slope_same`], everything else
+/// exactly; a band unused in both
 /// compares only on being unused (so every one of its parameters but `Used` is the same). Two
 /// slots are [`slots_equal`] in their host parameters exactly when this holds for every one (a
 /// test pins the agreement).
@@ -1159,6 +1184,10 @@ fn host_value_same(p: ParamId, a: &EqSnapshot, b: &EqSnapshot) -> bool {
         ParamId::Band(_, BandParam::Freq | BandParam::Q) => within(&rel),
         ParamId::Band(_, BandParam::Gain)
         | ParamId::Output(OutputParam::Gain | OutputParam::GainScale) => within(&abs),
+        ParamId::Band(_, BandParam::Slope) => match (a.get(p), b.get(p)) {
+            (ParamValue::Slope(x), ParamValue::Slope(y)) => stored_slope_same(x, y),
+            (x, y) => x == y,
+        },
         _ => a.get(p) == b.get(p),
     }
 }
@@ -1469,6 +1498,8 @@ impl SauceApp {
         // `EqState::slot_transition` changes; a re-read would have to clear the history first).
         state.ab = pair;
         state.switches = backend.display_switches();
+        // Proportional Q is the instance's (off in a new one): a reopened editor shows it as left.
+        state.gain_q = backend.gain_q();
         let metering_seen = state.snapshot.output.metering;
         let mut app = Self {
             backend: Arc::clone(&backend),
@@ -1906,6 +1937,14 @@ impl SauceApp {
         &mut self.state
     }
 
+    /// The Proportional Q well's click (on any shape: the dimmed well toggles too): the switch
+    /// flips and the instance records it ([`ParamBackend::set_gain_q`]). No host parameter, no
+    /// gesture, no undo state, no generation; an open gesture keeps the coupling its press read.
+    fn toggle_gain_q(&mut self) {
+        self.state.gain_q = !self.state.gain_q;
+        self.backend.set_gain_q(self.state.gain_q);
+    }
+
     /// The backend.
     #[must_use]
     pub fn backend(&self) -> &dyn ParamBackend {
@@ -2081,6 +2120,8 @@ impl SauceApp {
                     self.range_menu.close();
                     self.context.close();
                     self.menus.toggle(&self.state, kind);
+                } else if button == panel::PanelButton::ProportionalQ {
+                    self.toggle_gain_q();
                 } else {
                     // ⏻'s release on it ends its press's gesture: one undo state.
                     let (owner, actions) = if button.acts_on_press() {
@@ -2116,28 +2157,36 @@ impl SauceApp {
                     self.cancel_bypass(false);
                 }
             }
-            // One gesture per wheel event, so one undo state. Not grouped as the
-            // box's and the dot's notches are: it passes no
-            // wheel source, so it ends their burst and never joins one.
-            Message::PanelSlopeWheel { notches, fine } => {
+            // One host gesture per wheel event; its notches up to 525 ms apart on the same
+            // slopes are one undo state, on the panel's own clock (as the box's and the dot's).
+            Message::PanelSlopeWheel {
+                notches,
+                fine,
+                t_ms,
+            } => {
                 // Any slope menu open, the panel's own or the one the parameter box opened, keeps
                 // the slope: the wheel does nothing then, and the same with either (as
                 // `slope_wheel`'s rule).
                 let menu = self.menus.kind();
                 let actions = panel::widget::slope_wheel(&self.state, menu, notches, fine);
-                let backend = self.backend.as_ref();
-                self.undo
-                    .apply(Owner::OneShot, &actions, &mut self.state, backend);
+                let notch = Some(Notch {
+                    source: WheelSource::Panel,
+                    t_ms,
+                });
+                let (eq, backend) = (&mut self.state, self.backend.as_ref());
+                (self.undo).apply_from(Owner::OneShot, notch, &actions, eq, backend);
             }
             // A chosen row is one gesture, so one undo state (none for the current row).
+            // The slope menu's drag is one gesture of its own owner across its messages.
             Message::Menu(event) => {
+                let owner = match event {
+                    menus::Event::Drag(_) | menus::Event::DragEnd | menus::Event::DragCancel => {
+                        Owner::Menu
+                    }
+                    _ => Owner::OneShot,
+                };
                 let actions = self.menus.on_event(&self.state, event);
-                self.undo.apply(
-                    Owner::OneShot,
-                    &actions,
-                    &mut self.state,
-                    self.backend.as_ref(),
-                );
+                (self.undo).apply(owner, &actions, &mut self.state, self.backend.as_ref());
             }
             Message::Resized(size) => {
                 // Caches re-run by themselves when the bounds change. The
@@ -2955,7 +3004,7 @@ impl SauceApp {
             E::DragEnd => return,
             E::Over(b) | E::Bypass(b) | E::Delete(b) | E::SoloPress(b) => b,
             E::Drag { band, .. } | E::Wheel { band, .. } | E::Entry { band, .. } => band,
-            E::Menu { band, .. } | E::SlopeMenu { band, .. } => band,
+            E::Menu { band, .. } | E::SlopeMenu { band, .. } | E::Picker { band, .. } => band,
         };
         if !self.state.is_used(band) {
             return self.close_box_edit();
@@ -3014,6 +3063,22 @@ impl SauceApp {
                     param_display::slope_menu_anchor(regions, shown.as_ref(), size, band, at);
                 if let Some(anchor) = anchor {
                     self.menus.open_from_box(&self.state, band, anchor);
+                }
+                return;
+            }
+            // A click on the box's shape button opens its shape picker above or below the box
+            // (`param_display::picker`), a menu of the menus' layer: one menu at a time, a solo
+            // still held ends first, as for ⇕; opening it changes nothing. A cell is
+            // `Message::Menu` (`menus::choose`: one gesture, one undo state). The box as the
+            // layer placed it, in the canvas's size.
+            E::Picker { size, .. } => {
+                self.set_solo(None);
+                self.range_menu.close();
+                self.context.close();
+                let shown = self.param_display();
+                let from = param_display::picker_from(self.regions, shown.as_ref(), size, band);
+                if let Some(from) = from {
+                    self.menus.open_picker(&self.state, band, from);
                 }
                 return;
             }
@@ -4225,6 +4290,111 @@ mod tests {
             "a state of its own"
         );
         mock.assert_bracketed();
+    }
+
+    /// The guard on [`Action::ContinueGesture`]: a later batch may name only parameters its
+    /// owner's open gesture holds. One naming a slope the gesture never began (it holds the
+    /// frequency) writes no slope — its `SetBand` falls back to the continuing fields — and one
+    /// from another owner writes nothing of the menu drag's held slope.
+    #[test]
+    fn continue_gesture_names_only_what_the_open_gesture_holds() {
+        use crate::backend::{Call, EqSnapshot};
+        use sauceeq_dsp::band::Slope;
+        let b = BandId::new(0).expect("id");
+        let (freq, slope) = (
+            ParamId::Band(b, BandParam::Freq),
+            ParamId::Band(b, BandParam::Slope),
+        );
+        let mut snapshot = EqSnapshot::default();
+        snapshot.bands[0].used = true;
+        let steeper = |eq: &EqState| {
+            let mut p = eq.snapshot.band(b).params;
+            p.slope = Slope::DbPerOct(24.0);
+            Action::SetBand(b, p)
+        };
+        let slope_sets = |mock: &MockBackend| {
+            (mock.calls().into_iter())
+                .filter(|c| matches!(c, Call::Set(p, _) if *p == slope))
+                .count()
+        };
+        // The open gesture holds the frequency only.
+        let mock = MockBackend::new(snapshot.clone());
+        let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+        let before = eq.snapshot.band(b).params.slope;
+        gate.apply(
+            Owner::Menu,
+            &[Action::BeginGesture(vec![freq])],
+            &mut eq,
+            &mock,
+        );
+        let batch = [Action::ContinueGesture(vec![slope]), steeper(&eq)];
+        gate.apply(Owner::Menu, &batch, &mut eq, &mock);
+        assert_eq!(slope_sets(&mock), 0, "no slope set: {:?}", mock.calls());
+        assert_eq!(
+            eq.snapshot.band(b).params.slope,
+            before,
+            "the slope unchanged"
+        );
+        // The menu's drag holds the slope; the display's batch naming it writes nothing.
+        let mock = MockBackend::new(snapshot);
+        let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+        gate.apply(
+            Owner::Menu,
+            &[Action::BeginGesture(vec![slope])],
+            &mut eq,
+            &mock,
+        );
+        let batch = [Action::ContinueGesture(vec![slope]), steeper(&eq)];
+        gate.apply(Owner::Display, &batch, &mut eq, &mock);
+        assert_eq!(slope_sets(&mock), 0, "another owner: {:?}", mock.calls());
+        assert_eq!(eq.snapshot.band(b).params.slope, before);
+        // The owner's own batch writes it.
+        gate.apply(Owner::Menu, &batch, &mut eq, &mock);
+        assert_eq!(slope_sets(&mock), 1, "the drag's own batch");
+    }
+
+    /// #40: a gesture the box's value drag or the slope menu's current-row drag begins on a
+    /// Slope tells the backend a slope drag began, once, for that band; one from any other source
+    /// (a wheel notch, a pick, typed entry, the display, a knob) or on another field does not.
+    #[test]
+    fn only_a_drag_on_a_slope_reports_a_slope_drag() {
+        use crate::backend::EqSnapshot;
+        let (b0, b1) = (BandId::new(0).expect("id"), BandId::new(1).expect("id"));
+        let id = |b, p| ParamId::Band(b, p);
+        let mut snapshot = EqSnapshot::default();
+        snapshot.bands[0].used = true;
+        snapshot.bands[1].used = true;
+        for owner in [Owner::OneShot, Owner::Display, Owner::Panel, Owner::Bar] {
+            let mock = MockBackend::new(snapshot.clone());
+            let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+            let begin = [Action::BeginGesture(vec![id(b0, BandParam::Slope)])];
+            gate.apply(owner, &begin, &mut eq, &mock);
+            assert_eq!(mock.slope_drags(), [], "{owner:?}");
+        }
+        let mock = MockBackend::new(snapshot);
+        let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+        let freq = [Action::BeginGesture(vec![id(b0, BandParam::Freq)])];
+        gate.apply(Owner::ParamDisplay, &freq, &mut eq, &mock);
+        let end = [Action::EndGesture(vec![id(b0, BandParam::Freq)])];
+        gate.apply(Owner::ParamDisplay, &end, &mut eq, &mock);
+        assert_eq!(mock.slope_drags(), [], "a frequency drag");
+        let slopes = vec![id(b0, BandParam::Slope), id(b1, BandParam::Slope)];
+        gate.apply(
+            Owner::ParamDisplay,
+            &[Action::BeginGesture(slopes.clone())],
+            &mut eq,
+            &mock,
+        );
+        assert_eq!(mock.slope_drags(), [b0, b1], "the box's drag");
+        gate.apply(
+            Owner::ParamDisplay,
+            &[Action::EndGesture(slopes)],
+            &mut eq,
+            &mock,
+        );
+        let row = [Action::BeginGesture(vec![id(b1, BandParam::Slope)])];
+        gate.apply(Owner::Menu, &row, &mut eq, &mock);
+        assert_eq!(mock.slope_drags(), [b0, b1, b1], "the menu's row drag");
     }
 }
 

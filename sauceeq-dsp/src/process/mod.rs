@@ -10,15 +10,27 @@
 //! unit circle, where `f32` coefficients and state lose the response.
 //!
 //! **Click-free updates** (timing UNVERIFIED):
-//! - continuous parameters (freq in log2 Hz, gain in dB, Q in ln) glide on a
-//!   one-pole stepped once per [`CHUNK`] samples, with one re-design per chunk
-//!   per moving band; once every parameter has snapped, the coefficients are
-//!   `design(target)` verbatim and re-design stops;
-//! - topology changes (shape, slope, used, enabled, supported) crossfade the
-//!   band's old output to the new one, linear and equal-gain (the two paths
-//!   are correlated; equal-power would add +3 dB mid-fade). A topology change
-//!   during a fade is held (latest wins) and starts at the sample the fade
-//!   ends; continuous changes during a fade move the new set only.
+//! - continuous parameters (freq in log2 Hz, gain in dB, Q in ln, the slope
+//!   as the host index 0…9 of [`SLOPE_NODES`]) glide on a one-pole stepped once
+//!   per [`CHUNK`] samples, with one re-design per chunk per moving band; once
+//!   every parameter has snapped, the coefficients are `design(target)`
+//!   verbatim and re-design stops. A slope jump sweeps every slope between;
+//! - while a slope glides, each chunk's design keeps the filter state section
+//!   by section ([`Structure`]): on a 6 dB/oct step change (a section born,
+//!   gone or realised in another form) every section's state is re-derived
+//!   from its last two input and output samples, recorded at each chunk's end;
+//!   where the sections themselves change (the ladders' end, a Notch / Band
+//!   Pass birth with bw ≥ 2, a Bell's regrouped ζ = 1 crossing) the glide
+//!   crossfades from the last design to the new one and goes on gliding;
+//! - a slope jump towards a gentler slope ([`JUMP_INDEX`]) crossfades instead, except while a
+//!   slope drag is live ([`EqProcessor::set_slope_drag`]): then the slope glides no faster than
+//!   [`DRAG_SLEW`]` · f0 / 100` index/s and never crossfades (#40);
+//! - topology changes (shape, used, enabled, supported, Brickwall ↔ a slope)
+//!   crossfade the band's old output to the new one, linear and equal-gain
+//!   (the two paths are correlated; equal-power would add +3 dB mid-fade). A
+//!   topology change during a fade is held (latest wins) and starts at the
+//!   sample the fade ends; continuous changes during a fade move the new set
+//!   only (a structure change the glide reaches then waits for the fade's end).
 //!
 //! **Solo** ([`EqProcessor::set_solo`]):
 //! while a band is soloed the output is a copy of each chunk's input run
@@ -55,8 +67,13 @@ mod timing;
 
 pub use solo::solo_listen_band;
 
-use crate::band::{BandParams, MAX_BANDS, Shape, Slope};
-use crate::filter::{self, Cache, Design, MAX_SECTIONS, Sections, Unsupported};
+// The slope map is the band's (#41): `slope_index` gives a brickwall cut 10 (it never glides:
+// Brickwall ↔ a slope crossfades); `slope_from_index` only ever sees a glide's index, 0 … 9
+// (both ends a dB/oct slope; a brickwall's index is snapped, `retarget`).
+use crate::band::{
+    BandParams, MAX_BANDS, SLOPE_INDEX_DB, Shape, Slope, slope_from_index, slope_index,
+};
+use crate::filter::{self, Biquad, Cache, Design, MAX_SECTIONS, Sections, Unsupported};
 use std::ops::Range;
 
 /// Most channels the processor keeps state for; extra channels pass through.
@@ -74,9 +91,32 @@ pub const SMOOTH_TAU_S: f64 = 0.020;
 // UNVERIFIED (no outside timing reference).
 pub const FADE_S: f64 = 0.010;
 
-/// Snap distances: [octaves (log2 Hz), dB, ln Q].
-// UNVERIFIED (no outside timing reference).
-const SNAP: [f64; 3] = [1e-4, 1e-3, 1e-4];
+/// Snap distances: [octaves (log2 Hz), dB, ln Q, slope index].
+// UNVERIFIED (no outside timing reference); the slope's 0.01 index from the
+// 20-FRACSLOPE note §3 (≈ 7 τ for a 6 → 96 jump).
+const SNAP: [f64; 4] = [1e-4, 1e-3, 1e-4, 1e-2];
+
+/// The slope at each whole host index 0…9 in dB/oct (the fixed list without
+/// Brickwall); between two the slope is linear in the index (20-FRACSLOPE
+/// note §4.1). The slope glides in this index: the band's own map
+/// ([`slope_index`], [`slope_from_index`]), so the processor and the host index agree.
+pub const SLOPE_NODES: [f64; 10] = SLOPE_INDEX_DB;
+
+/// The smallest slope jump towards a gentler slope (either way on a Bell; in index) that
+/// crossfades instead of gliding (`Band::jumps`). Measured on picks from 96 dB/oct at 48 kHz, Q 1, the
+/// glide's swell over both static levels: 0.5 index (96 → 84) 0.58 / 0.84 dB (Low Cut / Band
+/// Pass) at 100 Hz, 1.34 / 2.07 dB at 30 Hz; 1 index (96 → 72) 1.39 / 2.23 dB at 100 Hz.
+pub const JUMP_INDEX: f64 = 0.5;
+
+/// While a slope drag is live ([`EqProcessor::set_slope_drag`]) the heard slope moves at most
+/// `DRAG_SLEW · f0 / 100 Hz` index per second, either way, and never crossfades (#40).
+/// A fast fall of a steep filter's slope lets out what its sections hold; measured with drags
+/// 96 ↔ 6 (Bell 12) in 0.1 – 0.5 s at f0 30 / 100 / 200 / 1000 Hz, Q 1, the worst window over
+/// the static levels at the host's slopes: 8 → +0.88 dB (Band Pass down, 100 Hz) at 44.1 / 48 /
+/// 96 kHz, 12 → +1.27, 16 → +1.69 (the crossfade the drag replaced: +19.7 dB, a Low Cut's stop
+/// band at 200 Hz). The cost: a full drag settles 8 / (0.08·f0) s after it starts, 3.3 s at
+/// 30 Hz, 1 s at 100 Hz.
+pub const DRAG_SLEW: f64 = 8.0;
 
 /// State magnitudes below this are zeroed after each block (ARCHITECTURE §4).
 const DENORMAL_FLOOR: f64 = 1e-20;
@@ -84,7 +124,9 @@ const DENORMAL_FLOOR: f64 = 1e-20;
 // Provisional constants pinned to the spec's values.
 const _: () = assert!(CHUNK == 16 && SMOOTH_TAU_S > 0.0199 && SMOOTH_TAU_S < 0.0201);
 const _: () = assert!(FADE_S > 0.0099 && FADE_S < 0.0101 && DENORMAL_FLOOR == 1e-20);
-const _: () = assert!(SNAP[0] == 1e-4 && SNAP[1] == 1e-3 && SNAP[2] == 1e-4);
+const _: () = assert!(SNAP[0] == 1e-4 && SNAP[1] == 1e-3 && SNAP[2] == 1e-4 && SNAP[3] == 1e-2);
+const _: () = assert!(JUMP_INDEX == 0.5 && DRAG_SLEW == 8.0);
+const _: () = assert!(SLOPE_NODES[1] == 6.0 && SLOPE_NODES[6] == 36.0 && SLOPE_NODES[9] == 96.0);
 
 /// The design every band runs.
 // Matched for every family.
@@ -95,39 +137,306 @@ const FALLBACK_FS: f64 = 48_000.0;
 
 type State = [[f64; 2]; MAX_SECTIONS];
 
-/// What a section set computes. `Off` = unused, disabled or unsupported:
-/// audio passes through unchanged and the band costs nothing.
+/// Samples of history kept per node.
+const HIST: usize = 4;
+
+/// Each channel's signal at the cascade's nodes (0 = the input, `k + 1` = section `k`'s
+/// output), the last [`HIST`] samples `[x[n−1], x[n−2], …]`.
+type History = [[f64; HIST]; MAX_SECTIONS + 1];
+
+/// What a section set computes: the shape and the slope it is designed at. `Off` = unused,
+/// disabled or unsupported: audio passes through unchanged and the band costs nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Topology {
     Off,
     On(Shape, Slope),
 }
 
+/// Whether the active set can glide from `a` to `b` (same shape; Brickwall stays Brickwall),
+/// else the band crossfades.
+fn glides(a: Topology, b: Topology) -> bool {
+    match (a, b) {
+        (Topology::Off, Topology::Off) => true,
+        (Topology::On(sa, la), Topology::On(sb, lb)) => {
+            sa == sb && (la == Slope::Brickwall) == (lb == Slope::Brickwall)
+        }
+        _ => false,
+    }
+}
+
+/// How a design's sections hang together, as far as a glide's state can follow them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Structure {
+    /// A brickwall cut: its own filter.
+    Brickwall,
+    /// A cut below 6 dB/oct, a Band Pass below 12: the ladders (`prototype::cut_ladder`,
+    /// `band_ladder_between`), the same sections all the way.
+    Ladder,
+    /// Every other design. `step`: the 6 dB/oct bracket of the slope, `2·m` on step `m`,
+    /// `2·m + 1` between `m` and `m + 1` (a Notch below 12 dB/oct is the 12). `pre`: a Bell
+    /// between 12 → 18, 36 → 42, 60 → 66 or 84 → 90 (or on the lower step) whose merged
+    /// root pair still has ζ > 1 (`between::bell`).
+    Graded { step: u32, pre: bool },
+}
+
+/// The slope's 6 dB/oct bracket (`Structure::Graded`'s `step`) and the real order.
+fn bracket(slope: f32) -> (u32, f64) {
+    let n = filter::prototype::order_for_slope(slope).unwrap_or(0.0);
+    let m = n.floor();
+    let step = 2 * m as u32 + u32::from(n != m);
+    (step, n)
+}
+
+/// The structure of `p`'s design (`p` is designable).
+fn structure(p: &BandParams) -> Structure {
+    let Slope::DbPerOct(s) = p.slope else {
+        return Structure::Brickwall;
+    };
+    let ladder = match p.shape {
+        Shape::LowCut | Shape::HighCut => s < 6.0,
+        Shape::BandPass => s < 12.0,
+        _ => false,
+    };
+    if ladder {
+        return Structure::Ladder;
+    }
+    match p.shape {
+        Shape::FlatTilt => Structure::Graded {
+            step: 0,
+            pre: false,
+        },
+        Shape::Notch => Structure::Graded {
+            step: bracket(s.max(12.0)).0,
+            pre: false,
+        },
+        Shape::Bell => {
+            let (step, n) = bracket(s);
+            Structure::Graded {
+                step,
+                pre: bell_merge(p, n).is_some_and(|(pre, _)| pre),
+            }
+        }
+        _ => Structure::Graded {
+            step: bracket(s).0,
+            pre: false,
+        },
+    }
+}
+
+/// A Bell at the real order `n` inside a merge segment (`m` → `m + 1`, `m` = 2, 6, 10, 14:
+/// node a's real root merges with a pad root into node b's last pair, `between::interpolate`):
+/// whether the merged pair still has ζ > 1, and whether its ζ = 1 crossing regroups the
+/// sections (`bw·ρ ≥ 2` there; below, both forms are the same two sections). The slots as
+/// `between::bell_node` builds them; `bell_merge_matches_the_prototype` (process tests) pins
+/// this against the live prototype.
+fn bell_merge(p: &BandParams, n: f64) -> Option<(bool, bool)> {
+    use filter::prototype::{bell_section_q, eased_order, half_order_18_damping};
+    let order = eased_order(n, 1.0);
+    let m = order.floor();
+    let alpha = order - m;
+    let m = m as usize;
+    if m % 4 != 2 || m >= 16 {
+        return None;
+    }
+    let gain = p.gain_db.abs();
+    let ln_g = gain * std::f64::consts::LN_10 / 20.0;
+    let from_e = 0.5 / m as f64;
+    let from_z = (from_e * ln_g).cosh();
+    let to_e = 1.0 / (m + 2) as f64;
+    let to_z = if m == 2 {
+        half_order_18_damping(gain)
+    } else {
+        (std::f64::consts::PI * (2 * (m / 4) + 1) as f64 / (m + 1) as f64).sin()
+    };
+    let zeta = (1.0 - alpha) * from_z + alpha * to_z;
+    let at = ((from_z - 1.0) / (from_z - to_z)).clamp(0.0, 1.0);
+    let rho = (((1.0 - at) * from_e + at * to_e) * ln_g).exp();
+    Some((zeta > 1.0, rho / bell_section_q(p.q) >= 2.0))
+}
+
+/// How the active set's state follows a glide's chunk from one structure to another
+/// ([`Path::replace`]). Every section continues an old one, or a run of old ones: its
+/// state is re-derived from their input and output history ([`Path::replace`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// Same sections: state kept.
+    Keep,
+    /// A step crossed (a section born, gone or realised in another form): section `k`
+    /// continues old section `k` (a newborn one an identity at the old output).
+    Step,
+    /// A Notch / Band Pass birth (N = 2j + 1, the newborn pair's zero section goes in at
+    /// `at`, ahead of the section that was there): up, sections `at`, `at + 1` continue old
+    /// section `at`; down, section `at` continues old `at`, `at + 1`; the rest shift by one.
+    Birth { at: usize, up: bool },
+    /// A Bell's merged pair crossing ζ = 1 where the sections regroup (`bell_merge`): its two
+    /// sections, the last, continue the old last two together.
+    Regroup,
+    /// A cut or Band Pass leaving its ladder upwards (N = 1): the new sections continue
+    /// the whole old cascade.
+    LadderEnd,
+    /// Into a ladder (downwards through N = 1): the ladder's sections, none like the old
+    /// ones and with poles far below f0 (Band Pass: down to f0/(5793·bw)), start at rest —
+    /// a state re-derived from another cascade's signals would ring for seconds.
+    LadderStart,
+}
+
+impl Change {
+    /// Whether the change also crossfades from the last design (`now` the new params): the
+    /// ladders' end both ways (the ladder's sections are not the step's), a Bell regroup,
+    /// a Notch / Band Pass birth where bw ≥ 2 (the newborn zero section is no identity,
+    /// review C2). The incoming set starts from the re-derived state all the same.
+    fn fades(self, now: &BandParams) -> bool {
+        match self {
+            Change::Keep | Change::Step => false,
+            Change::Birth { .. } => 1.0 / filter::prototype::band_q(now.q) >= 2.0,
+            Change::Regroup | Change::LadderEnd | Change::LadderStart => true,
+        }
+    }
+}
+
+/// The change from a design of structure `from` to `now`'s (structure `to`), and whether
+/// it crossfades.
+fn change(from: Structure, to: Structure, now: &BandParams) -> (Change, bool) {
+    let c = match (from, to) {
+        _ if from == to => Change::Keep,
+        (Structure::Ladder, Structure::Graded { .. }) => Change::LadderEnd,
+        (Structure::Graded { .. }, Structure::Ladder) => Change::LadderStart,
+        (Structure::Graded { step: a, pre: pa }, Structure::Graded { step: b, pre: pb }) => {
+            // Notch / Band Pass births: N = 2j + 1 (12, 36, 60, 84 dB/oct, step code 8j + 4).
+            let (lo, hi) = (a.min(b), a.max(b));
+            let birth = (0..4u32).find(|j| lo <= 8 * j + 4 && 8 * j + 4 < hi);
+            let regroups = pa != pb
+                && matches!(now.slope, Slope::DbPerOct(s)
+                    if bell_merge(now, bracket(s).1).is_some_and(|(_, regroups)| regroups));
+            match (now.shape, birth) {
+                _ if regroups => Change::Regroup,
+                (Shape::Notch | Shape::BandPass, Some(j)) => Change::Birth {
+                    at: 2 * j as usize,
+                    up: b > a,
+                },
+                _ if a == b => Change::Keep,
+                _ => Change::Step,
+            }
+        }
+        // A brickwall's own filter (never glided into: `glides`).
+        _ => Change::LadderStart,
+    };
+    (c, c.fades(now))
+}
+
+/// The TDF-II state of `s` after its inputs `x` and outputs `y` (`[n−1, n−2, …]`):
+/// `z1 = b1·x1 − a1·y1 + b2·x2 − a2·y2`, `z2 = b2·x1 − a2·y1`.
+fn tdf2_state(s: &Biquad, x: &[f64; HIST], y: &[f64; HIST]) -> [f64; 2] {
+    let [x1, x2, ..] = *x;
+    let [y1, y2, ..] = *y;
+    [
+        s.b1 * x1 - s.a1 * y1 + s.b2 * x2 - s.a2 * y2,
+        s.b2 * x1 - s.a2 * y1,
+    ]
+}
+
+/// The signal `v` between `a` and `b` (in cascade) whose last four samples make `a` map
+/// `x` to `v` and `b` map `v` to `y` at `n−1` and `n−2`: the four difference equations
+/// solved for `v[n−1 … n−4]` (Gaussian elimination, partial pivoting). `None` when they have
+/// no single solution (`a`'s poles on `b`'s zeros).
+fn split(a: &Biquad, b: &Biquad, x: &[f64; HIST], y: &[f64; HIST]) -> Option<[f64; HIST]> {
+    let [x1, x2, x3, x4] = *x;
+    let [y1, y2, y3, y4] = *y;
+    let mut m = [
+        [1.0, a.a1, a.a2, 0.0, a.b0 * x1 + a.b1 * x2 + a.b2 * x3],
+        [0.0, 1.0, a.a1, a.a2, a.b0 * x2 + a.b1 * x3 + a.b2 * x4],
+        [b.b0, b.b1, b.b2, 0.0, y1 + b.a1 * y2 + b.a2 * y3],
+        [0.0, b.b0, b.b1, b.b2, y2 + b.a1 * y3 + b.a2 * y4],
+    ];
+    let scale = m.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
+    for col in 0..HIST {
+        let pivot = (col..HIST).max_by(|&i, &j| {
+            let at = |r: usize| m.get(r).and_then(|r| r.get(col)).map_or(0.0, |v| v.abs());
+            at(i).total_cmp(&at(j))
+        })?;
+        m.swap(col, pivot);
+        let p = *m.get(col)?.get(col)?;
+        if p.abs() <= 1e-12 * scale || p.is_nan() {
+            return None;
+        }
+        let row = *m.get(col)?;
+        for (r, other) in m.iter_mut().enumerate() {
+            if r == col {
+                continue;
+            }
+            let f = other.get(col).copied().unwrap_or(0.0) / p;
+            for (o, v) in other.iter_mut().zip(row) {
+                *o -= f * v;
+            }
+        }
+    }
+    let mut v = [0.0; HIST];
+    for (i, out) in v.iter_mut().enumerate() {
+        let r = m.get(i)?;
+        *out = r.get(HIST)? / r.get(i)?;
+    }
+    v.iter().all(|v| v.is_finite()).then_some(v)
+}
+
 /// One section set with its per-channel state.
 #[derive(Clone, Copy, Debug)]
 struct Path {
     topology: Topology,
+    /// The structure of the design `sections` holds (meaningful when on).
+    structure: Structure,
     sections: Sections,
     state: [State; MAX_CHANNELS],
+    /// Each channel's node signals at the end of the last range run.
+    hist: [History; MAX_CHANNELS],
+    /// `hist` belongs to `sections`' cascade (a range has run since the set was made).
+    hist_valid: bool,
+}
+
+/// `h` ← the last [`HIST`] samples of `buf`, newest first (a shorter `buf` shifts the
+/// older ones along).
+fn record(h: &mut [f64; HIST], buf: &[f64]) {
+    if let [.., d, c, b, a] = *buf {
+        *h = [a, b, c, d];
+        return;
+    }
+    for &v in buf {
+        h.rotate_right(1);
+        if let Some(newest) = h.first_mut() {
+            *newest = v;
+        }
+    }
 }
 
 impl Path {
     const OFF: Path = Path {
         topology: Topology::Off,
+        structure: Structure::Ladder,
         sections: Sections::EMPTY,
         state: [[[0.0; 2]; MAX_SECTIONS]; MAX_CHANNELS],
+        hist: [[[0.0; HIST]; MAX_SECTIONS + 1]; MAX_CHANNELS],
+        hist_valid: false,
     };
 
     fn count(&self) -> usize {
         self.sections.as_slice().len()
     }
 
-    /// TDF-II cascade over `buf`, in place.
+    /// TDF-II cascade over `buf`, in place; records the node history.
     fn run(&mut self, ch: usize, buf: &mut [f64]) {
-        let Some(state) = self.state.get_mut(ch) else {
+        let (Some(state), Some(hist)) = (self.state.get_mut(ch), self.hist.get_mut(ch)) else {
             return;
         };
-        for (s, z) in self.sections.as_slice().iter().zip(state.iter_mut()) {
+        let mut nodes = hist.iter_mut();
+        if let Some(h) = nodes.next() {
+            record(h, buf);
+        }
+        for ((s, z), h) in self
+            .sections
+            .as_slice()
+            .iter()
+            .zip(state.iter_mut())
+            .zip(nodes)
+        {
             let [mut z1, mut z2] = *z;
             for x in buf.iter_mut() {
                 let y = s.b0 * *x + z1;
@@ -136,6 +445,7 @@ impl Path {
                 *x = y;
             }
             *z = [z1, z2];
+            record(h, buf);
         }
     }
 
@@ -144,8 +454,15 @@ impl Path {
     /// buffer. `x0` and `x1` have the same length.
     fn run_both(&mut self, x0: &mut [f64], x1: &mut [f64]) {
         let [st0, st1] = &mut self.state;
+        let [h0, h1] = &mut self.hist;
+        let (mut n0, mut n1) = (h0.iter_mut(), h1.iter_mut());
+        if let (Some(a), Some(b)) = (n0.next(), n1.next()) {
+            record(a, x0);
+            record(b, x1);
+        }
         let states = st0.iter_mut().zip(st1.iter_mut());
-        for (s, (z0, z1)) in self.sections.as_slice().iter().zip(states) {
+        let sections = self.sections.as_slice().iter().zip(states);
+        for ((s, (z0, z1)), (g0, g1)) in sections.zip(n0.zip(n1)) {
             let [mut p1, mut p2] = *z0;
             let [mut q1, mut q2] = *z1;
             for (x, u) in x0.iter_mut().zip(x1.iter_mut()) {
@@ -160,6 +477,75 @@ impl Path {
             }
             *z0 = [p1, p2];
             *z1 = [q1, q2];
+            record(g0, x0);
+            record(g1, x1);
+        }
+    }
+
+    /// `sections` replace the set's under `change`: state kept (the dropped sections'
+    /// zeroed, so a section born later starts at rest) or re-derived from `hist`
+    /// ([`Change`]; kept when `hist` is not the old cascade's). A section that continues one
+    /// old section takes the TDF-II state the new coefficients have after its last two
+    /// inputs `x` and outputs `y` ([`tdf2_state`]); two sections that continue a run of old
+    /// ones share an intermediate signal, solved from the run's last four inputs and outputs
+    /// ([`split`]). Fixed work: ≤ [`MAX_SECTIONS`] sections per channel and one 4 × 4 solve,
+    /// no allocation.
+    fn replace(&mut self, sections: Sections, change: Change) {
+        let old_count = self.count();
+        // After a shift or a regroup the history no longer lines up with the sections.
+        let hist_valid = self.hist_valid;
+        self.hist_valid &= matches!(change, Change::Keep | Change::Step);
+        self.sections = sections;
+        let new = sections.as_slice();
+        if change == Change::LadderStart {
+            self.state = Path::OFF.state;
+            return;
+        }
+        let rederive = hist_valid && change != Change::Keep;
+        // The group of `len` new sections from `at` continuing old nodes `at ..= at + span`
+        // together; the sections after it continue old `k − len + span`.
+        let (at, len, span) = match change {
+            Change::Birth { at, up: true } => (at, 2, 1),
+            Change::Birth { at, up: false } => (at, 1, 2),
+            Change::Regroup => (new.len().saturating_sub(2), 2, 2),
+            Change::LadderEnd => (0, new.len().min(2), old_count),
+            Change::Keep | Change::Step | Change::LadderStart => (usize::MAX, 0, 0),
+        };
+        for (state, hist) in self.state.iter_mut().zip(self.hist.iter()) {
+            let node = |i: usize| hist.get(i.min(old_count)).copied().unwrap_or_default();
+            for (k, z) in state.iter_mut().enumerate() {
+                let Some(s) = new.get(k) else {
+                    *z = [0.0; 2];
+                    continue;
+                };
+                if !rederive || (k >= at && k < at + len) {
+                    continue;
+                }
+                let j = if k < at { k } else { k + span - len };
+                *z = tdf2_state(s, &node(j), &node(j + 1));
+            }
+            if !rederive || len == 0 {
+                continue;
+            }
+            let (x, y) = (node(at), node(at + span));
+            match (new.get(at), new.get(at + 1), len) {
+                (Some(a), _, 1) => {
+                    if let Some(z) = state.get_mut(at) {
+                        *z = tdf2_state(a, &x, &y);
+                    }
+                }
+                (Some(a), Some(b), 2) => {
+                    // No solution (A's poles on B's zeros): the run's input on both.
+                    let v = split(a, b, &x, &y).unwrap_or(x);
+                    if let Some(z) = state.get_mut(at) {
+                        *z = tdf2_state(a, &x, &v);
+                    }
+                    if let Some(z) = state.get_mut(at + 1) {
+                        *z = tdf2_state(b, &v, &y);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -176,15 +562,15 @@ impl Path {
     }
 }
 
-/// `[log2 Hz, dB, ln Q]` of a band.
-fn coords(p: &BandParams) -> [f64; 3] {
-    [p.freq_hz.log2(), p.gain_db, p.q.ln()]
+/// `[log2 Hz, dB, ln Q, slope index]` of a band.
+fn coords(p: &BandParams) -> [f64; 4] {
+    [p.freq_hz.log2(), p.gain_db, p.q.ln(), slope_index(p.slope)]
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Smoother {
-    cur: [f64; 3],
-    target: [f64; 3],
+    cur: [f64; 4],
+    target: [f64; 4],
 }
 
 impl Smoother {
@@ -197,9 +583,16 @@ impl Smoother {
         self.cur = self.target;
     }
 
-    fn step(&mut self, k: f64) {
-        for ((c, t), snap) in self.cur.iter_mut().zip(self.target).zip(SNAP) {
+    /// One chunk of the one-pole; the slope moves at most `slew` index (`INFINITY`: no limit).
+    fn step(&mut self, k: f64, slew: f64) {
+        for (i, ((c, t), snap)) in self.cur.iter_mut().zip(self.target).zip(SNAP).enumerate() {
+            let was = *c;
             *c = t + (*c - t) * k;
+            if i == 3 && slew.is_finite() {
+                // `slew` ≥ 0 (a clamped f0, a guarded fs); `max` keeps `clamp`'s bounds ordered.
+                let slew = slew.max(0.0);
+                *c = was + (*c - was).clamp(-slew, slew);
+            }
             if (*c - t).abs() <= snap {
                 *c = t;
             }
@@ -207,14 +600,25 @@ impl Smoother {
     }
 
     /// `p` with each still-moving parameter at its smoothed value; snapped
-    /// ones keep `p`'s exact value.
+    /// ones keep `p`'s exact value; `p` itself once nothing moves.
     fn params(&self, p: &BandParams) -> BandParams {
-        let [f, g, q] = self.cur;
-        let [tf, tg, tq] = self.target;
+        if !self.moving() {
+            return *p;
+        }
+        let [f, g, q, s] = self.cur;
+        let [tf, tg, tq, ts] = self.target;
         BandParams {
             freq_hz: if f == tf { p.freq_hz } else { f.exp2() },
             gain_db: if g == tg { p.gain_db } else { g },
             q: if q == tq { p.q } else { q.exp() },
+            slope: if s == ts {
+                p.slope
+            } else {
+                // A glide's index lies between two dB/oct slopes' (0 … 9; the one-pole and a
+                // drag's rate limit never leave the span from `cur` to `target`); the clamp keeps
+                // it off the band map's Brickwall (≥ 9.5) whatever happens (identity in range).
+                slope_from_index(s.clamp(0.0, 9.0))
+            },
             ..*p
         }
     }
@@ -240,6 +644,18 @@ struct Band {
     /// when the topology is unchanged (held while a fade runs). Only the solo
     /// path sets it: a switch between soloed slots never glides.
     restart: bool,
+    /// The glide reached a structure change while a fade ran: the active set
+    /// keeps its last design and the change starts when the fade ends.
+    held: bool,
+    /// A slope drag is live ([`EqProcessor::set_slope_drag`]).
+    drag_live: bool,
+    /// The slope follows a drag: rate-limited ([`DRAG_SLEW`]), never a jump crossfade, however
+    /// far apart its values arrive (a host hands one per buffer). Set by any slope change while
+    /// a drag is live; a latch, released only when the slope has reached its target with no
+    /// drag live, so the drag's last values, which reach the processor up to a buffer after the
+    /// release, still slew. A slope change after that (a pick, a typed value, automation) takes
+    /// the jump rule.
+    slewing: bool,
     /// The pure calls this band's designs repeat (`filter::design_cached`:
     /// the same results as `filter::design`).
     cache: Cache,
@@ -251,26 +667,33 @@ impl Band {
         glide: None,
         status: None,
         smoother: Smoother {
-            cur: [0.0; 3],
-            target: [0.0; 3],
+            cur: [0.0; 4],
+            target: [0.0; 4],
         },
         active: Path::OFF,
         old: Path::OFF,
         fade_left: 0,
         restart: false,
+        held: false,
+        drag_live: false,
+        slewing: false,
         cache: Cache::new(),
     };
 
     /// Sets `target` (clamped, `None` = unused): a glide within the active
-    /// topology, else a crossfade, held while a fade runs. Designs only what
-    /// is used: the status comes from the shape and slope alone
-    /// (`filter::unsupported`, equal to `design(target).err()`).
+    /// topology ([`glides`]), else a crossfade, held while a fade runs.
+    /// Designs only what is used: the status comes from the shape and slope
+    /// alone (`filter::unsupported`, equal to `design(target).err()`).
     fn set_target(&mut self, params: Option<BandParams>, fs: f64, fade_len: usize) {
         self.status = params.and_then(|p| filter::unsupported(&p));
+        let before = self.target.map(|p| p.slope);
         self.target = params;
-        let same = !self.restart && self.wanted() == self.active.topology;
+        if params.map(|p| p.slope) != before {
+            self.slewing |= self.drag_live;
+        }
+        let same = !self.restart && glides(self.wanted(), self.active.topology) && !self.jumps();
         match (self.fade_left > 0, same) {
-            (_, true) => self.retarget(fs),
+            (_, true) => self.retarget(fs, fade_len),
             (false, false) => self.start_fade(fs, fade_len),
             // Held: starts when the current fade ends; `glide` keeps the
             // active set's params until then.
@@ -285,15 +708,35 @@ impl Band {
         self.old = Path::OFF;
         self.fade_left = 0;
         self.restart = false;
+        self.held = false;
+        self.slewing = false;
         self.active.topology = self.wanted();
         if let (Topology::On(..), Some(p)) = (self.active.topology, self.target) {
             self.active.sections =
                 filter::design_cached(&p, DESIGN, fs, &mut self.cache).unwrap_or(Sections::EMPTY);
+            self.active.structure = structure(&p);
         }
         self.glide = self.target;
         if let Some(p) = self.glide {
             self.smoother.snap(&p);
         }
+    }
+
+    /// A slope jump of [`JUMP_INDEX`] or more towards a gentler slope, or either way on a
+    /// Bell: it crossfades instead of gliding. A steep filter's sections hold the signal its
+    /// group delay stored; a fast fall of that delay lets it out at once, a swell above both
+    /// static levels (a 100 Hz Band Pass pick 96 → 6: +6.7 dB gliding, ≤ 0.44 dB
+    /// crossfading); a +12 dB Bell picked 12 → 96 swells over its gain (+4.1 dB at 100 Hz).
+    /// Small and continuous moves, and a cut's or a shelf's move towards a steeper slope, glide.
+    fn jumps(&self) -> bool {
+        !self.slewing
+            && matches!(
+                (self.active.topology, self.target),
+                (Topology::On(..), Some(p))
+                    if slope_index(p.slope) <= self.smoother.cur[3] - JUMP_INDEX
+                        || (p.shape == Shape::Bell
+                            && slope_index(p.slope) >= self.smoother.cur[3] + JUMP_INDEX)
+            )
     }
 
     /// The topology `target` asks for.
@@ -305,38 +748,55 @@ impl Band {
     }
 
     /// Starts a crossfade from the active set to `wanted()`, designed from
-    /// `target` when it is on. The new set starts at the target with its
-    /// smoothers snapped; its state is zeroed when the band was off (no
-    /// replay of old audio), the section count changed or a restart was
-    /// asked for, else kept.
+    /// `target` when it is on, with the smoothers snapped to it.
     fn start_fade(&mut self, fs: f64, fade_len: usize) {
         let topology = self.wanted();
-        let sections = match topology {
-            Topology::On(..) => self
-                .target
-                .and_then(|p| filter::design_cached(&p, DESIGN, fs, &mut self.cache).ok())
-                .unwrap_or(Sections::EMPTY),
-            Topology::Off => Sections::EMPTY,
+        let (sections, structure) = match (topology, self.target) {
+            (Topology::On(..), Some(p)) => (
+                filter::design_cached(&p, DESIGN, fs, &mut self.cache).unwrap_or(Sections::EMPTY),
+                structure(&p),
+            ),
+            _ => (Sections::EMPTY, Path::OFF.structure),
         };
-        self.old = self.active;
-        if std::mem::take(&mut self.restart)
-            || self.active.topology == Topology::Off
-            || sections.as_slice().len() != self.active.count()
-        {
-            self.active.state = Path::OFF.state;
-        }
-        self.active.topology = topology;
-        self.active.sections = sections;
+        self.begin_fade(topology, structure, sections, fade_len);
         self.glide = self.target;
         if let Some(p) = self.glide {
             self.smoother.snap(&p);
         }
+    }
+
+    /// The crossfade: the active set goes out, `sections` come in. The new
+    /// set's state is zeroed when the band was off (no replay of old audio),
+    /// the section count changed, either set is a brickwall cut (its Q-34
+    /// sections started from another filter's state ring up to +16 dB re the
+    /// signal: `tests/brickwall.rs`, C4) or a restart was asked for, else kept.
+    fn begin_fade(
+        &mut self,
+        topology: Topology,
+        structure: Structure,
+        sections: Sections,
+        fade_len: usize,
+    ) {
+        self.old = self.active;
+        if std::mem::take(&mut self.restart)
+            || self.active.topology == Topology::Off
+            || sections.as_slice().len() != self.active.count()
+            || matches!(self.active.topology, Topology::On(_, Slope::Brickwall))
+            || matches!(topology, Topology::On(_, Slope::Brickwall))
+        {
+            self.active.state = Path::OFF.state;
+        }
+        self.active.topology = topology;
+        self.active.structure = structure;
+        self.active.sections = sections;
+        self.active.hist_valid = false;
+        self.held = false;
         self.fade_left = fade_len;
     }
 
     /// A change within the active topology: glide towards `target`;
     /// `design(target)` as is when nothing moves (designed only then).
-    fn retarget(&mut self, fs: f64) {
+    fn retarget(&mut self, fs: f64, fade_len: usize) {
         self.glide = self.target;
         let Some(p) = self.glide else {
             return;
@@ -349,37 +809,74 @@ impl Band {
         if !p.shape.has_gain() {
             self.smoother.cur[1] = self.smoother.target[1];
         }
+        if p.shape == Shape::FlatTilt || p.slope == Slope::Brickwall {
+            // No slope to glide.
+            self.smoother.cur[3] = self.smoother.target[3];
+        }
         if self.smoother.moving() {
             return;
         }
-        if let Ok(s) = filter::design_cached(&p, DESIGN, fs, &mut self.cache) {
-            self.active.sections = s;
-        }
+        self.follow(&p, fs, fade_len);
     }
 
-    /// Starts a held topology change (or restart) once no fade is running.
+    /// Re-designs the active set at `now` (a glide's chunk, or the target):
+    /// state kept or re-derived ([`Change`]); a structure change crossfades
+    /// from the last design, or waits while a fade runs.
+    fn follow(&mut self, now: &BandParams, fs: f64, fade_len: usize) {
+        let to = structure(now);
+        let (change, fades) = change(self.active.structure, to, now);
+        if fades && self.fade_left > 0 {
+            self.held = true;
+            return;
+        }
+        self.held = false;
+        let Ok(s) = filter::design_cached(now, DESIGN, fs, &mut self.cache) else {
+            return;
+        };
+        if fades {
+            self.old = self.active;
+            self.fade_left = fade_len;
+        }
+        self.active.replace(s, change);
+        self.active.topology = Topology::On(now.shape, now.slope);
+        self.active.structure = to;
+    }
+
+    /// Starts a held topology change (or restart), or a held structure
+    /// change of the glide, once no fade is running.
     fn start_held(&mut self, fs: f64, fade_len: usize) {
-        if self.fade_left == 0 && (self.restart || self.wanted() != self.active.topology) {
+        if self.fade_left > 0 {
+            return;
+        }
+        if self.restart || !glides(self.wanted(), self.active.topology) || self.jumps() {
             self.start_fade(fs, fade_len);
+        } else if std::mem::take(&mut self.held)
+            && let Some(p) = self.glide
+        {
+            let now = self.smoother.params(&p);
+            self.follow(&now, fs, fade_len);
         }
     }
 
-    /// Chunk boundary: start a held topology change, step the smoothers and
-    /// re-design the active set from `glide` (never from a held `target`).
+    /// Chunk boundary: start a held change, step the smoothers and re-design
+    /// the active set from `glide` (never from a held `target`).
     fn tick(&mut self, k: f64, fs: f64, fade_len: usize) {
         self.start_held(fs, fade_len);
         if let (Topology::On(..), Some(p), true) =
             (self.active.topology, self.glide, self.smoother.moving())
         {
-            self.smoother.step(k);
-            let now = if self.smoother.moving() {
-                self.smoother.params(&p)
+            // A drag's slope: at most DRAG_SLEW·f0/100 index per second.
+            let slew = if self.slewing {
+                DRAG_SLEW * p.freq_hz / 100.0 * CHUNK as f64 / fs
             } else {
-                p
+                f64::INFINITY
             };
-            if let Ok(s) = filter::design_cached(&now, DESIGN, fs, &mut self.cache) {
-                self.active.sections = s;
-            }
+            self.smoother.step(k, slew);
+            let now = self.smoother.params(&p);
+            self.follow(&now, fs, fade_len);
+        }
+        if self.slewing && !self.drag_live && self.smoother.cur[3] == self.smoother.target[3] {
+            self.slewing = false;
         }
     }
 
@@ -401,8 +898,10 @@ impl Band {
     /// Filters `range` of each channel's chunk; a fade, if any, covers it all.
     fn run_range(&mut self, bufs: &mut [[f64; CHUNK]], range: Range<usize>, fade_len: usize) {
         if self.fade_left == 0 && self.active.count() == 0 {
+            self.active.hist_valid = false;
             return;
         }
+        self.active.hist_valid = true;
         if self.fade_left == 0
             && let [b0, b1] = &mut *bufs
             && let (Some(x0), Some(x1)) = (b0.get_mut(range.clone()), b1.get_mut(range.clone()))
@@ -443,6 +942,7 @@ impl Band {
         if !(self.active.flush() & (!fading || self.old.flush())) {
             self.active.state = Path::OFF.state;
             self.old.state = Path::OFF.state;
+            self.active.hist_valid = false;
         }
     }
 }
@@ -599,15 +1099,31 @@ impl EqProcessor {
         }
     }
 
+    /// Whether a slope drag on band `i` is live (the plug-in: from the drag's first move to
+    /// its release). While it is, the band's slope follows each new value, however far apart
+    /// they arrive, at most [`DRAG_SLEW`]` · f0 / 100` index per second and never crossfades,
+    /// and keeps doing so after the release, for late values too, until it reaches the last
+    /// value. A slope change after that (picks, typed values, automation) keeps the glide or
+    /// crossfade of [`JUMP_INDEX`]. Call at block start, before the block's `set_band` calls.
+    /// Allocation-free.
+    pub fn set_slope_drag(&mut self, i: usize, live: bool) {
+        if let Some(b) = self.bands.get_mut(i) {
+            b.drag_live = live;
+        }
+        if self.solo.slot == Some(i) {
+            self.solo.path.drag_live = live;
+        }
+    }
+
     /// Solos slot `slot` (`None` = no solo). Call at block
     /// start, after the block's `set_band` calls. The request is kept and is
     /// heard while the slot is in range and used and its listen band
     /// ([`solo_listen_band`]) can be designed; it is re-evaluated on every
     /// `set_band` of that slot, so a request that arrives before the band
     /// does takes effect when the band appears. INFERRED: a
-    /// disabled band can be soloed; a listen band that cannot be designed
-    /// or is flat (a fractional or 0 dB/oct cut) leaves the EQ's output
-    /// playing.
+    /// disabled band can be soloed; a listen band that is flat (a 0 dB/oct
+    /// cut) leaves the EQ's output playing (every listen band designs: a
+    /// fractional cut slope too).
     pub fn set_solo(&mut self, slot: Option<usize>) {
         self.solo.requested = slot;
         self.update_solo();
@@ -620,8 +1136,9 @@ impl EqProcessor {
         // enabled (or designed itself): `target` ignores both.
         let band = self.bands.get(slot)?.target?;
         let listen = solo_listen_band(&band);
-        // INFERRED: a listen band without a design (fractional
-        // cut slope) or with no sections (0 dB/oct cut) is no solo.
+        // INFERRED: a listen band with no sections (0 dB/oct cut) is no
+        // solo. Defensive: no listen band is left without a design
+        // (`solo_listen_band` clamps; every clamped cut slope designs).
         let designed = filter::design(&listen, DESIGN, self.fs).ok()?;
         (!designed.as_slice().is_empty()).then_some((slot, listen))
     }
@@ -638,7 +1155,9 @@ impl EqProcessor {
             return;
         };
         let (fs, fade_len) = (self.fs, self.fade_len);
+        let live = self.bands.get(slot).is_some_and(|b| b.drag_live);
         let path = &mut self.solo.path;
+        path.drag_live = live;
         if self.solo.w == 0 {
             path.target = Some(listen);
             path.status = None;
