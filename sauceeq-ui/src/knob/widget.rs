@@ -32,7 +32,7 @@ use iced::widget::canvas::path::Arc;
 use iced::widget::canvas::{Frame, LineCap, Path, Stroke, Text};
 use iced::{
     Color, Element, Event, Length, Pixels, Point, Radians, Rectangle, Renderer, Size, Theme,
-    Vector, keyboard, mouse,
+    Vector, mouse,
 };
 
 use super::constants::{
@@ -537,7 +537,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Knob<'_, Message> {
         let mut events: Vec<KnobEvent> = Vec::new();
         let mut capture = false;
         match event {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+            // A `ModifiersChanged` names the held modifiers, a focus change clears them.
+            e if let Some(m) = crate::keys::held_after(e) => {
                 state.mods = Modifiers {
                     shift: m.shift(),
                     command: m.command(),
@@ -932,7 +933,7 @@ mod tests {
 
     // --- Event wiring (iced events → KnobOutput), through iced_test's simulator.
 
-    use iced::keyboard::Modifiers as IcedModifiers;
+    use iced::keyboard::{self, Modifiers as IcedModifiers};
     use iced::mouse::{Button, ScrollDelta};
     use iced_test::simulator;
 

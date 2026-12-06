@@ -29,7 +29,7 @@ use iced::alignment::Vertical;
 use iced::widget::canvas::{self, Frame, Path, Text};
 use iced::widget::text::{Alignment, LineHeight};
 use iced::{Color, Element, Event, Length, Pixels, Point, Rectangle, Renderer, Size};
-use iced::{Theme, Vector, keyboard, mouse};
+use iced::{Theme, Vector, mouse};
 use sauceeq_dsp::band::{BandId, BandParams, Shape, Slope};
 use sauceeq_dsp::units::format::{format_frequency, format_gain, format_q, format_slope};
 use sauceeq_dsp::units::{gain, q};
@@ -862,6 +862,8 @@ impl Widget<Message, Theme, Renderer> for Panel {
         let state = tree.state.downcast_mut::<State>();
         let size = layout.bounds().size();
         let centre = self.centre(size);
+        // A `ModifiersChanged` names the held modifiers, a focus change clears them.
+        let held = crate::keys::held_after(event);
         let route = match event {
             Event::Mouse(e) => {
                 let at = cursor.position_in(layout.bounds());
@@ -897,7 +899,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
             }
             // Modifiers reach the knobs and pass on.
             _ => {
-                if let Event::Keyboard(keyboard::Event::ModifiersChanged(m)) = event {
+                if let Some(m) = held {
                     state.shift = m.shift();
                 }
                 Route {
@@ -906,6 +908,10 @@ impl Widget<Message, Theme, Renderer> for Panel {
                 }
             }
         };
+        // The held modifiers reach a locked knob too, so it keeps no key released while it was
+        // locked. (With no room for the panel the knobs are laid out nowhere and get nothing; with
+        // no band selected there are no knobs, and a new one starts with none held.)
+        let mods = held.is_some();
         if route.knobs && centre.is_some() {
             let mut messages = Vec::new();
             let mut local = Shell::new(&mut messages);
@@ -915,7 +921,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
                 .zip(&mut tree.children)
                 .zip(KnobId::ALL);
             for (((knob, tree), id), layout) in knobs.zip(layout.children()) {
-                if self.model.is_some_and(|m| m.locked(id)) {
+                if !mods && self.model.is_some_and(|m| m.locked(id)) {
                     continue;
                 }
                 let w = knob.as_widget_mut();

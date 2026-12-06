@@ -76,7 +76,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use iced::widget::canvas::{self, Action, Canvas, Event, Geometry};
-use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme, keyboard, mouse, window};
+use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse, window};
 
 use crate::app::Message;
 use crate::backend::SlotLetter;
@@ -804,7 +804,8 @@ impl canvas::Program<Message> for Bars {
     ) -> Option<Action<Message>> {
         let event = match event {
             Event::Mouse(event) => event,
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+            // A `ModifiersChanged` names the held modifiers, a focus change clears them.
+            e if let Some(m) = crate::keys::held_after(e) => {
                 (state.held.shift, state.held.command) = (m.shift(), m.command());
                 return ask(false, false, state.clock.wake());
             }

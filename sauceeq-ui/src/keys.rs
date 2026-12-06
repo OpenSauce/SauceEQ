@@ -12,6 +12,8 @@
 //! Pure: what a key press means ([`command`]) and when a press is an auto-repeat
 //! ([`Repeats`]). The display canvas (`graph`) delivers the presses; `app` decides whether a
 //! layer owns the keyboard and carries the command out.
+//!
+//! Also the one rule every widget that keeps the held modifiers follows ([`held_after`]).
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,27 @@ pub enum KeyCommand {
     Copy,
     /// Pastes the clipboard's bands (the menus' Paste).
     Paste,
+}
+
+/// The modifiers held after `event`, when the event says (issue #16): a `ModifiersChanged`
+/// names them; a focus change (`window::Event::Focused` or `Unfocused`) clears them. The shell
+/// (`iced_baseview`) empties its own copy on either focus event without a `ModifiersChanged`
+/// and from then on reports only a change against that empty copy (the modifiers every pointer
+/// event carries), so a Shift released while the window was unfocused is never reported: a
+/// widget that kept Shift would stay fine. Clearing with the shell keeps the two copies equal,
+/// and a key still held is reported again at the next pointer event. A cursor leaving or
+/// entering the window changes neither copy (the shell keeps its own then), so it clears
+/// nothing. Every other event: `None`, the held modifiers unchanged.
+#[must_use]
+pub fn held_after(event: &iced::Event) -> Option<Modifiers> {
+    use iced::{Event, keyboard, window};
+    match event {
+        Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(*m),
+        Event::Window(window::Event::Focused | window::Event::Unfocused) => {
+            Some(Modifiers::empty())
+        }
+        _ => None,
+    }
 }
 
 /// The command a press of `key` with `modifiers` gives, `repeat` if it is an auto-repeat:
@@ -116,6 +139,25 @@ impl Repeats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `held_after`: a `ModifiersChanged` names the modifiers, either focus change clears them,
+    /// the cursor leaving or entering and a pointer event say nothing.
+    #[test]
+    fn held_after_reads_changes_and_clears_on_focus() {
+        use iced::{Event, Point, keyboard, mouse, window};
+        let shift = Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::SHIFT));
+        assert_eq!(held_after(&shift), Some(Modifiers::SHIFT));
+        for focus in [window::Event::Focused, window::Event::Unfocused] {
+            let got = held_after(&Event::Window(focus.clone()));
+            assert_eq!(got, Some(Modifiers::empty()), "{focus:?}");
+        }
+        let moved = mouse::Event::CursorMoved {
+            position: Point::ORIGIN,
+        };
+        for m in [mouse::Event::CursorLeft, mouse::Event::CursorEntered, moved] {
+            assert_eq!(held_after(&Event::Mouse(m)), None, "{m:?}");
+        }
+    }
     use KeyCommand::{Copy, Delete, Paste, Redo, SelectAll, Undo};
 
     // The keys' tables:

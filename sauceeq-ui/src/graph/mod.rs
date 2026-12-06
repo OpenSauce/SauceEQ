@@ -678,11 +678,12 @@ impl canvas::Program<Message> for Graph<'_> {
         state.epoch.get_or_insert_with(Instant::now);
         // The press's and the moves' time (the dot drag's time rule), on the wheel's clock.
         let t_ms = state.t_ms(Instant::now());
+        // The held modifiers: a `ModifiersChanged` names them, a focus change clears them.
+        if let Some(m) = crate::keys::held_after(event) {
+            state.modifiers = m;
+            return None;
+        }
         let event = match event {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                state.modifiers = *m;
-                return None;
-            }
             // A shortcut no layer above took (they take only the keys they use)
             // is the app's `Message::Key`, which the app gates on its own open layers. Never
             // pointer input.
