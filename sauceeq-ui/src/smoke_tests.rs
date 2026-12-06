@@ -33,6 +33,7 @@ use crate::widgets::pairing::DOUBLE_CLICK_MS;
 
 pub(crate) mod ab;
 mod analyzer_panel;
+mod arrow_keys;
 pub(crate) mod band_clipboard;
 mod bar_depth;
 mod bar_look;
@@ -42,6 +43,7 @@ pub(crate) mod context_menu;
 mod curve_drag;
 mod curve_moments;
 mod depth_curve;
+mod editor_close;
 pub(crate) mod help_menu;
 mod hover_readout;
 pub(crate) mod hoverpanel;

@@ -13,11 +13,18 @@
 //! ([`Repeats`]). The display canvas (`graph`) delivers the presses; `app` decides whether a
 //! layer owns the keyboard and carries the command out.
 //!
-//! Also the one rule every widget that keeps the held modifiers follows ([`held_after`]).
+//! Also the one rule every widget that keeps the held modifiers follows ([`held_after`]), and
+//! the arrow keys (issue #29): what an arrow press nudges ([`nudge`], [`Nudge::step`]) and how a
+//! held arrow's presses make one hold ([`ArrowHold`]). Keys reach the plug-in only after a click in
+//! its window: the host keeps the keyboard otherwise, and SauceEQ never takes it.
 
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{Key, Modifiers, key::Named};
+use sauceeq_dsp::band::{BandId, BandParams};
+use sauceeq_dsp::units::{freq, gain};
+
+use crate::backend::{BandParam, ParamId};
 
 /// What a shortcut does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +140,272 @@ impl Repeats {
             released == *key && at.saturating_duration_since(t) <= AUTOREPEAT_PAIR_GAP
         });
         repeat || pair
+    }
+}
+
+/// An arrow key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Arrow {
+    /// The arrow `key` is, whatever the modifiers.
+    #[must_use]
+    pub fn of(key: &Key) -> Option<Arrow> {
+        match key.as_ref() {
+            Key::Named(Named::ArrowUp) => Some(Arrow::Up),
+            Key::Named(Named::ArrowDown) => Some(Arrow::Down),
+            Key::Named(Named::ArrowLeft) => Some(Arrow::Left),
+            Key::Named(Named::ArrowRight) => Some(Arrow::Right),
+            _ => None,
+        }
+    }
+
+    /// The band parameter the arrow moves: Up / Down the gain, Left / Right the frequency.
+    #[must_use]
+    pub const fn param(self) -> BandParam {
+        match self {
+            Arrow::Up | Arrow::Down => BandParam::Gain,
+            Arrow::Left | Arrow::Right => BandParam::Freq,
+        }
+    }
+
+    /// Up and Right raise their value, Down and Left lower it.
+    const fn sign(self) -> f64 {
+        match self {
+            Arrow::Up | Arrow::Right => 1.0,
+            Arrow::Down | Arrow::Left => -1.0,
+        }
+    }
+}
+
+/// Up / Down's gain step, dB.
+pub const GAIN_STEP_DB: f64 = 1.0;
+/// Up / Down's gain step with Shift, dB.
+pub const GAIN_FINE_STEP_DB: f64 = 0.1;
+/// Left / Right's frequency step, semitones (× 2^(1/12)).
+pub const FREQ_STEP_SEMITONES: f64 = 1.0;
+/// Left / Right's frequency step with Shift, semitones: 10 cents.
+pub const FREQ_FINE_STEP_SEMITONES: f64 = 0.1;
+
+/// An arrow press that nudges: the arrow and whether Shift (the fine step) is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nudge {
+    pub arrow: Arrow,
+    pub fine: bool,
+}
+
+/// The nudge an arrow press with `modifiers` gives: plain or with Shift; with Ctrl, Cmd, Alt or
+/// Super held, nothing (those combinations are left free).
+#[must_use]
+pub fn nudge(key: &Key, modifiers: Modifiers) -> Option<Nudge> {
+    let other = modifiers.command() || modifiers.control() || modifiers.alt() || modifiers.logo();
+    let arrow = Arrow::of(key).filter(|_| !other)?;
+    let fine = modifiers.shift();
+    Some(Nudge { arrow, fine })
+}
+
+impl Nudge {
+    /// `p` after one step, its value clamped to its range: the gain ± 1 dB (Shift 0.1 dB), the
+    /// frequency × 2^(± 1/12) (Shift ± 10 cents). `None` for Up / Down on a shape with no gain.
+    #[must_use]
+    pub fn step(self, p: BandParams) -> Option<BandParams> {
+        let sign = self.arrow.sign();
+        match self.arrow.param() {
+            BandParam::Gain if !p.shape.has_gain() => None,
+            BandParam::Gain => {
+                let step = if self.fine {
+                    GAIN_FINE_STEP_DB
+                } else {
+                    GAIN_STEP_DB
+                };
+                let gain_db = gain::clamp_db(p.gain_db + sign * step, p.gain_db);
+                Some(BandParams { gain_db, ..p })
+            }
+            _ => {
+                let semis = if self.fine {
+                    FREQ_FINE_STEP_SEMITONES
+                } else {
+                    FREQ_STEP_SEMITONES
+                };
+                let to = p.freq_hz * (sign * semis / 12.0).exp2();
+                let freq_hz = freq::clamp_hz(to, p.freq_hz);
+                Some(BandParams { freq_hz, ..p })
+            }
+        }
+    }
+}
+
+/// An arrow key's event as the display delivers it to the app: a press (`repeat`: an
+/// auto-repeat, iced's flag or an X11 release / press pair, [`Repeats`]) or a release, each at
+/// its instant; or `End`, something that ends a hold at once ([`ends_hold`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrowEvent {
+    Press {
+        nudge: Nudge,
+        repeat: bool,
+        at: Instant,
+    },
+    Release {
+        arrow: Arrow,
+        at: Instant,
+    },
+    End,
+}
+
+/// Whether `event` ends an arrow hold at once: a mouse press of any button anywhere in the window,
+/// or the window losing the keyboard. The app reads every event for it, captured ones too.
+#[must_use]
+pub fn ends_hold(event: &iced::Event) -> bool {
+    use iced::{Event, mouse, window};
+    matches!(
+        event,
+        Event::Mouse(mouse::Event::ButtonPressed(_)) | Event::Window(window::Event::Unfocused)
+    )
+}
+
+/// What an arrow press does to the hold ([`ArrowHold::press`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldStep {
+    /// A fresh press: any hold ends, a new one may begin ([`ArrowHold::begin`]).
+    Start,
+    /// An auto-repeat of the held arrow: one more step in the same hold.
+    Continue,
+    /// An auto-repeat with no hold of that arrow (it ended, or never began): nothing.
+    Ignore,
+}
+
+/// A held arrow key: one host gesture and one undo state from its first press to its end.
+///
+/// X11 repeats a held key as a release and a press with the same timestamp (baseview drains both
+/// before the next frame, each its own iced update), so a release cannot end the hold when it
+/// arrives: it is held back, and ends the hold only when no repeat of the key followed it within
+/// [`AUTOREPEAT_PAIR_GAP`] — the same window that makes the press a repeat ([`Repeats`]), so the
+/// two decisions agree. The app checks it on every frame tick while a release waits
+/// ([`ArrowHold::due`]). A mouse press or the focus loss ends it at once ([`ends_hold`]); a repeat
+/// that comes after the end steps nothing until a fresh press.
+///
+/// Proportional Q couples a gain hold as it does the GAIN knob's turn: each Bell's Q follows its
+/// gain by [`q_after_gain`](crate::graph::interaction::gain_q::q_after_gain) from the values the
+/// band had at the hold's first press ([`ArrowHold::couple`]), and the hold begins its Q too.
+#[derive(Clone, Debug, Default)]
+pub struct ArrowHold {
+    /// The held arrow; `None` with no hold.
+    held: Option<Arrow>,
+    /// The bands the hold moves, fixed at its first press.
+    bands: Vec<BandId>,
+    /// Proportional Q's press reference: the coupled bands' values at the first press
+    /// (`graph::interaction::drag::coupling`); `None` when nothing couples.
+    coupling: Option<Vec<(BandId, BandParams)>>,
+    /// When the held arrow's last release came, if no repeat followed it yet.
+    released: Option<Instant>,
+}
+
+impl ArrowHold {
+    /// A press of `arrow` (`repeat`: an auto-repeat).
+    pub fn press(&mut self, arrow: Arrow, repeat: bool) -> HoldStep {
+        match (repeat, self.held) {
+            (false, _) => HoldStep::Start,
+            (true, Some(held)) if held == arrow => {
+                self.released = None;
+                HoldStep::Continue
+            }
+            (true, _) => HoldStep::Ignore,
+        }
+    }
+
+    /// Begins a hold of `arrow` moving the bands of `start`, their values now; `couple`:
+    /// Proportional Q is on (only a gain hold couples, only its Bells).
+    pub fn begin(&mut self, arrow: Arrow, start: &[(BandId, BandParams)], couple: bool) {
+        let gain = arrow.param() == BandParam::Gain;
+        let coupling = crate::graph::interaction::drag::coupling(couple && gain, start);
+        *self = ArrowHold {
+            held: Some(arrow),
+            bands: start.iter().map(|&(b, _)| b).collect(),
+            coupling: coupling.filter(|c| !c.is_empty()),
+            released: None,
+        };
+    }
+
+    /// `band`'s Proportional Q reference, if the hold couples it.
+    fn reference(&self, band: BandId) -> Option<BandParams> {
+        let refs = self.coupling.as_ref()?;
+        refs.iter().find(|(b, _)| *b == band).map(|&(_, p)| p)
+    }
+
+    /// `v`, a step's values for `band`, with Proportional Q's Q if the hold couples the band: Q
+    /// from the new gain by the gain → Q law, from the band's values at the first press.
+    #[must_use]
+    pub fn couple(&self, band: BandId, v: BandParams) -> BandParams {
+        use crate::graph::interaction::gain_q::q_after_gain;
+        match self.reference(band) {
+            Some(r) => BandParams {
+                q: q_after_gain(r.gain_db, r.q, v.gain_db),
+                ..v
+            },
+            None => v,
+        }
+    }
+
+    /// `arrow` was released `at`: held back if it is the held arrow.
+    pub fn release(&mut self, arrow: Arrow, at: Instant) {
+        if self.held == Some(arrow) {
+            self.released = Some(at);
+        }
+    }
+
+    /// Whether the held-back release has waited past [`AUTOREPEAT_PAIR_GAP`] at `now` with no
+    /// repeat: the hold is over.
+    #[must_use]
+    pub fn due(&self, now: Instant) -> bool {
+        self.released
+            .is_some_and(|t| now.saturating_duration_since(t) > AUTOREPEAT_PAIR_GAP)
+    }
+
+    /// Whether a release is held back (the app ticks meanwhile).
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.released.is_some()
+    }
+
+    /// Whether a hold is on.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The bands the hold moves.
+    #[must_use]
+    pub fn bands(&self) -> &[BandId] {
+        &self.bands
+    }
+
+    /// The parameters the hold's gesture opened.
+    #[must_use]
+    pub fn params(&self) -> Vec<ParamId> {
+        let Some(arrow) = self.held else {
+            return Vec::new();
+        };
+        let param = arrow.param();
+        let mut ids = Vec::with_capacity(self.bands.len() * 2);
+        for &b in &self.bands {
+            ids.push(ParamId::Band(b, param));
+            if self.reference(b).is_some() {
+                ids.push(ParamId::Band(b, BandParam::Q));
+            }
+        }
+        ids
+    }
+
+    /// Ends the hold; returns the parameters its gesture opened (none with no hold).
+    pub fn end(&mut self) -> Vec<ParamId> {
+        let params = self.params();
+        *self = ArrowHold::default();
+        params
     }
 }
 
@@ -253,5 +526,175 @@ mod tests {
         r.release(&Key::Character("a".into()), ms(800));
         assert!(!r.press(&del, false, ms(800)), "another key's release");
         assert!(!r.press(&del, false, ms(800)), "no release before it");
+    }
+}
+
+/// The arrow keys (issue #29): the steps, the clamps, the modifiers and the hold.
+#[cfg(test)]
+mod arrow_tests {
+    use super::*;
+    use sauceeq_dsp::band::Shape;
+
+    fn bell(freq_hz: f64, gain_db: f64) -> BandParams {
+        BandParams {
+            shape: Shape::Bell,
+            freq_hz,
+            gain_db,
+            ..BandParams::default()
+        }
+    }
+
+    fn step(arrow: Arrow, fine: bool, p: BandParams) -> Option<BandParams> {
+        Nudge { arrow, fine }.step(p)
+    }
+
+    /// The steps: 1 kHz → 1059.46 Hz (a semitone) / 1005.79 Hz (10 cents) and back down to
+    /// 943.87 / 994.24 Hz; gain 0 → 1 / 0.1 dB and down to −1 / −0.1. Nothing else changes.
+    #[test]
+    fn steps_and_shift_steps() {
+        let p = bell(1000.0, 0.0);
+        let hz = |a, fine| step(a, fine, p).expect("a step").freq_hz;
+        let db = |a, fine| step(a, fine, p).expect("a step").gain_db;
+        let near = |got: f64, want: f64| (got - want).abs() < 0.005;
+        assert!(
+            near(hz(Arrow::Right, false), 1059.46),
+            "{}",
+            hz(Arrow::Right, false)
+        );
+        assert!(
+            near(hz(Arrow::Right, true), 1005.79),
+            "{}",
+            hz(Arrow::Right, true)
+        );
+        assert!(
+            near(hz(Arrow::Left, false), 943.87),
+            "{}",
+            hz(Arrow::Left, false)
+        );
+        assert!(
+            near(hz(Arrow::Left, true), 994.24),
+            "{}",
+            hz(Arrow::Left, true)
+        );
+        assert!((db(Arrow::Up, false) - 1.0).abs() < 1e-12);
+        assert!((db(Arrow::Up, true) - 0.1).abs() < 1e-12);
+        assert!((db(Arrow::Down, false) + 1.0).abs() < 1e-12);
+        assert!((db(Arrow::Down, true) + 0.1).abs() < 1e-12);
+        let up = step(Arrow::Up, false, p).expect("a step");
+        assert_eq!(BandParams { gain_db: 0.0, ..up }, p, "only the gain moves");
+        let right = step(Arrow::Right, false, p).expect("a step");
+        assert_eq!(
+            BandParams {
+                freq_hz: 1000.0,
+                ..right
+            },
+            p,
+            "only the frequency"
+        );
+    }
+
+    /// The clamps: gain ±30 dB, frequency 10 Hz … 30 kHz; a value at its end stays.
+    #[test]
+    fn steps_clamp_at_the_ranges() {
+        let s = |a, p| step(a, false, p).expect("a step");
+        assert_eq!(s(Arrow::Up, bell(1000.0, 29.5)).gain_db, 30.0);
+        assert_eq!(s(Arrow::Up, bell(1000.0, 30.0)).gain_db, 30.0);
+        assert_eq!(s(Arrow::Down, bell(1000.0, -29.5)).gain_db, -30.0);
+        assert_eq!(s(Arrow::Right, bell(29_000.0, 0.0)).freq_hz, 30_000.0);
+        assert_eq!(s(Arrow::Right, bell(30_000.0, 0.0)).freq_hz, 30_000.0);
+        assert_eq!(s(Arrow::Left, bell(10.2, 0.0)).freq_hz, 10.0);
+    }
+
+    /// A shape with no gain takes no Up / Down step, but Left / Right moves it.
+    #[test]
+    fn gainless_shapes_take_no_gain_step() {
+        for shape in [Shape::LowCut, Shape::HighCut, Shape::Notch, Shape::BandPass] {
+            let p = BandParams {
+                shape,
+                ..bell(1000.0, 0.0)
+            };
+            assert_eq!(step(Arrow::Up, false, p), None, "{shape:?}");
+            assert_eq!(step(Arrow::Down, true, p), None, "{shape:?}");
+            assert!(step(Arrow::Right, false, p).is_some(), "{shape:?}");
+        }
+    }
+
+    /// Plain and Shift arrows nudge; Ctrl, Alt, Super (and the platform's other key) leave them
+    /// free; other keys are no arrow.
+    #[test]
+    fn the_arrow_modifiers() {
+        let up = Key::Named(Named::ArrowUp);
+        let plain = Some(Nudge {
+            arrow: Arrow::Up,
+            fine: false,
+        });
+        assert_eq!(nudge(&up, Modifiers::empty()), plain);
+        let fine = nudge(&up, Modifiers::SHIFT).expect("Shift nudges");
+        assert!(fine.fine);
+        for m in [
+            Modifiers::CTRL,
+            Modifiers::ALT,
+            Modifiers::LOGO,
+            Modifiers::COMMAND,
+        ] {
+            assert_eq!(nudge(&up, m), None, "{m:?}");
+        }
+        assert_eq!(nudge(&Key::Named(Named::Enter), Modifiers::empty()), None);
+        let left = Key::Named(Named::ArrowLeft);
+        assert_eq!(Arrow::of(&left), Some(Arrow::Left));
+        assert_eq!(Arrow::Left.param(), BandParam::Freq);
+        assert_eq!(Arrow::Down.param(), BandParam::Gain);
+    }
+
+    /// The hold: a fresh press starts, repeats of the held arrow continue, a repeat of another
+    /// arrow or after the end is ignored; a release is held back 20 ms and is due after it; a
+    /// repeat inside the window takes the release back.
+    #[test]
+    fn the_hold_holds_a_release_back() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let b = BandId::new(2).expect("id");
+        let mut h = ArrowHold::default();
+        assert_eq!(h.press(Arrow::Up, true), HoldStep::Ignore, "no hold yet");
+        assert_eq!(h.press(Arrow::Up, false), HoldStep::Start);
+        h.begin(Arrow::Up, &[(b, BandParams::default())], false);
+        assert!(h.active() && !h.pending());
+        assert_eq!(h.params(), vec![ParamId::Band(b, BandParam::Gain)]);
+        h.release(Arrow::Left, ms(10));
+        assert!(!h.pending(), "another arrow's release");
+        h.release(Arrow::Up, ms(10));
+        assert!(h.pending() && !h.due(ms(30)), "20 ms: still held back");
+        assert!(h.due(ms(31)), "21 ms: due");
+        assert_eq!(h.press(Arrow::Up, true), HoldStep::Continue);
+        assert!(!h.pending() && !h.due(ms(500)), "the repeat took it back");
+        assert_eq!(h.press(Arrow::Down, true), HoldStep::Ignore);
+        assert_eq!(h.press(Arrow::Up, false), HoldStep::Start, "a fresh press");
+        assert_eq!(h.end(), vec![ParamId::Band(b, BandParam::Gain)]);
+        assert!(!h.active() && h.end().is_empty());
+        assert_eq!(h.press(Arrow::Up, true), HoldStep::Ignore, "after the end");
+    }
+
+    /// A mouse press of any button and the focus loss end a hold; a move, a release, the focus
+    /// coming back or a key do not.
+    #[test]
+    fn what_ends_a_hold_at_once() {
+        use iced::{Event, Point, keyboard, mouse, window};
+        for b in [
+            mouse::Button::Left,
+            mouse::Button::Right,
+            mouse::Button::Middle,
+        ] {
+            assert!(ends_hold(&Event::Mouse(mouse::Event::ButtonPressed(b))));
+        }
+        assert!(ends_hold(&Event::Window(window::Event::Unfocused)));
+        let moved = mouse::Event::CursorMoved {
+            position: Point::ORIGIN,
+        };
+        let released = mouse::Event::ButtonReleased(mouse::Button::Left);
+        assert!(!ends_hold(&Event::Mouse(moved)));
+        assert!(!ends_hold(&Event::Mouse(released)));
+        assert!(!ends_hold(&Event::Window(window::Event::Focused)));
+        let m = keyboard::Event::ModifiersChanged(Modifiers::SHIFT);
+        assert!(!ends_hold(&Event::Keyboard(m)));
     }
 }

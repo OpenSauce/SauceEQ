@@ -608,6 +608,10 @@ pub struct DisplayState {
     layers: Layers,
     /// Which key presses are auto-repeats.
     keys: crate::keys::Repeats,
+    /// The physical key of the last arrow press that nudged, and its arrow: a release is matched
+    /// to it by the physical key, as a keypad key's logical key follows Shift and NumLock at each
+    /// event (KP8 is ArrowUp at the press and "8" at a release with Shift down).
+    arrow_key: Option<(keyboard::key::Physical, crate::keys::Arrow)>,
     /// When the display saw its first event: the clock of a wheel event's `t_ms`.
     pub(crate) epoch: Option<Instant>,
 }
@@ -687,17 +691,41 @@ impl canvas::Program<Message> for Graph<'_> {
             // A shortcut no layer above took (they take only the keys they use)
             // is the app's `Message::Key`, which the app gates on its own open layers. Never
             // pointer input.
-            Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
-                state.keys.release(key, Instant::now());
-                return None;
+            // An arrow's press and release go to the app as `Message::Arrow`, each at its
+            // instant: the app holds a release back (`keys::ArrowHold`), so an X11 release / press
+            // pair inside a hold does not end it. A release of the last nudging press's physical
+            // key is that arrow's, whatever its logical key now.
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key, physical_key, ..
+            }) => {
+                let at = Instant::now();
+                state.keys.release(key, at);
+                let same =
+                    |(p, a): &(keyboard::key::Physical, _)| (p == physical_key).then_some(*a);
+                let held = state.arrow_key.as_ref().and_then(same);
+                let arrow = held.or_else(|| crate::keys::Arrow::of(key))?;
+                let event = crate::keys::ArrowEvent::Release { arrow, at };
+                return Some(Action::publish(Message::Arrow(event)));
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
                 modifiers,
                 repeat,
+                physical_key,
                 ..
             }) => {
-                let repeat = state.keys.press(key, *repeat, Instant::now());
+                let at = Instant::now();
+                let repeat = state.keys.press(key, *repeat, at);
+                if let Some(nudge) = crate::keys::nudge(key, *modifiers) {
+                    // Only a key the shell identified: every unidentified key compares equal.
+                    let known = matches!(physical_key, keyboard::key::Physical::Code(_));
+                    state.arrow_key = known.then_some((*physical_key, nudge.arrow));
+                    let event = crate::keys::ArrowEvent::Press { nudge, repeat, at };
+                    // Not captured: the app decides whether the arrow acts (nothing selected, a
+                    // layer owning the keyboard), and with no layer open the key goes past every
+                    // layer as before.
+                    return Some(Action::publish(Message::Arrow(event)));
+                }
                 let command = crate::keys::command(key, *modifiers, repeat)?;
                 return Some(Action::publish(Message::Key(command)).and_capture());
             }

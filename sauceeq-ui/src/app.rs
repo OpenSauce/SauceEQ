@@ -559,6 +559,9 @@ pub enum Message {
     /// A shortcut pressed with no layer above the display taking the key (`crate::keys`);
     /// nothing while a layer owns the keyboard (`SauceApp::keyboard_taken`).
     Key(crate::keys::KeyCommand),
+    /// An arrow key's press or release on the display, or the end of a hold (a mouse press, the
+    /// focus loss): the selected bands' nudge (`crate::keys`, [`SauceApp::on_arrow`]).
+    Arrow(crate::keys::ArrowEvent),
     /// Choose the display range, one undo state (none for the current range).
     DisplayRange(DisplayRange),
     /// The range drop-down's layer: open, a press outside or Escape, a row chosen
@@ -711,6 +714,8 @@ enum Owner {
     /// The slope menu's drag on its current row (`menus::Event::Drag` … `DragEnd`): a gesture
     /// held across batches, its own owner so no one-shot change joins or continues it.
     Menu,
+    /// A held arrow key ([`SauceApp::on_arrow`]): its gesture stays open across the repeats.
+    Keys,
 }
 
 impl UndoGate {
@@ -1357,6 +1362,8 @@ pub struct SauceApp {
     pub(crate) analyzer_frame: u64,
     /// Instant of the previous analyzer tick in the running loop.
     last_tick: Option<Instant>,
+    /// The arrow keys' hold: one gesture and one undo state per held arrow (issue #29).
+    arrows: crate::keys::ArrowHold,
     /// The output meter and its clip warning.
     meter: crate::meter::Meter,
     /// Whether the meter drives the frame loop right now: metering on, a bar or hold mark above
@@ -1453,6 +1460,23 @@ pub struct SauceApp {
     opener: Arc<dyn crate::about::UrlOpener>,
 }
 
+/// The window closing drops the app ([`SauceApp::close_editor`]): every drag still open is ended,
+/// so the host gets the end of each change and the drag counts as one undo step.
+// In the plug-in the drop runs on the window thread while the host's thread joins it
+// (`gui_destroy` / `removed`); a panic there is resumed on the host's thread. The one known
+// source is a host destroying the instance with its editor still open (the wrapper's context is
+// gone and its setter unwraps it): the gestures are then lost with the instance anyway, so the
+// panic is caught, and nothing is sent while the thread already unwinds.
+impl Drop for SauceApp {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let close = std::panic::AssertUnwindSafe(|| self.close_editor());
+        let _ = std::panic::catch_unwind(close);
+    }
+}
+
 /// A slot transition (A/B, an Undo / Redo of a switch) whose bracketed set the host may still
 /// drop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1527,6 +1551,7 @@ impl SauceApp {
             analyzer_active: false,
             analyzer_frame: 0,
             last_tick: None,
+            arrows: crate::keys::ArrowHold::default(),
             meter: crate::meter::Meter::default(),
             meter_active: false,
             meter_tick: None,
@@ -1969,6 +1994,7 @@ impl SauceApp {
             || self.param_display.animating()
             || self.hover.animating()
             || self.menus.animating()
+            || self.arrows.pending()
     }
 
     /// Handles a message, clearing only the layers the change touches. Parameter changes made
@@ -2018,6 +2044,10 @@ impl SauceApp {
                 self.param_display.tick(now);
                 self.hover.tick(now);
                 self.poll_saves();
+                // An arrow's release no repeat followed within the pair window ends its hold.
+                if self.arrows.due(now) {
+                    self.end_arrow_hold();
+                }
             }
             Message::Graph(GraphEvent::Press { band }) => {
                 let Some(spike) = self.spike.as_mut() else {
@@ -2231,6 +2261,7 @@ impl SauceApp {
             }
             Message::AnalyzerList(event) => self.on_analyzer_list(event),
             Message::Key(command) => self.on_key(command),
+            Message::Arrow(event) => self.on_arrow(event),
             Message::DisplayRange(range) => self.set_display_range(range),
             // One menu at a time: opening the drop-down closes the shape / slope menu, and clears a
             // hover the display still showed (no hover beneath it while it is
@@ -2640,6 +2671,21 @@ impl SauceApp {
         self.undo.close(&mut self.state, self.backend.as_ref());
     }
 
+    /// The editor's close (also [`Drop`]): a held arrow's hold ends through its own owner
+    /// ([`Self::end_arrow_hold`]), then every press left open ends as before a command
+    /// ([`Self::end_open_presses`]: the display's drag as on a leave, the knob's turn dropped, a
+    /// held ⏻ taken back as on a release off it, a held 🎧 ended, the box's value drag closed),
+    /// then the open gesture is closed ([`UndoGate::close`]: one `end_edit` for each parameter it
+    /// holds, whoever owns it — the bar's output gain, the output drawer's knob and Depth, the
+    /// slope menu's row drag — and its undo state kept, or dropped when every value came back).
+    /// Nothing open: nothing is sent. Idempotent: a second call sends nothing. Menus, fields and
+    /// the other window-only state go with the window and are left as they are.
+    pub fn close_editor(&mut self) {
+        self.end_arrow_hold();
+        self.end_open_presses();
+        self.undo.close(&mut self.state, self.backend.as_ref());
+    }
+
     /// A/B: everything open closed ([`Self::close_for_command`]: a held 🎧 is ended
     /// first, as the switch carries the live Solo into the entered slot and never sends it), then
     /// the switch ([`EqState::switch_slot`]: one undo state, the other slot live, nothing
@@ -2841,6 +2887,8 @@ impl SauceApp {
         if self.keyboard_taken() {
             return;
         }
+        // Another key's shortcut ends an arrow hold first (its gesture closed, its state kept).
+        self.end_arrow_hold();
         let actions = match command {
             KeyCommand::Undo | KeyCommand::Redo => {
                 let (undo, redo) = (&self.state.undo, command == KeyCommand::Redo);
@@ -2888,6 +2936,81 @@ impl SauceApp {
         let backend = self.backend.as_ref();
         self.undo
             .apply(Owner::OneShot, &actions, &mut self.state, backend);
+    }
+
+    /// An arrow key (issue #29): Up / Down step the gain of every selected band that has one by
+    /// 1 dB (Shift 0.1 dB), Left / Right the frequency of every selected band by a semitone (Shift
+    /// 10 cents), each clamped at its range. A fresh press ends any hold and begins one on the
+    /// bands it moves — one host gesture on their parameter, held open across the repeats, one undo
+    /// state; with Proportional Q on, a gain hold moves each Bell's Q by the GAIN knob's law, from
+    /// the hold's first press ([`crate::keys::ArrowHold::couple`]) — if no layer owns the keyboard ([`Self::keyboard_taken`]: a menu or a field keeps
+    /// its own arrows), no press is held on the display and no other source's gesture is open;
+    /// with nothing it would move, nothing. A repeat of the held arrow steps again inside the
+    /// gesture (Shift read at each step). A release is held back ([`crate::keys::ArrowHold`]) and
+    /// ends the hold on the first tick past the pair window; a mouse press or the focus loss
+    /// (`End`) or another shortcut ends it at once.
+    fn on_arrow(&mut self, event: crate::keys::ArrowEvent) {
+        use crate::keys::{ArrowEvent, HoldStep};
+        let (nudge, repeat) = match event {
+            ArrowEvent::Release { arrow, at } => return self.arrows.release(arrow, at),
+            ArrowEvent::End => return self.end_arrow_hold(),
+            ArrowEvent::Press { nudge, repeat, .. } => (nudge, repeat),
+        };
+        match self.arrows.press(nudge.arrow, repeat) {
+            HoldStep::Ignore => {}
+            HoldStep::Continue if self.keyboard_taken() => self.end_arrow_hold(),
+            HoldStep::Continue => self.arrow_step(nudge, false),
+            HoldStep::Start => {
+                self.end_arrow_hold();
+                let idle = self.interaction.mode == graph::interaction::Mode::Idle;
+                let foreign = !self.undo.open.is_empty() && self.undo.owner != Some(Owner::Keys);
+                if self.keyboard_taken() || !idle || foreign {
+                    return;
+                }
+                let eq = &self.state;
+                let start: Vec<(BandId, sauceeq_dsp::band::BandParams)> =
+                    (eq.used_bands().into_iter())
+                        .filter(|&b| eq.selection.contains(b))
+                        .map(|b| (b, eq.snapshot.band(b).params))
+                        .filter(|&(_, p)| nudge.step(p).is_some())
+                        .collect();
+                if start.is_empty() {
+                    return;
+                }
+                self.arrows.begin(nudge.arrow, &start, eq.gain_q);
+                self.arrow_step(nudge, true);
+            }
+        }
+    }
+
+    /// One step of the held arrow on its bands still used, through the gate as [`Owner::Keys`]:
+    /// the gesture begun on the first (`begin`), continued after.
+    fn arrow_step(&mut self, nudge: crate::keys::Nudge, begin: bool) {
+        let eq = &self.state;
+        let mut actions = Vec::with_capacity(self.arrows.bands().len() + 1);
+        if begin {
+            actions.push(Action::BeginGesture(self.arrows.params()));
+        }
+        for &b in self.arrows.bands().iter().filter(|&&b| eq.is_used(b)) {
+            if let Some(to) = nudge.step(eq.snapshot.band(b).params) {
+                actions.push(Action::SetBand(b, self.arrows.couple(b, to)));
+            }
+        }
+        let backend = self.backend.as_ref();
+        self.undo
+            .apply(Owner::Keys, &actions, &mut self.state, backend);
+    }
+
+    /// Ends the arrow hold, if any: its gesture's `EndGesture` (nothing if another source has
+    /// closed it meanwhile), its undo state kept, dropped if every value is back.
+    fn end_arrow_hold(&mut self) {
+        let params = self.arrows.end();
+        if params.is_empty() {
+            return;
+        }
+        let backend = self.backend.as_ref();
+        let end = [Action::EndGesture(params)];
+        self.undo.apply(Owner::Keys, &end, &mut self.state, backend);
     }
 
     /// Sets [`EqState::expanded_range`] from the interaction as any message left it: while a dot
@@ -4194,11 +4317,16 @@ impl SauceApp {
     /// redraw), plus window resizes.
     pub fn subscription(&self) -> Subscription<Message> {
         let resized = window::resize_events().map(|(_, size)| Message::Resized(size));
+        let mut all = vec![resized];
         if self.animating() {
-            Subscription::batch([window::frames().map(Message::Tick), resized])
-        } else {
-            resized
+            all.push(window::frames().map(Message::Tick));
         }
+        // While an arrow is held, every event, captured ones too: a mouse press anywhere or the
+        // focus loss ends the hold (`keys::ends_hold`).
+        if self.arrows.active() {
+            all.push(iced::event::listen_with(arrow_hold_end));
+        }
+        Subscription::batch(all)
     }
 }
 
@@ -4414,6 +4542,22 @@ pub(crate) mod ab_confirm_tests;
 
 #[cfg(test)]
 mod preset_tests;
+
+#[cfg(test)]
+mod close_tests;
+
+#[cfg(test)]
+mod arrow_tests;
+
+/// The arrow hold's subscription ([`SauceApp::subscription`]): an event that ends the hold at
+/// once ([`crate::keys::ends_hold`]), whatever its status, as [`Message::Arrow`]'s `End`.
+fn arrow_hold_end(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    crate::keys::ends_hold(&event).then_some(Message::Arrow(crate::keys::ArrowEvent::End))
+}
 
 /// Headless render of the spike scene through the harness primitives (feature
 /// `render`): proves the layered program draws under tiny-skia exactly as the
