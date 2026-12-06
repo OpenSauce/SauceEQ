@@ -300,6 +300,8 @@ pub struct Pointer {
     logic: DragLogic,
     logic_on: Option<(BandId, Field)>,
     last_ms: f64,
+    /// The slope value's wheel remainder ([`edit::SlopeCarry`], keyed by the band).
+    slope_carry: edit::SlopeCarry<BandId>,
 }
 
 impl Pointer {
@@ -510,8 +512,15 @@ impl Pointer {
                 Some((band, Target::Value(field))) if self.passed == 0 => {
                     (true, Some(self.wheel_value(band, field, delta, ctx)))
                 }
-                Some((band, _)) if self.passed == 0 => (true, Some(Event::Over(band))),
-                _ => (false, None),
+                // A wheel elsewhere drops the slope value's remainder (another target).
+                Some((band, _)) if self.passed == 0 => {
+                    self.slope_carry.clear();
+                    (true, Some(Event::Over(band)))
+                }
+                _ => {
+                    self.slope_carry.clear();
+                    (false, None)
+                }
             },
             E::CursorMoved { .. } => match on {
                 Some((band, _)) if self.passed == 0 => (true, Some(Event::Over(band))),
@@ -580,7 +589,10 @@ impl Pointer {
     }
 
     /// A wheel turn by `delta` on `band`'s `field` value: its notches (the logic's rule: none for
-    /// a horizontal or empty scroll, which only keeps the band hovered).
+    /// a horizontal or empty scroll, which only keeps the band hovered). On the slope value only
+    /// the whole steps its remainder makes ([`edit::SlopeCarry`]: a fraction carried, per band and
+    /// per plain / Shift); a turn that makes none only keeps the band hovered, so it reaches no
+    /// host and no undo state. A turn on another value drops the remainder.
     fn wheel_value(
         &mut self,
         band: BandId,
@@ -595,6 +607,15 @@ impl Pointer {
             .logic
             .handle(DragInput::Wheel { notches, fine }, &rates);
         if out.is_empty() {
+            return Event::Over(band);
+        }
+        let notches = if field == Field::Slope {
+            self.slope_carry.steps(band, notches, fine)
+        } else {
+            self.slope_carry.clear();
+            notches
+        };
+        if notches == 0.0 {
             return Event::Over(band);
         }
         // Truncated, as the display's `t_ms` (a negative or NaN time saturates to 0).
@@ -1062,6 +1083,92 @@ mod tests {
         assert_eq!(down, wheel(-1.0, false, 0), "20 px of touchpad");
         let over = (true, Some(Event::Over(B0)));
         assert_eq!(p.route(&pixels(30.0, 0.0), GAIN, ctx_at(0.0, 0.0)), over);
+    }
+
+    /// #31: on the slope value a touchpad's fractions add up: eight 0.125-notch turns send one
+    /// whole notch at the eighth and only keep the band hovered before (nothing reaches the
+    /// host or the undo history); Shift carries its own; +0.5 then −0.5 sends nothing; half a
+    /// notch on B0 does not carry to B1, nor back; a wheel on another value drops it; 2.5 px of
+    /// touchpad (the box's 20 px a notch) is an eighth.
+    #[test]
+    fn row_31_slope_value_wheel_adds_fractions() {
+        let mut p = Pointer::default();
+        let slope = |band| Some((band, Target::Value(Field::Slope)));
+        let lines = |y| mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y },
+        };
+        let pixels = |y| mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+        };
+        let over = |band| (true, Some(Event::Over(band)));
+        let step = |band, notches, fine| {
+            let field = Field::Slope;
+            let t_ms = 0;
+            let e = Event::Wheel {
+                band,
+                field,
+                notches,
+                fine,
+                t_ms,
+            };
+            (true, Some(e))
+        };
+        let shift = Context {
+            fine: true,
+            ..ctx_at(0.0, 0.0)
+        };
+        let plain = ctx_at(0.0, 0.0);
+        for i in 0..7 {
+            let got = p.route(&lines(0.125), slope(B0), plain);
+            assert_eq!(got, over(B0), "turn {}", i + 1);
+        }
+        assert_eq!(
+            p.route(&lines(0.125), slope(B0), plain),
+            step(B0, 1.0, false)
+        );
+        for _ in 0..7 {
+            assert_eq!(p.route(&pixels(2.5), slope(B0), shift), over(B0));
+        }
+        let eighth = p.route(&pixels(2.5), slope(B0), shift);
+        assert_eq!(eighth, step(B0, 1.0, true), "Shift's own eighths");
+        for y in [0.5, -0.5, 0.5] {
+            assert_eq!(p.route(&lines(y), slope(B0), plain), over(B0), "{y}");
+        }
+        let b1 = b(1);
+        assert_eq!(
+            p.route(&lines(0.5), slope(b1), plain),
+            over(b1),
+            "B0's half"
+        );
+        assert_eq!(
+            p.route(&lines(0.5), slope(B0), plain),
+            over(B0),
+            "B1's half"
+        );
+        assert_eq!(p.route(&lines(0.5), GAIN, plain), step_gain(0.5));
+        assert_eq!(p.route(&lines(0.5), slope(B0), plain), over(B0), "dropped");
+        assert_eq!(p.route(&lines(0.5), slope(B0), plain), step(B0, 1.0, false));
+        // A wheel off the box drops it too.
+        assert_eq!(p.route(&lines(0.5), slope(B0), plain), over(B0));
+        assert_eq!(p.route(&lines(0.5), None, plain), (false, None));
+        assert_eq!(
+            p.route(&lines(0.5), slope(B0), plain),
+            over(B0),
+            "off the box"
+        );
+    }
+
+    /// The gain value's proportional wheel: `notches` as they come.
+    fn step_gain(notches: f32) -> (bool, Option<Event>) {
+        let (band, field, fine, t_ms) = (B0, Field::Gain, false, 0);
+        let e = Event::Wheel {
+            band,
+            field,
+            notches,
+            fine,
+            t_ms,
+        };
+        (true, Some(e))
     }
 
     // ---- The band menu ---------------------------------------

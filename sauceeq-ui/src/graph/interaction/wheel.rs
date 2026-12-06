@@ -4,10 +4,13 @@
 //! multi-drag's law; otherwise only that band changes and the
 //! selection stays. Each event is one host gesture. A plain notch steps the Q host value by
 //! 0.004 × [`accel`] of its interval to the previous plain notch, so a fast
-//! spin moves Q further per notch. During a dot drag the wheel scales the dragged bands' Q inside
+//! spin moves Q further per notch; a touchpad's fractions of a notch take the speed of the last
+//! whole notch of scrolling they end ([`LastNotches`]), so the same distance in the same time moves
+//! Q as far as whole notches do. During a dot drag the wheel scales the dragged bands' Q inside
 //! the drag's gesture, up raising it ([`on_drag`]). On a Low / High
 //! Cut's dot the plain wheel steps its slope along the list instead and Shift by the fine slope
-//! step, and on a cut's curve it does nothing ([`cut_dot`]); a cut selected with other bands takes
+//! step, a touchpad's fractions carried until they make a step, and on a cut's curve it does
+//! nothing ([`cut_dot`]); a cut selected with other bands takes
 //! nothing, and on its dot their Q steps the other way.
 
 use sauceeq_dsp::band::{BandId, BandParams, Shape};
@@ -22,13 +25,102 @@ use crate::graph::layout::Layout;
 use crate::model::EqState;
 use crate::param_display::edit;
 
-/// The display times of the last notch of each accelerating kind that stepped a Q: plain
-/// and Shift alone; `None` before the first. Each kind is the other's
-/// "previous notch" never.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The wheel's memory on the display: for each accelerating kind that stepped a Q (plain and
+/// Shift alone; each kind is the other's "previous notch" never) its last turns ([`Clock`]),
+/// and the remainder of a cut dot's slope wheel ([`edit::SlopeCarry`], keyed by the band under
+/// the pointer; any other turn on the display drops it).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LastNotches {
-    plain: Option<u64>,
-    shift: Option<u64>,
+    plain: Clock,
+    shift: Clock,
+    slope: edit::SlopeCarry<BandId>,
+}
+
+/// One kind's last turns that stepped a Q, newest last: (display time, |notches|), a ring of
+/// [`k::WHEEL_RATE_TURNS`]; empty before the first and after the display's clock restarts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Clock {
+    turns: [(u64, f64); k::WHEEL_RATE_TURNS],
+    /// How many of `turns` are kept.
+    len: usize,
+    /// The slot the next turn goes in.
+    next: usize,
+    /// The distance of the current scrolling so far, held at one notch: it starts again at a
+    /// turn 500 ms or more after the previous one (and at the first).
+    scrolled: f64,
+}
+
+/// How near one notch a sum of fractions counts as one ([`Clock`]): ten 0.1 notches are a notch
+/// (their f64 sum is 1 − 1e-16), far below any real fragment.
+const RATE_SNAP: f64 = 1e-9;
+
+impl Clock {
+    /// The multiplier of a turn of `notches` at `t_ms`, which then becomes the newest turn. The
+    /// first notch of distance of a scrolling (from its first turn, or the first turn 500 ms or
+    /// more after the previous one) takes 1, as the first notch of a burst; the rest takes the
+    /// speed of the scrolling ([`Clock::speed_of`]), and a turn across that first notch the two in
+    /// proportion. So a whole notch takes [`accel`] of its interval to the previous turn, bit for
+    /// bit, and a stream of fractions covering the same notches at the same speed the same total.
+    /// A time before the newest turn's (a display whose clock restarted) forgets them all.
+    fn turn(&mut self, notches: f64, t_ms: u64) -> f64 {
+        let n = notches.abs();
+        let newest = (self.len > 0).then(|| {
+            let slot = (self.next + k::WHEEL_RATE_TURNS - 1) % k::WHEEL_RATE_TURNS;
+            self.turns[slot].0
+        });
+        let gap = newest.and_then(|t| t_ms.checked_sub(t));
+        if newest.is_some() && gap.is_none() {
+            self.len = 0;
+        }
+        if gap.is_none_or(|g| g as f64 >= k::WHEEL_ACCEL_WINDOW_MS) {
+            self.scrolled = 0.0;
+        }
+        let first = if self.scrolled >= 1.0 - RATE_SNAP {
+            0.0
+        } else {
+            (1.0 - self.scrolled).min(n)
+        };
+        let m = if first == 0.0 {
+            self.speed_of(n, t_ms)
+        } else if first >= n {
+            1.0
+        } else {
+            (first + (n - first) * self.speed_of(n, t_ms)) / n
+        };
+        self.scrolled = (self.scrolled + n).min(1.0);
+        self.turns[self.next] = (t_ms, n);
+        self.next = (self.next + 1) % k::WHEEL_RATE_TURNS;
+        self.len = (self.len + 1).min(k::WHEEL_RATE_TURNS);
+        m
+    }
+
+    /// The speed ([`speed`]) of a turn of `n` notches at `t_ms` over the last whole notch of
+    /// distance: back from this turn to the newest earlier turn with at least one notch after it
+    /// (this turn's included), its time to this one; the distance counts this turn as at most one
+    /// notch, so a whole notch reads exactly its interval to the previous turn. When the kept
+    /// turns hold less than a notch (fractions finer than 1 / [`k::WHEEL_RATE_TURNS`], or a
+    /// scrolling that has only just passed its first notch): the speed over all of them. 1 when
+    /// the window reaches back 500 ms or more before it holds a notch, and with no earlier turn.
+    fn speed_of(&self, n: f64, t_ms: u64) -> f64 {
+        // `reach`: the distance from this turn back; `dist`: the same with this turn at most one.
+        let (mut reach, mut dist) = (n, n.min(1.0));
+        let mut oldest = None;
+        for i in 0..self.len {
+            let slot = (self.next + k::WHEEL_RATE_TURNS - 1 - i) % k::WHEEL_RATE_TURNS;
+            let (t, size) = self.turns[slot];
+            let dt = t_ms.saturating_sub(t);
+            if reach >= 1.0 - RATE_SNAP {
+                return speed(dist, dt);
+            }
+            if dt as f64 >= k::WHEEL_ACCEL_WINDOW_MS {
+                return 1.0;
+            }
+            oldest = Some((dist, dt));
+            reach += size;
+            dist += size;
+        }
+        oldest.map_or(1.0, |(dist, dt)| speed(dist, dt))
+    }
 }
 
 /// One wheel event as the machine hands it on: `notches` (positive = up), the modifiers, the
@@ -59,7 +151,7 @@ impl<'a> Turn<'a> {
     }
 
     /// This notch's clock if it accelerates: no modifier or Shift alone.
-    fn clock(&mut self) -> Option<&mut Option<u64>> {
+    fn clock(&mut self) -> Option<&mut Clock> {
         let shift = Modifiers {
             shift: true,
             ..Modifiers::default()
@@ -71,17 +163,17 @@ impl<'a> Turn<'a> {
         }
     }
 
-    /// This notch's [`accel`] multiplier from the interval to the last notch of its kind, which
-    /// it becomes; 1, and no notch of a kind, with another modifier. A time before the last one's
-    /// (a display whose clock started again) counts as no previous notch.
-    fn multiplier(&mut self) -> f64 {
+    /// This turn's multiplier, `notches` of it, from the speed of its kind's scrolling
+    /// ([`Clock::turn`]; for a whole notch [`accel`] of its interval to the last notch of its
+    /// kind), whose newest turn it becomes; 1, and no turn of a kind, with another modifier. A
+    /// time before the last one's (a display whose clock started again) counts as no previous
+    /// notch.
+    fn multiplier(&mut self, notches: f64) -> f64 {
         let t_ms = self.t_ms;
-        let Some(last) = self.clock() else {
+        let Some(clock) = self.clock() else {
             return 1.0;
         };
-        let dt = last.and_then(|last| t_ms.checked_sub(last));
-        *last = Some(t_ms);
-        accel(dt)
+        clock.turn(notches, t_ms)
     }
 }
 
@@ -108,10 +200,15 @@ impl<'a> Turn<'a> {
 // 5 × 80 ms Shift burst (measured 0.0105853) depends on event delivery and is not built to.
 #[must_use]
 pub fn accel(dt_ms: Option<u64>) -> f64 {
-    dt_ms.map_or(1.0, |dt| {
-        let dt = dt.max(k::WHEEL_ACCEL_MIN_DT_MS) as f64;
-        (k::WHEEL_ACCEL_WINDOW_MS / dt).max(1.0)
-    })
+    dt_ms.map_or(1.0, |dt| speed(1.0, dt))
+}
+
+/// The multiplier of scrolling `notches` in `dt_ms`: 500 / the time per notch, that time held at
+/// 10 ms and more, and 1 at 500 ms a notch and slower. For one notch [`accel`]'s law, bit for bit;
+/// for a touchpad's fractions the same speed by distance over time (#31, SauceEQ's own).
+fn speed(notches: f64, dt_ms: u64) -> f64 {
+    let per_notch = (dt_ms as f64 / notches).max(k::WHEEL_ACCEL_MIN_DT_MS as f64);
+    (k::WHEEL_ACCEL_WINDOW_MS / per_notch).max(1.0)
 }
 
 /// `turn` at `pos`: Q × 1600^(−0.004 · notches · [`accel`]) (up lowers Q; Shift a tenth of it,
@@ -138,6 +235,8 @@ pub fn on_scroll(
     couple: bool,
 ) -> Vec<Action> {
     let (notches, mods) = (turn.notches, turn.mods);
+    // Only a turn on the same cut's dot keeps the slope remainder ([`cut_dot`]).
+    let carry = std::mem::take(&mut turn.last.slope);
     // VERIFIED: Alt+wheel on a static band changes
     // neither Q nor gain (it writes the band's Dynamic Range: version 1.1, not built), so no
     // action, no hover refresh, and it is no previous notch. INFERRED: Alt+Shift the same.
@@ -170,7 +269,8 @@ pub fn on_scroll(
             return Vec::new();
         }
         if bands.iter().all(|&b| is_cut(eq, b)) {
-            return cut_dot(eq, &bands, &mut turn);
+            turn.last.slope = carry;
+            return cut_dot(eq, band, &bands, &mut turn);
         }
     }
     // VERIFIED (both repeats exact): with a Low Cut
@@ -260,14 +360,16 @@ fn is_cut(eq: &EqState, band: BandId) -> bool {
     matches!(shape, Shape::LowCut | Shape::HighCut)
 }
 
-/// `turn` on a Low / High Cut's dot, `bands` the bands it acts on, all cuts (that cut, or a
-/// selection of cuts only that it is in; with another band selected see [`q_bands`]): every cut
-/// steps its slope one entry per whole notch along its list
+/// `turn` on a Low / High Cut's dot (`band`'s), `bands` the bands it acts on, all cuts (that cut,
+/// or a selection of cuts only that it is in; with another band selected see [`q_bands`]): every
+/// cut steps its slope one entry per whole step its notches make with the remainder carried on
+/// that dot (`edit::SlopeCarry`: eight 0.125 notches step once, at the eighth) along its list
 /// (`param_display::edit::stepped_slope`), up steeper, stopping at Brickwall and at
 /// [`k::CUT_DOT_WHEEL_MIN_SLOPE_DB`]; with Shift one fine step per whole notch instead
 /// (`param_display::edit::fine_slope`: ± 0.05 host index, 12 → 12.3 dB/oct), stopping at the
-/// same two ends. One host gesture on the slopes that change; nothing, and no previous notch, if
-/// none does.
+/// same two ends; plain and Shift carry their remainders apart. One host gesture on the slopes
+/// that change; nothing, and no previous notch, if none does (also a fraction that makes no
+/// step).
 // VERIFIED for the Low Cut (
 // a selected Low Cut 100 Hz 12 dB/oct, notches ≥ 1.2 s apart): up 18, 24, 30, 36, 48,
 // 72, 96, Brickwall, then no change (no wrap); down 6, then no change; Q, frequency and gain
@@ -278,14 +380,17 @@ fn is_cut(eq: &EqState, band: BandId) -> bool {
 // selected (and nothing else) every one steps its slope, in one gesture (kept so
 // it); during a held drag of a cut's dot the wheel keeps the Q rule ([`on_drag`]); Ctrl on a cut
 // does nothing (gainless, [`ctrl_gain`]).
-fn cut_dot(eq: &EqState, bands: &[BandId], turn: &mut Turn<'_>) -> Vec<Action> {
-    let (notches, fine) = (turn.notches, turn.mods.shift);
+fn cut_dot(eq: &EqState, band: BandId, bands: &[BandId], turn: &mut Turn<'_>) -> Vec<Action> {
+    let fine = turn.mods.shift;
+    let steps = turn.last.slope.steps(band, turn.notches as f32, fine);
+    if steps == 0.0 {
+        return Vec::new();
+    }
     let min = Some(k::CUT_DOT_WHEEL_MIN_SLOPE_DB);
     let mut sets: Vec<(BandId, BandParams)> = Vec::new();
     for &b in bands {
         let p = eq.snapshot.band(b).params;
-        // Less than a whole notch is no step (a touchpad's fraction), as on the slope text.
-        if let Some(slope) = edit::stepped_slope(&p, notches as f32, fine, min) {
+        if let Some(slope) = edit::stepped_slope(&p, steps, fine, min) {
             sets.push((b, BandParams { slope, ..p }));
         }
     }
@@ -302,15 +407,15 @@ fn cut_dot(eq: &EqState, bands: &[BandId], turn: &mut Turn<'_>) -> Vec<Action> {
 }
 
 /// The Q factor of `turn` taken as `notches` (positive = lowers Q): Shift (1600^−0.0004)^(notches ·
-/// m), otherwise 1600^(−0.004 · notches · m); m = [`accel`] for
-/// a plain or a Shift-alone notch, which becomes the last notch of its kind
-/// ([`Turn::multiplier`]), and 1 with another modifier. A turn of no notch is no notch: factor 1,
+/// m), otherwise 1600^(−0.004 · notches · m); m = the speed of its kind's scrolling for
+/// a plain or a Shift-alone turn ([`accel`] for whole notches), which becomes the last turn of
+/// its kind ([`Turn::multiplier`]), and 1 with another modifier. A turn of no notch is no notch: factor 1,
 /// the last notches kept.
 fn q_factor(turn: &mut Turn<'_>, notches: f64) -> f64 {
     if notches == 0.0 {
         return 1.0;
     }
-    let m = turn.multiplier();
+    let m = turn.multiplier(notches);
     if turn.mods.shift {
         return k::WHEEL_Q_PER_NOTCH_FINE.powf(notches * m);
     }
@@ -341,6 +446,8 @@ pub fn on_drag(
     layout: &Layout,
     mut turn: Turn<'_>,
 ) -> Vec<Action> {
+    // Another target than a cut's dot: the slope remainder goes.
+    turn.last.slope.clear();
     // UNVERIFIED: Ctrl + wheel during a drag (the manual describes only the
     // plain wheel's Q); it does nothing.
     if turn.mods.ctrl || turn.notches == 0.0 || drag::q_fixed(d) {
@@ -436,3 +543,8 @@ mod tests {
     // The measured traces run through `SauceApp::update` in `app::tests::undo::wheel_group`; here the
     // INFERRED rulings and the edges, each against a value the measured law gives.
 }
+
+// Touchpad and smooth-wheel scrolling (#31): the speed by scrolling speed, the slope remainder.
+#[cfg(test)]
+#[path = "smooth_wheel_tests.rs"]
+mod smooth_wheel_tests;

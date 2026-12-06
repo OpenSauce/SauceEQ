@@ -291,8 +291,8 @@ fn slope_wheel(eq: &EqState, band: BandId, notches: f32, fine: bool) -> Vec<Acti
 /// gesture on the slopes that change, nothing if none does.
 // VERIFIED on the panel's slope text (Low Cut 0 … 96 … Brickwall, up steeper, stops at both
 // ends); "the same holds for the slope value in the EQ parameter
-// display". INFERRED → harness group H6: one step per whole notch (a touchpad's
-// fraction steps nothing).
+// display". SauceEQ's own (#31): a touchpad's fractions add up into whole notches before they
+// reach here ([`SlopeCarry`], kept where each surface reads its wheel).
 #[must_use]
 pub fn step_slopes(eq: &EqState, bands: &[BandId], notches: f32, fine: bool) -> Vec<Action> {
     let sets: Vec<(BandId, BandParams)> = (bands.iter().copied())
@@ -366,6 +366,74 @@ pub fn stepped_slope(
     };
     (slope != p.slope).then_some(slope)
 }
+
+/// A slope wheel's carried fraction of a step (a touchpad's or a smooth wheel's fractional
+/// notches): the target it belongs to (`K`: the band under the pointer, the box's or the panel's
+/// band) and a remainder per kind, plain (list steps) and Shift (fine steps), each kept with its
+/// sign until it makes a whole step. A turn on another target drops both, and so does
+/// [`SlopeCarry::clear`] (a wheel elsewhere on the surface), as the range button drops its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlopeCarry<K> {
+    key: Option<K>,
+    plain: f32,
+    fine: f32,
+}
+
+impl<K> Default for SlopeCarry<K> {
+    fn default() -> Self {
+        SlopeCarry {
+            key: None,
+            plain: 0.0,
+            fine: 0.0,
+        }
+    }
+}
+
+impl<K: Copy + PartialEq> SlopeCarry<K> {
+    /// The whole steps `notches` (positive = up; `fine` with Shift) on `key` make with the
+    /// remainder carried so far, which keeps the rest with its sign: eight 0.125 notches make one
+    /// step at the eighth, +0.5 then −0.5 none. A remainder within [`SLOPE_CARRY_SNAP`] of a whole
+    /// number counts as that number (ten 0.1 notches are one step, not 0.9999999). A turn on
+    /// another `key` starts from nothing; a non-finite turn drops the carry and steps nothing.
+    pub fn steps(&mut self, key: K, notches: f32, fine: bool) -> f32 {
+        if self.key != Some(key) || !notches.is_finite() {
+            *self = SlopeCarry {
+                key: Some(key),
+                ..SlopeCarry::default()
+            };
+        }
+        if !notches.is_finite() {
+            return 0.0;
+        }
+        let r = if fine {
+            &mut self.fine
+        } else {
+            &mut self.plain
+        };
+        *r += notches;
+        let near = r.round();
+        let whole = if (*r - near).abs() <= SLOPE_CARRY_SNAP {
+            near
+        } else {
+            r.trunc()
+        };
+        *r -= whole;
+        if r.abs() <= SLOPE_CARRY_SNAP {
+            *r = 0.0;
+        }
+        whole
+    }
+
+    /// Drops the carry (a wheel on another target of the surface).
+    pub fn clear(&mut self) {
+        *self = SlopeCarry::default();
+    }
+}
+
+/// How near a whole number a slope wheel's carried notches count as it ([`SlopeCarry::steps`]):
+/// far above f32 sums' rounding (≈ 1e-7 per notch), far below any real fragment (a 1 px touchpad
+/// scroll is 0.02 notch at 50 px a notch).
+pub const SLOPE_CARRY_SNAP: f32 = 1e-4;
 
 /// The most Shift notches one wheel event can step: the whole host index range in fine steps
 /// (10 / 0.05 = 200); more stays at the end.

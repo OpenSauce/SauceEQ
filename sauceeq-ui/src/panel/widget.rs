@@ -241,12 +241,14 @@ pub fn block_takes(o: Point, p: Point, on: Option<PanelButton>) -> bool {
 }
 
 /// The mouse buttons the panel captured (and owes the release of), those that went past it,
-/// and the panel button the left press landed on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// and the panel button the left press landed on; the slope text's wheel remainder
+/// ([`Buttons::slope_steps`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Buttons {
     taken: u8,
     passed: u8,
     pressed: Option<PanelButton>,
+    slope_carry: edit::SlopeCarry<BandId>,
 }
 
 /// A step's or well's pointer look (one rule for the steps and wells): the tint over it at `--op-well-hover` while pointed at, at `--op-well-press` while
@@ -636,21 +638,46 @@ impl Buttons {
             _ => None,
         }
     }
+
+    /// The whole steps the slope text's wheel makes on `band` (the shown band) from
+    /// `notches` ([`Buttons::slope_notches`] of `event`; `fine` with Shift) and the remainder
+    /// carried so far ([`edit::SlopeCarry`]: a touchpad's fractions add up, per band and per plain
+    /// / Shift, kept with their sign); `None` when they make none, so the turn sends nothing. A
+    /// wheel `event` that is not the slope text's (elsewhere on the panel, off it, during a
+    /// press) drops the remainder, as another target.
+    pub fn slope_steps(
+        &mut self,
+        event: &mouse::Event,
+        notches: Option<f32>,
+        band: BandId,
+        fine: bool,
+    ) -> Option<f32> {
+        match notches {
+            Some(n) => Some(self.slope_carry.steps(band, n, fine)).filter(|&s| s != 0.0),
+            None => {
+                if matches!(event, mouse::Event::WheelScrolled { .. }) {
+                    self.slope_carry.clear();
+                }
+                None
+            }
+        }
+    }
 }
 
 /// A wheel turn of `notches` (up positive, `fine` with Shift) on the panel's slope text, the
 /// menu `menu` open: the slope steps exactly as the parameter box's slope value does
 /// ([`edit::step_slopes`]: the shape's fixed list, up steeper, stopping at both ends, one host
-/// gesture per event, a touchpad's fraction nothing; Shift the fine step) on the shown band and
+/// gesture per event; Shift the fine step; a touchpad's fractions arrive here added up into
+/// whole steps, [`Buttons::slope_steps`]) on the shown band and
 /// every other selected used band — the bands a slope-menu choice takes (`menus::choose`).
 /// Nothing when no band is shown, when the shown band's slope text is dimmed (no slope: Flat
 /// Tilt), or with the slope menu open.
 // VERIFIED: the wheel over the panel's slope text steps a Low Cut
 // through 0, 6, 12, 18, 24, 30, 36, 48, 72, 96, Brickwall, up steeper, stopping at both ends.
 // INFERRED: the bands a slope-menu choice takes (`menus::choose`), nothing with the
-// slope menu open (its rows own the slope; with the slope menu open it is unmeasured); a
-// touchpad's fraction of a notch is dropped per event, as on the box's slope value
-// (`param_display::edit::step_slopes`).
+// slope menu open (its rows own the slope; with the slope menu open it is unmeasured).
+// SauceEQ's own (#31): a touchpad's fractions of a notch add up into whole steps, as on the box's
+// slope value and a cut's dot (`param_display::edit::SlopeCarry`).
 #[must_use]
 pub fn slope_wheel(eq: &EqState, menu: Option<MenuKind>, notches: f32, fine: bool) -> Vec<Action> {
     let Some(band) = gesture::shown_band(eq) else {
@@ -891,6 +918,9 @@ impl Widget<Message, Theme, Renderer> for Panel {
                     state.lit = lit;
                     shell.request_redraw();
                 }
+                let band = self.model.as_ref().map(|m| m.band);
+                let notches =
+                    band.and_then(|b| state.buttons.slope_steps(e, notches, b, state.shift));
                 if let Some(notches) = notches {
                     let (fine, t_ms) = (state.shift, state.wheel_ms(Instant::now()));
                     shell.publish(Message::PanelSlopeWheel {

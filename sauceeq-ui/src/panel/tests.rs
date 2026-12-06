@@ -284,3 +284,42 @@ fn a_wheel_on_the_slope_text_is_its_own() {
     b.route_button(&release, true, None);
     assert_eq!(b.slope_notches(&wheel(1.0), true, Some(Text)), Some(1.0));
 }
+
+/// #31: the slope text's fractions add up ([`Buttons::slope_steps`]): eight 0.125-notch turns
+/// make one step at the eighth and nothing before; Shift carries its own; +0.5 then −0.5 makes
+/// nothing; half a notch on one band does not carry to another; a wheel that is not the slope
+/// text's drops it; whole notches pass as they are.
+#[test]
+fn row_31_slope_text_wheel_adds_fractions() {
+    let [b1, b2] = [0, 1].map(|i| BandId::new(i).expect("band id"));
+    let wheel = mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: 0.125 },
+    };
+    let mut b = Buttons::default();
+    for i in 0..7 {
+        let got = b.slope_steps(&wheel, Some(0.125), b1, false);
+        assert_eq!(got, None, "turn {}", i + 1);
+    }
+    assert_eq!(b.slope_steps(&wheel, Some(0.125), b1, false), Some(1.0));
+    for _ in 0..7 {
+        assert_eq!(b.slope_steps(&wheel, Some(0.125), b1, true), None);
+    }
+    assert_eq!(b.slope_steps(&wheel, Some(0.125), b1, true), Some(1.0));
+    for n in [0.5, -0.5, 0.5] {
+        assert_eq!(b.slope_steps(&wheel, Some(n), b1, false), None, "{n}");
+    }
+    assert_eq!(
+        b.slope_steps(&wheel, Some(0.5), b2, false),
+        None,
+        "B1's half"
+    );
+    assert_eq!(
+        b.slope_steps(&wheel, Some(0.5), b1, false),
+        None,
+        "B2's half"
+    );
+    assert_eq!(b.slope_steps(&wheel, None, b1, false), None, "elsewhere");
+    assert_eq!(b.slope_steps(&wheel, Some(0.5), b1, false), None, "dropped");
+    assert_eq!(b.slope_steps(&wheel, Some(0.5), b1, false), Some(1.0));
+    assert_eq!(b.slope_steps(&wheel, Some(-2.0), b1, false), Some(-2.0));
+}
