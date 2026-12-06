@@ -12,6 +12,8 @@ pub mod params;
 
 use std::sync::Arc;
 
+use sauceeq_dsp::band::BandId;
+
 use crate::window::{PhysicalSize, Scaling, UiSize, WindowState};
 
 pub use ab::{AbKept, AbSlots, PendingSwitch, SlotLetter};
@@ -51,6 +53,15 @@ pub trait ParamBackend: Send + Sync + 'static {
     fn set(&self, p: ParamId, v: ParamValue);
     /// Closes the gesture on `p`.
     fn end_edit(&self, p: ParamId);
+    /// The gesture just begun on `band`'s Slope is a drag (the slope menu's current-row drag,
+    /// and the box's value drag once it moves a Slope; never a wheel notch, a pick or typed
+    /// entry): the plug-in tells
+    /// the audio thread, which rate-limits the slope while the drag is live (#40). Live until
+    /// that Slope gesture's [`ParamBackend::end_edit`] or the editor closes. No host parameter,
+    /// no undo state. Default: nothing.
+    fn slope_drag_began(&self, band: BandId) {
+        let _ = band;
+    }
     /// The window's size (UI units), scaling and system scale now (`crate::window`):
     /// the instance's model, which every resize, reopen and choice goes
     /// through.

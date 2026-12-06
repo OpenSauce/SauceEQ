@@ -21,7 +21,9 @@
 use realfft::RealFftPlanner;
 use sauceeq_dsp::band::{BandParams, Shape, Slope};
 use sauceeq_dsp::filter::{Design, design};
-use sauceeq_dsp::process::{CHUNK, EqProcessor, FADE_S, JUMP_INDEX, SLOPE_NODES, SMOOTH_TAU_S};
+use sauceeq_dsp::process::{
+    CHUNK, DRAG_SLEW, EqProcessor, FADE_S, JUMP_INDEX, SLOPE_NODES, SMOOTH_TAU_S,
+};
 
 /// The judged level floor re the input (note §3).
 const FLOOR_DB: f64 = -57.0;
@@ -234,6 +236,158 @@ fn measure(proto: BandParams, from: f32, to: f32, ramp_s: f64, sine_hz: f64, fs:
         bias,
         spur,
         overshoot,
+    }
+}
+
+/// A live slope drag `from` → `to` dB/oct of `proto` (f0 = its frequency) on a sine at
+/// `sine_hz`: a linear move in the index over `drag_s` seconds, one value per host buffer of
+/// `buffer` samples (a multiple of [`BLOCK`]), the drag live ([`EqProcessor::set_slope_drag`])
+/// from its first value to its release, which comes one buffer before the last value lands
+/// (as a host delivers a GUI drag), then until the rate-limited slope has arrived
+/// ([`DRAG_SLEW`]) and 0.3 s more. Returns the overshoot in
+/// dB: the loudest window (whole periods, ≥ 10 ms) over max(the static levels at the host's
+/// slopes at the window's start and end, the loudest window of the 0.25 s before the drag,
+/// [`FLOOR_DB`]) — the glide's no-overshoot pin on the slopes the host sent.
+fn drag_overshoot(
+    proto: BandParams,
+    from: f32,
+    to: f32,
+    drag_s: f64,
+    sine_hz: f64,
+    fs: f64,
+    buffer: usize,
+) -> f64 {
+    let at_slope = |s: f32| BandParams {
+        slope: Slope::DbPerOct(s),
+        ..proto
+    };
+    let static_db = |s: f32| {
+        design(&at_slope(s), Design::Matched, fs)
+            .unwrap()
+            .magnitude_db(fs, sine_hz)
+    };
+    let (i0, i1) = (index_of(from), index_of(to));
+    let arrive = (i1 - i0).abs() / (DRAG_SLEW * proto.freq_hz / 100.0);
+    // The drag starts on a buffer boundary (44.1 kHz is no multiple of a buffer).
+    let pre = (fs as usize).div_ceil(buffer) * buffer;
+    let drag = (drag_s * fs) as usize;
+    let total = (pre + ((arrive.max(drag_s) + 0.3) * fs) as usize).div_ceil(BLOCK) * BLOCK;
+    let fade_in = (0.1 * fs) as usize;
+    let x: Vec<f32> = (0..total)
+        .map(|n| {
+            let w = if n < fade_in {
+                0.5 - 0.5 * (std::f64::consts::PI * n as f64 / fade_in as f64).cos()
+            } else {
+                1.0
+            };
+            (AMP * w * (std::f64::consts::TAU * sine_hz * n as f64 / fs).sin()) as f32
+        })
+        .collect();
+    let mut eq = EqProcessor::new(fs, 1);
+    eq.set_band(0, Some(at_slope(from)));
+    eq.reset();
+    let (mut y, mut host) = (x, from);
+    let mut host_slope = Vec::with_capacity(total / CHUNK);
+    for (b, block) in y.chunks_mut(BLOCK).enumerate() {
+        let n = b * BLOCK;
+        if n >= pre && (n - pre).is_multiple_of(buffer) {
+            let t = ((n - pre) as f64 / drag as f64).min(1.0);
+            let s = if t >= 1.0 {
+                to
+            } else {
+                slope_at(i0 + (i1 - i0) * t)
+            };
+            eq.set_slope_drag(0, s != host && t < 1.0);
+            if s != host {
+                host = s;
+                eq.set_band(0, Some(at_slope(s)));
+            }
+        }
+        host_slope.extend([host; BLOCK / CHUNK]);
+        eq.process(&mut [block]);
+    }
+    assert_eq!(host, to, "the drag delivered its last value");
+    let rms_db = |a: usize, len: usize| {
+        let e: f64 = y[a..a + len].iter().map(|&v| f64::from(v).powi(2)).sum();
+        10.0 * (e / len as f64).log10() - 20.0 * (AMP / 2f64.sqrt()).log10()
+    };
+    let win = ((0.010 * sine_hz).ceil() * fs / sine_hz).round() as usize;
+    let before = (pre - (0.25 * fs) as usize..pre - win)
+        .step_by(win)
+        .map(|a| rms_db(a, win))
+        .fold(f64::NEG_INFINITY, f64::max);
+    (pre..total - win)
+        .step_by(win)
+        .map(|a| {
+            let (s0, s1) = (host_slope[a / CHUNK], host_slope[(a + win - 1) / CHUNK]);
+            rms_db(a, win) - static_db(s0).max(static_db(s1)).max(before).max(FLOOR_DB)
+        })
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// The drag gate (#40) at `fs`, a value per `buffer` samples: drags 96 ↔ lo (Bell 12) in 0.1 /
+/// 0.2 / 0.3 / 0.5 s at f0 30 / 100 / 200 / 1000 Hz, Q 1, both sines, every gated shape: no
+/// window more than [`EXCESS_DB`] over the static levels ([`drag_overshoot`]). Measured at the
+/// task's commit: worst +0.88 dB at each rate (Band Pass down, 100 Hz, 0.5 s); the crossfading
+/// rule before gave +19.7 dB (a Low Cut's stop band, 200 Hz, 0.2 s).
+fn drags(fs: f64, buffer: usize) {
+    let mut worst = (f64::NEG_INFINITY, String::new());
+    for (shape, gain, lo) in [
+        (Shape::LowCut, 0.0, 6.0f32),
+        (Shape::Notch, 0.0, 6.0),
+        (Shape::BandPass, 0.0, 6.0),
+        (Shape::Bell, 12.0, 12.0),
+        (Shape::LowShelf, 12.0, 6.0),
+    ] {
+        for (from, to) in [(96.0f32, lo), (lo, 96.0)] {
+            for f0 in [30.0, 100.0, 200.0, 1_000.0] {
+                for drag_s in [0.1, 0.2, 0.3, 0.5] {
+                    for sine in sines(f0, fs) {
+                        let proto = band(shape, from, f0, 1.0, gain);
+                        let o = drag_overshoot(proto, from, to, drag_s, sine, fs, buffer);
+                        if o > worst.0 {
+                            let place = format!(
+                                "{shape:?} {from} → {to} f0 {f0} in {drag_s} s, sine {sine:.1}"
+                            );
+                            worst = (o, place);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "drags @ {fs}, a value per {buffer}: worst overshoot {:+.2} dB ({})",
+        worst.0, worst.1
+    );
+    assert!(
+        worst.0 <= EXCESS_DB,
+        "drags @ {fs}, a value per {buffer}: {:+.2} dB at {}",
+        worst.0,
+        worst.1
+    );
+}
+
+#[test]
+fn drag_44k() {
+    drags(RATES[0], BLOCK);
+}
+
+#[test]
+fn drag_48k() {
+    drags(RATES[1], BLOCK);
+}
+
+#[test]
+fn drag_96k() {
+    drags(RATES[2], BLOCK);
+}
+
+// A host's buffers: a value per 512 samples, per 16 ms (768) and per 1024 at 48 kHz.
+#[test]
+fn drag_48k_host_buffers() {
+    for buffer in [512, 768, 1024] {
+        drags(RATES[1], buffer);
     }
 }
 

@@ -777,6 +777,16 @@ impl UndoGate {
                         }
                         self.owner = Some(owner);
                     }
+                    // The slope menu's current-row drag is the one drag that moves a Slope
+                    // today (the box's value drag does not yet, `param_display::edit`; once it
+                    // does it reports here too): the plug-in rate-limits it while live (#40).
+                    if matches!(owner, Owner::ParamDisplay | Owner::Menu) {
+                        for p in ids {
+                            if let ParamId::Band(band, BandParam::Slope) = *p {
+                                backend.slope_drag_began(band);
+                            }
+                        }
+                    }
                     self.open.extend(ids);
                     chunk.push(action.clone());
                 }
@@ -4341,6 +4351,50 @@ mod tests {
         // The owner's own batch writes it.
         gate.apply(Owner::Menu, &batch, &mut eq, &mock);
         assert_eq!(slope_sets(&mock), 1, "the drag's own batch");
+    }
+
+    /// #40: a gesture the box's value drag or the slope menu's current-row drag begins on a
+    /// Slope tells the backend a slope drag began, once, for that band; one from any other source
+    /// (a wheel notch, a pick, typed entry, the display, a knob) or on another field does not.
+    #[test]
+    fn only_a_drag_on_a_slope_reports_a_slope_drag() {
+        use crate::backend::EqSnapshot;
+        let (b0, b1) = (BandId::new(0).expect("id"), BandId::new(1).expect("id"));
+        let id = |b, p| ParamId::Band(b, p);
+        let mut snapshot = EqSnapshot::default();
+        snapshot.bands[0].used = true;
+        snapshot.bands[1].used = true;
+        for owner in [Owner::OneShot, Owner::Display, Owner::Panel, Owner::Bar] {
+            let mock = MockBackend::new(snapshot.clone());
+            let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+            let begin = [Action::BeginGesture(vec![id(b0, BandParam::Slope)])];
+            gate.apply(owner, &begin, &mut eq, &mock);
+            assert_eq!(mock.slope_drags(), [], "{owner:?}");
+        }
+        let mock = MockBackend::new(snapshot);
+        let (mut eq, mut gate) = (EqState::new(mock.read_all()), UndoGate::default());
+        let freq = [Action::BeginGesture(vec![id(b0, BandParam::Freq)])];
+        gate.apply(Owner::ParamDisplay, &freq, &mut eq, &mock);
+        let end = [Action::EndGesture(vec![id(b0, BandParam::Freq)])];
+        gate.apply(Owner::ParamDisplay, &end, &mut eq, &mock);
+        assert_eq!(mock.slope_drags(), [], "a frequency drag");
+        let slopes = vec![id(b0, BandParam::Slope), id(b1, BandParam::Slope)];
+        gate.apply(
+            Owner::ParamDisplay,
+            &[Action::BeginGesture(slopes.clone())],
+            &mut eq,
+            &mock,
+        );
+        assert_eq!(mock.slope_drags(), [b0, b1], "the box's drag");
+        gate.apply(
+            Owner::ParamDisplay,
+            &[Action::EndGesture(slopes)],
+            &mut eq,
+            &mock,
+        );
+        let row = [Action::BeginGesture(vec![id(b1, BandParam::Slope)])];
+        gate.apply(Owner::Menu, &row, &mut eq, &mock);
+        assert_eq!(mock.slope_drags(), [b0, b1, b1], "the menu's row drag");
     }
 }
 

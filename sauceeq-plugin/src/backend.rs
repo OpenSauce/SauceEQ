@@ -92,7 +92,7 @@
 //! on non-host edits.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -102,7 +102,8 @@ use nice_plug::params::InternalParamMut;
 use nice_plug::prelude::{BoolParam, FloatParam, IntParam, Param};
 use nice_plug_iced::IcedNiceContext;
 use sauceeq_dsp::band::{
-    BandParams, MAX_BANDS, SLOPE_STEP_TOLERANCE, Shape, Slope, slope_from_index, slope_index,
+    BandId, BandParams, MAX_BANDS, SLOPE_STEP_TOLERANCE, Shape, Slope, slope_from_index,
+    slope_index,
 };
 use sauceeq_dsp::units::q;
 use sauceeq_ui::backend::{
@@ -707,6 +708,8 @@ pub struct PluginBackend {
     /// The `SauceEqParams::solo` value this backend wrote and has not
     /// released (0 = none); cleared from `solo` on drop if still there.
     solo_written: AtomicU8,
+    /// The `SauceEqParams::slope_drags` bits this backend set (#40); cleared on drop.
+    drags_written: AtomicU32,
     /// The output meter's peak slots; `None` in tests: no audio, zeros.
     meter: Option<Arc<MeterPeaks>>,
 }
@@ -767,6 +770,9 @@ impl Drop for PluginBackend {
                 self.record_default(&state);
             }
         }
+        // A slope drag whose end never came (the editor closed mid-drag) is over.
+        let drags = self.drags_written.swap(0, Ordering::Relaxed);
+        self.params.slope_drags.fetch_and(!drags, Ordering::Relaxed);
         let written = self.solo_written.load(Ordering::Relaxed);
         if written != 0 {
             let _ =
@@ -803,6 +809,7 @@ impl PluginBackend {
             preset_seen: Mutex::new(preset_seen),
             ui_keys,
             solo_written: AtomicU8::new(0),
+            drags_written: AtomicU32::new(0),
             meter: None,
         }
     }
@@ -1112,6 +1119,11 @@ impl ParamBackend for PluginBackend {
     }
 
     fn end_edit(&self, p: ParamId) {
+        if let ParamId::Band(b, BandParam::Slope) = p {
+            let bit = !(1u32 << b.index());
+            self.params.slope_drags.fetch_and(bit, Ordering::Relaxed);
+            self.drags_written.fetch_and(bit, Ordering::Relaxed);
+        }
         let Some(slot) = host_slot(p) else { return };
         let setter = self.gui.param_setter();
         match host_param(&self.params, slot) {
@@ -1121,6 +1133,14 @@ impl ParamBackend for PluginBackend {
             None => return,
         }
         lock(&self.watch).end(slot);
+    }
+
+    /// Sets the band's bit in `SauceEqParams::slope_drags` (relaxed: the bit carries no other
+    /// data); the band's Slope `end_edit` or the backend's drop clears it.
+    fn slope_drag_began(&self, band: BandId) {
+        let bit = 1u32 << band.index();
+        self.params.slope_drags.fetch_or(bit, Ordering::Relaxed);
+        self.drags_written.fetch_or(bit, Ordering::Relaxed);
     }
 
     fn window_state(&self) -> WindowState {
@@ -2112,6 +2132,38 @@ mod tests {
         );
         drop(third);
         assert_eq!(params.solo.load(Ordering::Relaxed), 0);
+    }
+
+    // #40: a slope drag's begin sets the band's bit in `slope_drags`, the band's Slope end clears
+    // it (another band's, or another field's end, does not), and an editor closed mid-drag
+    // clears the bits it set and leaves another editor's.
+    #[test]
+    fn a_slope_drag_is_live_from_its_begin_to_its_end_or_the_close() {
+        let params = Arc::new(SauceEqParams::default());
+        let drags = || params.slope_drags.load(Ordering::Relaxed);
+        let slope = |i| ParamId::Band(b(i), BandParam::Slope);
+        let (first, rec) = open(&params);
+        first.begin_edit(slope(3));
+        first.slope_drag_began(b(3));
+        assert_eq!(drags(), 1 << 3);
+        first.end_edit(ParamId::Band(b(3), BandParam::Freq));
+        first.end_edit(slope(4));
+        assert_eq!(drags(), 1 << 3, "another field's or band's end");
+        first.end_edit(slope(3));
+        assert_eq!(drags(), 0, "the drag's end");
+        assert_eq!(
+            lock(&rec.calls).len(),
+            4,
+            "the begin and three ends: no call of its own"
+        );
+        let (second, _) = open(&params);
+        first.slope_drag_began(b(0));
+        second.slope_drag_began(b(23));
+        assert_eq!(drags(), 1 | 1 << 23);
+        drop(first);
+        assert_eq!(drags(), 1 << 23, "the closed editor's drag only");
+        drop(second);
+        assert_eq!(drags(), 0);
     }
 
     // The preset save worker's name handle (the save off the UI thread) keeps only the instance's params:

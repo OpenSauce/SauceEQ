@@ -5,6 +5,8 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use sauceeq_dsp::band::BandId;
+
 use super::{
     AbSlots, DisplaySwitches, EqSnapshot, ParamBackend, ParamId, ParamValue, PendingSwitch,
     PresetNamePort, SetOutcome,
@@ -64,6 +66,8 @@ struct Inner {
     /// Every [`ParamBackend::choose_step`] asked, in order, taken or refused (not a
     /// [`Call`]: a step is no host call).
     steps: Vec<Scaling>,
+    /// Every [`ParamBackend::slope_drag_began`], in order (not a [`Call`]: no host call).
+    slope_drags: Vec<BandId>,
 }
 
 /// Recording backend. Cloning shares the same state (`Arc<Mutex<_>>`), so a
@@ -126,6 +130,7 @@ impl MockBackend {
                 output_channels: 2,
                 gain_q: false,
                 steps: Vec::new(),
+                slope_drags: Vec::new(),
             })),
         }
     }
@@ -188,6 +193,11 @@ impl MockBackend {
     /// The recorded calls, in order.
     pub fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
+    }
+
+    /// Every [`ParamBackend::slope_drag_began`] so far, in order.
+    pub fn slope_drags(&self) -> Vec<BandId> {
+        self.lock().slope_drags.clone()
     }
 
     /// Every [`ParamBackend::choose_step`] asked so far, in order, taken or refused.
@@ -324,6 +334,10 @@ impl ParamBackend for MockBackend {
         let mut inner = self.lock();
         inner.calls.push(Call::End(p));
         inner.open.retain(|&o| o != p);
+    }
+
+    fn slope_drag_began(&self, band: BandId) {
+        self.lock().slope_drags.push(band);
     }
 
     fn window_state(&self) -> WindowState {

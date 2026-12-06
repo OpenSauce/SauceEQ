@@ -385,12 +385,76 @@ fn reset_and_rate_change_snap_the_solo_mix() {
 fn slope_index_is_linear_between_the_nodes() {
     for (i, s) in SLOPE_NODES.iter().enumerate() {
         assert_eq!(slope_index(Slope::DbPerOct(*s as f32)), i as f64);
-        assert_eq!(slope_at(i as f64), Slope::DbPerOct(*s as f32));
+        assert_eq!(slope_from_index(i as f64), Slope::DbPerOct(*s as f32));
     }
     assert!((slope_index(Slope::DbPerOct(7.75)) - 1.291_666_666).abs() < 1e-6);
     assert!((slope_index(Slope::DbPerOct(60.0)) - 7.5).abs() < 1e-12);
-    assert_eq!(slope_at(8.5), Slope::DbPerOct(84.0));
+    assert_eq!(slope_from_index(8.5), Slope::DbPerOct(84.0));
     assert_eq!(slope_index(Slope::Brickwall), 10.0);
+}
+
+// #41: the processor's map is the band's, and it returns the same bits the processor's own map
+// returned (frozen below as it read at b1097c5) on every value the processor passes it: each
+// dB/oct slope 0 … 96 (`BandParams::clamp`'s range; every 1009th f32 and ±8 ulps around each
+// node), Brickwall, and each glide index 0 … 9 (steps of 1e-5 and ±8 ulps around each whole
+// index). So the frozen reference (`reference.rs`) pins the same logic as before.
+#[test]
+fn the_slope_map_is_the_bands_bit_for_bit() {
+    const NODES: [f64; 10] = [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 48.0, 72.0, 96.0];
+    fn old_index(slope: Slope) -> f64 {
+        let Slope::DbPerOct(s) = slope else {
+            return 10.0;
+        };
+        let s = f64::from(s);
+        let mut index = 0.0;
+        for (i, w) in NODES.windows(2).enumerate() {
+            if let &[lo, hi] = w
+                && s > lo
+            {
+                index = i as f64 + ((s - lo) / (hi - lo)).min(1.0);
+            }
+        }
+        index
+    }
+    fn old_at(index: f64) -> Slope {
+        let index = index.clamp(0.0, 9.0);
+        let i = (index.floor() as usize).min(8);
+        let (lo, hi) = match (NODES.get(i), NODES.get(i + 1)) {
+            (Some(&lo), Some(&hi)) => (lo, hi),
+            _ => (96.0, 96.0),
+        };
+        Slope::DbPerOct((lo + (index - i as f64) * (hi - lo)) as f32)
+    }
+    assert_eq!(SLOPE_NODES, NODES);
+    let top = 96.0f32.to_bits();
+    let mut slopes: Vec<f32> = (0..=top).step_by(1009).map(f32::from_bits).collect();
+    for node in NODES {
+        let bits = (node as f32).to_bits();
+        let near = bits.saturating_sub(8)..=(bits + 8).min(top);
+        slopes.extend(near.map(f32::from_bits));
+    }
+    slopes.push(96.0);
+    assert!(slopes.len() > 1_000_000);
+    for s in slopes {
+        let (new, old) = (
+            slope_index(Slope::DbPerOct(s)),
+            old_index(Slope::DbPerOct(s)),
+        );
+        assert_eq!(new.to_bits(), old.to_bits(), "slope_index({s})");
+    }
+    assert_eq!(slope_index(Slope::Brickwall), old_index(Slope::Brickwall));
+    let mut indices: Vec<f64> = (0..=900_000).map(|k| f64::from(k) * 1e-5).collect();
+    for i in 0..=9u32 {
+        let bits = f64::from(i).to_bits();
+        let near = bits.saturating_sub(8)..=bits + 8;
+        indices.extend(near.map(f64::from_bits).filter(|v| (0.0..=9.0).contains(v)));
+    }
+    for i in indices {
+        let (Slope::DbPerOct(new), Slope::DbPerOct(old)) = (slope_from_index(i), old_at(i)) else {
+            panic!("index {i}: a brickwall");
+        };
+        assert_eq!(new.to_bits(), old.to_bits(), "slope_from_index({i})");
+    }
 }
 
 // A menu pick 6 → 96 on a 30 Hz Low Cut sweeps on the smoother with no crossfade: k =
@@ -486,7 +550,7 @@ fn a_bell_crossfades_a_jump_either_way_and_glides_a_ramp() {
     let blocks = 48_000 / 64;
     for k in 1..=blocks {
         let i = 1.0 + 8.0 * k as f64 / blocks as f64;
-        let Slope::DbPerOct(s) = slope_at(i) else {
+        let Slope::DbPerOct(s) = slope_from_index(i) else {
             panic!("index {i}");
         };
         p.set_band(0, Some(b(Bell, 100.0, 12.0, 1.0, s)));
@@ -700,6 +764,157 @@ fn births_move_the_section_that_was_there_up_one() {
                 change(structure(&lo3), structure(&hi3), &hi3).1,
                 "bw ≥ 2 fades"
             );
+        }
+    }
+}
+
+// ---- fast slope drags (#40) ----
+
+/// A host drag of band 0's Low Cut slope 96 → 6 dB/oct over `secs`, one value per host buffer
+/// of `buffer` samples, as a host delivers a GUI drag: when `live`, the drag bit is set with
+/// each value but the last, which lands one buffer after the release (the bit already clear).
+/// Returns the processor, whether any fade ran, and the seconds from the drag's start until
+/// the slope reached 6 dB/oct (smoother snapped, no fade), to the buffer.
+fn drag_low_cut(f0: f64, secs: f64, live: bool, buffer: usize) -> (EqProcessor, bool, f64) {
+    let mut p = eq(&[b(LowCut, f0, 0.0, 1.0, 96.0)]);
+    mono(&mut p, &mut noise(256, 3), CHUNK);
+    let values = (secs * FS / buffer as f64).ceil() as usize;
+    let (mut faded, mut settled) = (false, None);
+    for k in 1..=values + 8 * 48_000 / buffer {
+        if k <= values {
+            let index = 9.0 - 8.0 * k as f64 / values as f64;
+            let Slope::DbPerOct(s) = slope_from_index(index) else {
+                panic!("value {k}");
+            };
+            p.set_slope_drag(0, live && k < values);
+            p.set_band(0, Some(b(LowCut, f0, 0.0, 1.0, s)));
+            faded |= p.bands[0].fade_left > 0;
+        }
+        mono(&mut p, &mut noise(buffer, k as u32), buffer);
+        faded |= p.bands[0].fade_left > 0;
+        let band = &p.bands[0];
+        if k >= values && !band.smoother.moving() && band.fade_left == 0 {
+            settled = Some((k * buffer) as f64 / FS);
+            break;
+        }
+    }
+    let settled = settled.unwrap_or_else(|| panic!("the drag settles within 8 s"));
+    (p, faded, settled)
+}
+
+// A live drag never crossfades, and its slope arrives at most DRAG_SLEW·f0/100 index/s:
+// a full 0.1 s drag 96 → 6 (8 index) settles 8 / (0.08·f0) s after it starts plus the
+// one-pole's last 0.05 index (≈ 32 ms): 3.33 + 0.03 s at 30 Hz, 1.0 + 0.03 s at 100 Hz —
+// with a value per 64 samples, per 512, per 16 ms (768) and per 1024, the last one landing
+// after the release. The same host values with no drag live (automation) keep the
+// crossfades of JUMP_INDEX.
+#[test]
+fn a_live_slope_drag_is_rate_limited_and_never_crossfades() {
+    for buffer in [64, 512, 768, 1024] {
+        for (f0, lo, hi) in [(30.0, 3.30, 3.40), (100.0, 0.98, 1.06)] {
+            let at = format!("{f0} Hz, a value per {buffer}");
+            let (p, faded, settled) = drag_low_cut(f0, 0.1, true, buffer);
+            assert!(!faded, "{at}: a live drag crossfaded");
+            assert!(
+                (lo..=hi).contains(&settled),
+                "{at}: settled after {settled:.3} s"
+            );
+            let band = &p.bands[0];
+            let verbatim = filter::design(&b(LowCut, f0, 0.0, 1.0, 6.0), DESIGN, FS).unwrap();
+            assert_eq!(band.active.sections, verbatim);
+            assert!(!band.slewing);
+            let (_, faded, settled) = drag_low_cut(f0, 0.1, false, buffer);
+            assert!(faded, "{at}: automation lost its crossfade");
+            assert!(
+                settled < 0.2,
+                "{at}: automation settled after {settled:.3} s"
+            );
+        }
+    }
+}
+
+// Inside a live drag every value slews, however far it moves (a host hands one per buffer);
+// after the release a late value still slews until the slope has arrived (the latch); then a
+// slope change (a pick, a typed value, automation) takes the JUMP_INDEX path again.
+#[test]
+fn a_drag_slews_every_value_until_it_arrives_then_a_pick_jumps() {
+    let mut p = eq(&[b(LowCut, 30.0, 0.0, 1.0, 96.0)]);
+    mono(&mut p, &mut noise(256, 3), CHUNK);
+    p.set_slope_drag(0, true);
+    p.set_band(0, Some(b(LowCut, 30.0, 0.0, 1.0, 24.0)));
+    assert_eq!(p.bands[0].fade_left, 0, "a far value from a still slope");
+    assert!(p.bands[0].slewing);
+    p.set_slope_drag(0, false);
+    for k in 0..100 {
+        mono(&mut p, &mut noise(64, k), 64);
+    }
+    let band = &p.bands[0];
+    assert!(band.slewing && band.fade_left == 0 && band.smoother.cur[3] > 8.5);
+    p.set_band(0, Some(b(LowCut, 30.0, 0.0, 1.0, 12.0)));
+    assert_eq!(p.bands[0].fade_left, 0, "a late value after the release");
+    assert!(p.bands[0].slewing);
+    for k in 0..4000 {
+        if !p.bands[0].smoother.moving() {
+            break;
+        }
+        mono(&mut p, &mut noise(64, k), 64);
+    }
+    assert!(
+        !p.bands[0].smoother.moving() && !p.bands[0].slewing,
+        "arrived"
+    );
+    p.set_band(0, Some(b(LowCut, 30.0, 0.0, 1.0, 6.0)));
+    assert_eq!(p.bands[0].fade_left, 480, "a pick after the arrival");
+}
+
+// While a slope glides (a live drag, its rate-limited tail, a pick up) the index the smoother
+// hands `slope_from_index` stays within 0 … 9 at every chunk, unclamped, so the heard slope is
+// always a dB/oct slope (the band map turns 9.5 and up into Brickwall).
+#[test]
+fn a_gliding_slope_index_stays_within_0_to_9() {
+    for (shape, db, lo) in [
+        (LowCut, 0.0, 0.0f32),
+        (Bell, 12.0, 12.0),
+        (BandPass, 0.0, 6.0),
+    ] {
+        for (from, to, live) in [(lo, 96.0, true), (96.0, lo, true), (lo, 96.0, false)] {
+            let mut p = eq(&[b(shape, 30.0, db, 1.0, from)]);
+            mono(&mut p, &mut noise(256, 3), CHUNK);
+            let blocks = 75;
+            for k in 1..=blocks + 12_000 {
+                if k <= blocks {
+                    let (i0, i1) = (
+                        slope_index(Slope::DbPerOct(from)),
+                        slope_index(Slope::DbPerOct(to)),
+                    );
+                    let at = if live { k as f64 / blocks as f64 } else { 1.0 };
+                    p.set_slope_drag(0, live);
+                    p.set_band(
+                        0,
+                        Some(b(shape, 30.0, db, 1.0, 0.0)).map(|mut v| {
+                            v.slope = slope_from_index(i0 + (i1 - i0) * at);
+                            v
+                        }),
+                    );
+                } else if k == blocks + 1 {
+                    p.set_slope_drag(0, false);
+                }
+                mono(&mut p, &mut noise(16, k as u32), 16);
+                let band = &p.bands[0];
+                let s = band.smoother.cur[3];
+                assert!(
+                    (0.0..=9.0).contains(&s),
+                    "{shape:?} {from} → {to}: index {s}"
+                );
+                let target = band.glide.unwrap();
+                assert!(matches!(
+                    band.smoother.params(&target).slope,
+                    Slope::DbPerOct(_)
+                ));
+                if !band.smoother.moving() && band.fade_left == 0 {
+                    break;
+                }
+            }
         }
     }
 }

@@ -22,6 +22,9 @@
 //!   where the sections themselves change (the ladders' end, a Notch / Band
 //!   Pass birth with bw ≥ 2, a Bell's regrouped ζ = 1 crossing) the glide
 //!   crossfades from the last design to the new one and goes on gliding;
+//! - a slope jump towards a gentler slope ([`JUMP_INDEX`]) crossfades instead, except while a
+//!   slope drag is live ([`EqProcessor::set_slope_drag`]): then the slope glides no faster than
+//!   [`DRAG_SLEW`]` · f0 / 100` index/s and never crossfades (#40);
 //! - topology changes (shape, used, enabled, supported, Brickwall ↔ a slope)
 //!   crossfade the band's old output to the new one, linear and equal-gain
 //!   (the two paths are correlated; equal-power would add +3 dB mid-fade). A
@@ -64,7 +67,12 @@ mod timing;
 
 pub use solo::solo_listen_band;
 
-use crate::band::{BandParams, MAX_BANDS, Shape, Slope};
+// The slope map is the band's (#41): `slope_index` gives a brickwall cut 10 (it never glides:
+// Brickwall ↔ a slope crossfades); `slope_from_index` only ever sees a glide's index, 0 … 9
+// (both ends a dB/oct slope; a brickwall's index is snapped, `retarget`).
+use crate::band::{
+    BandParams, MAX_BANDS, SLOPE_INDEX_DB, Shape, Slope, slope_from_index, slope_index,
+};
 use crate::filter::{self, Biquad, Cache, Design, MAX_SECTIONS, Sections, Unsupported};
 use std::ops::Range;
 
@@ -90,8 +98,9 @@ const SNAP: [f64; 4] = [1e-4, 1e-3, 1e-4, 1e-2];
 
 /// The slope at each whole host index 0…9 in dB/oct (the fixed list without
 /// Brickwall); between two the slope is linear in the index (20-FRACSLOPE
-/// note §4.1). The slope glides in this index.
-pub const SLOPE_NODES: [f64; 10] = [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 48.0, 72.0, 96.0];
+/// note §4.1). The slope glides in this index: the band's own map
+/// ([`slope_index`], [`slope_from_index`]), so the processor and the host index agree.
+pub const SLOPE_NODES: [f64; 10] = SLOPE_INDEX_DB;
 
 /// The smallest slope jump towards a gentler slope (either way on a Bell; in index) that
 /// crossfades instead of gliding (`Band::jumps`). Measured on picks from 96 dB/oct at 48 kHz, Q 1, the
@@ -99,8 +108,15 @@ pub const SLOPE_NODES: [f64; 10] = [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 48.0
 /// Pass) at 100 Hz, 1.34 / 2.07 dB at 30 Hz; 1 index (96 → 72) 1.39 / 2.23 dB at 100 Hz.
 pub const JUMP_INDEX: f64 = 0.5;
 
-/// The index a brickwall cut sits at (it never glides: Brickwall ↔ a slope crossfades).
-const BRICKWALL_INDEX: f64 = 10.0;
+/// While a slope drag is live ([`EqProcessor::set_slope_drag`]) the heard slope moves at most
+/// `DRAG_SLEW · f0 / 100 Hz` index per second, either way, and never crossfades (#40).
+/// A fast fall of a steep filter's slope lets out what its sections hold; measured with drags
+/// 96 ↔ 6 (Bell 12) in 0.1 – 0.5 s at f0 30 / 100 / 200 / 1000 Hz, Q 1, the worst window over
+/// the static levels at the host's slopes: 8 → +0.88 dB (Band Pass down, 100 Hz) at 44.1 / 48 /
+/// 96 kHz, 12 → +1.27, 16 → +1.69 (the crossfade the drag replaced: +19.7 dB, a Low Cut's stop
+/// band at 200 Hz). The cost: a full drag settles 8 / (0.08·f0) s after it starts, 3.3 s at
+/// 30 Hz, 1 s at 100 Hz.
+pub const DRAG_SLEW: f64 = 8.0;
 
 /// State magnitudes below this are zeroed after each block (ARCHITECTURE §4).
 const DENORMAL_FLOOR: f64 = 1e-20;
@@ -109,7 +125,7 @@ const DENORMAL_FLOOR: f64 = 1e-20;
 const _: () = assert!(CHUNK == 16 && SMOOTH_TAU_S > 0.0199 && SMOOTH_TAU_S < 0.0201);
 const _: () = assert!(FADE_S > 0.0099 && FADE_S < 0.0101 && DENORMAL_FLOOR == 1e-20);
 const _: () = assert!(SNAP[0] == 1e-4 && SNAP[1] == 1e-3 && SNAP[2] == 1e-4 && SNAP[3] == 1e-2);
-const _: () = assert!(JUMP_INDEX == 0.5);
+const _: () = assert!(JUMP_INDEX == 0.5 && DRAG_SLEW == 8.0);
 const _: () = assert!(SLOPE_NODES[1] == 6.0 && SLOPE_NODES[6] == 36.0 && SLOPE_NODES[9] == 96.0);
 
 /// The design every band runs.
@@ -161,35 +177,6 @@ enum Structure {
     /// between 12 → 18, 36 → 42, 60 → 66 or 84 → 90 (or on the lower step) whose merged
     /// root pair still has ζ > 1 (`between::bell`).
     Graded { step: u32, pre: bool },
-}
-
-/// The slope index of `slope` ([`SLOPE_NODES`], linear between; Brickwall
-/// [`BRICKWALL_INDEX`]); exact at every node.
-fn slope_index(slope: Slope) -> f64 {
-    let Slope::DbPerOct(s) = slope else {
-        return BRICKWALL_INDEX;
-    };
-    let s = f64::from(s);
-    let mut index = 0.0;
-    for (i, w) in SLOPE_NODES.windows(2).enumerate() {
-        if let &[lo, hi] = w
-            && s > lo
-        {
-            index = i as f64 + ((s - lo) / (hi - lo)).min(1.0);
-        }
-    }
-    index
-}
-
-/// The slope at index `index` (clamped to 0…9): the inverse of [`slope_index`].
-fn slope_at(index: f64) -> Slope {
-    let index = index.clamp(0.0, 9.0);
-    let i = (index.floor() as usize).min(8);
-    let (lo, hi) = match (SLOPE_NODES.get(i), SLOPE_NODES.get(i + 1)) {
-        (Some(&lo), Some(&hi)) => (lo, hi),
-        _ => (96.0, 96.0),
-    };
-    Slope::DbPerOct((lo + (index - i as f64) * (hi - lo)) as f32)
 }
 
 /// The slope's 6 dB/oct bracket (`Structure::Graded`'s `step`) and the real order.
@@ -596,9 +583,16 @@ impl Smoother {
         self.cur = self.target;
     }
 
-    fn step(&mut self, k: f64) {
-        for ((c, t), snap) in self.cur.iter_mut().zip(self.target).zip(SNAP) {
+    /// One chunk of the one-pole; the slope moves at most `slew` index (`INFINITY`: no limit).
+    fn step(&mut self, k: f64, slew: f64) {
+        for (i, ((c, t), snap)) in self.cur.iter_mut().zip(self.target).zip(SNAP).enumerate() {
+            let was = *c;
             *c = t + (*c - t) * k;
+            if i == 3 && slew.is_finite() {
+                // `slew` ≥ 0 (a clamped f0, a guarded fs); `max` keeps `clamp`'s bounds ordered.
+                let slew = slew.max(0.0);
+                *c = was + (*c - was).clamp(-slew, slew);
+            }
             if (*c - t).abs() <= snap {
                 *c = t;
             }
@@ -617,7 +611,14 @@ impl Smoother {
             freq_hz: if f == tf { p.freq_hz } else { f.exp2() },
             gain_db: if g == tg { p.gain_db } else { g },
             q: if q == tq { p.q } else { q.exp() },
-            slope: if s == ts { p.slope } else { slope_at(s) },
+            slope: if s == ts {
+                p.slope
+            } else {
+                // A glide's index lies between two dB/oct slopes' (0 … 9; the one-pole and a
+                // drag's rate limit never leave the span from `cur` to `target`); the clamp keeps
+                // it off the band map's Brickwall (≥ 9.5) whatever happens (identity in range).
+                slope_from_index(s.clamp(0.0, 9.0))
+            },
             ..*p
         }
     }
@@ -646,6 +647,15 @@ struct Band {
     /// The glide reached a structure change while a fade ran: the active set
     /// keeps its last design and the change starts when the fade ends.
     held: bool,
+    /// A slope drag is live ([`EqProcessor::set_slope_drag`]).
+    drag_live: bool,
+    /// The slope follows a drag: rate-limited ([`DRAG_SLEW`]), never a jump crossfade, however
+    /// far apart its values arrive (a host hands one per buffer). Set by any slope change while
+    /// a drag is live; a latch, released only when the slope has reached its target with no
+    /// drag live, so the drag's last values, which reach the processor up to a buffer after the
+    /// release, still slew. A slope change after that (a pick, a typed value, automation) takes
+    /// the jump rule.
+    slewing: bool,
     /// The pure calls this band's designs repeat (`filter::design_cached`:
     /// the same results as `filter::design`).
     cache: Cache,
@@ -665,6 +675,8 @@ impl Band {
         fade_left: 0,
         restart: false,
         held: false,
+        drag_live: false,
+        slewing: false,
         cache: Cache::new(),
     };
 
@@ -674,7 +686,11 @@ impl Band {
     /// alone (`filter::unsupported`, equal to `design(target).err()`).
     fn set_target(&mut self, params: Option<BandParams>, fs: f64, fade_len: usize) {
         self.status = params.and_then(|p| filter::unsupported(&p));
+        let before = self.target.map(|p| p.slope);
         self.target = params;
+        if params.map(|p| p.slope) != before {
+            self.slewing |= self.drag_live;
+        }
         let same = !self.restart && glides(self.wanted(), self.active.topology) && !self.jumps();
         match (self.fade_left > 0, same) {
             (_, true) => self.retarget(fs, fade_len),
@@ -693,6 +709,7 @@ impl Band {
         self.fade_left = 0;
         self.restart = false;
         self.held = false;
+        self.slewing = false;
         self.active.topology = self.wanted();
         if let (Topology::On(..), Some(p)) = (self.active.topology, self.target) {
             self.active.sections =
@@ -712,13 +729,14 @@ impl Band {
     /// crossfading); a +12 dB Bell picked 12 → 96 swells over its gain (+4.1 dB at 100 Hz).
     /// Small and continuous moves, and a cut's or a shelf's move towards a steeper slope, glide.
     fn jumps(&self) -> bool {
-        matches!(
-            (self.active.topology, self.target),
-            (Topology::On(..), Some(p))
-                if slope_index(p.slope) <= self.smoother.cur[3] - JUMP_INDEX
-                    || (p.shape == Shape::Bell
-                        && slope_index(p.slope) >= self.smoother.cur[3] + JUMP_INDEX)
-        )
+        !self.slewing
+            && matches!(
+                (self.active.topology, self.target),
+                (Topology::On(..), Some(p))
+                    if slope_index(p.slope) <= self.smoother.cur[3] - JUMP_INDEX
+                        || (p.shape == Shape::Bell
+                            && slope_index(p.slope) >= self.smoother.cur[3] + JUMP_INDEX)
+            )
     }
 
     /// The topology `target` asks for.
@@ -847,9 +865,18 @@ impl Band {
         if let (Topology::On(..), Some(p), true) =
             (self.active.topology, self.glide, self.smoother.moving())
         {
-            self.smoother.step(k);
+            // A drag's slope: at most DRAG_SLEW·f0/100 index per second.
+            let slew = if self.slewing {
+                DRAG_SLEW * p.freq_hz / 100.0 * CHUNK as f64 / fs
+            } else {
+                f64::INFINITY
+            };
+            self.smoother.step(k, slew);
             let now = self.smoother.params(&p);
             self.follow(&now, fs, fade_len);
+        }
+        if self.slewing && !self.drag_live && self.smoother.cur[3] == self.smoother.target[3] {
+            self.slewing = false;
         }
     }
 
@@ -1072,6 +1099,22 @@ impl EqProcessor {
         }
     }
 
+    /// Whether a slope drag on band `i` is live (the plug-in: from the drag's first move to
+    /// its release). While it is, the band's slope follows each new value, however far apart
+    /// they arrive, at most [`DRAG_SLEW`]` · f0 / 100` index per second and never crossfades,
+    /// and keeps doing so after the release, for late values too, until it reaches the last
+    /// value. A slope change after that (picks, typed values, automation) keeps the glide or
+    /// crossfade of [`JUMP_INDEX`]. Call at block start, before the block's `set_band` calls.
+    /// Allocation-free.
+    pub fn set_slope_drag(&mut self, i: usize, live: bool) {
+        if let Some(b) = self.bands.get_mut(i) {
+            b.drag_live = live;
+        }
+        if self.solo.slot == Some(i) {
+            self.solo.path.drag_live = live;
+        }
+    }
+
     /// Solos slot `slot` (`None` = no solo). Call at block
     /// start, after the block's `set_band` calls. The request is kept and is
     /// heard while the slot is in range and used and its listen band
@@ -1112,7 +1155,9 @@ impl EqProcessor {
             return;
         };
         let (fs, fade_len) = (self.fs, self.fade_len);
+        let live = self.bands.get(slot).is_some_and(|b| b.drag_live);
         let path = &mut self.solo.path;
+        path.drag_live = live;
         if self.solo.w == 0 {
             path.target = Some(listen);
             path.status = None;

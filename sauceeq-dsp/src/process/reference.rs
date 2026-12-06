@@ -34,6 +34,12 @@
 //! `tdf2_state`, `split`, `record`) are used from `super`, as the designs are: the process
 //! tests pin them on their own.
 //!
+//! **The slope map is the band's since #41** (not a re-freeze): the live processor's own
+//! `slope_index` / `slope_at` gave way to `band::slope_index` / `band::slope_from_index`, which
+//! return the same bits on every value the processor passes them
+//! (`the_slope_map_is_the_bands_bit_for_bit`, process tests); the import above reads
+//! `slope_from_index as slope_at`, the copy below is unchanged.
+//!
 //! Pins the processor's logic: delete or re-freeze in any task that changes the processor's
 //! logic on purpose (not its designs).
 // Not every item of the verbatim copy is called by the tests.
@@ -81,8 +87,8 @@
 
 use super::solo_listen_band;
 use super::{
-    Change, HIST, History, JUMP_INDEX, Structure, change, record, slope_at, slope_index, split,
-    structure, tdf2_state,
+    Change, HIST, History, JUMP_INDEX, Structure, change, record, slope_from_index as slope_at,
+    slope_index, split, structure, tdf2_state,
 };
 
 use crate::band::{BandParams, MAX_BANDS, Shape, Slope};

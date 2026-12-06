@@ -22,7 +22,7 @@
 //! names are built per slot because the derive only prefixes the *group*.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32};
 use std::sync::{Arc, Mutex};
 
 use nice_plug::prelude::*;
@@ -39,6 +39,9 @@ use sauceeq_ui::backend::params::{GAIN_SCALE_MAX, GAIN_SCALE_MIN};
 pub(crate) const OUTPUT_GAIN_MIN_DB: f32 = util::MINUS_INFINITY_DB;
 /// Output gain upper bound (−∞ … +36 dB).
 pub(crate) const OUTPUT_GAIN_MAX_DB: f32 = 36.0;
+
+// `SauceEqParams::slope_drags` holds a bit per band slot.
+const _: () = assert!(MAX_BANDS <= 32);
 
 /// Stable id of [`SauceEqParams::gain_scale`] (the `#[id]` attribute takes a
 /// literal; `id_list_is_exact_unique_and_stable` ties the two).
@@ -127,6 +130,14 @@ pub struct SauceEqParams {
     /// on. Written by the editor (`crate::backend`), read once per block by
     /// the audio thread.
     pub solo: AtomicU8,
+
+    /// The bands with a slope drag live, bit `i` for band slot `i` (#40): set by the editor
+    /// when a drag gesture begins on a band's Slope, cleared at that gesture's end and when the
+    /// editor closes (`crate::backend`); read once per block by the audio thread, which hands
+    /// it to the processor (`EqProcessor::set_slope_drag`). Neither a host parameter nor saved.
+    /// Two editors on one band share its bit: either one's end clears it for both (an early
+    /// end, never a stuck bit).
+    pub slope_drags: AtomicU32,
 
     /// The A/B pair: the
     /// live slot's letter and the other slot's content, with the record of a switch whose host
@@ -418,6 +429,7 @@ impl Default for SauceEqParams {
             ui_state: Mutex::new(BTreeMap::new()),
             preset_name: Mutex::new(None),
             solo: AtomicU8::new(0),
+            slope_drags: AtomicU32::new(0),
             ab: Mutex::new(AbKept::default()),
             gain_q: AtomicBool::new(false),
         }

@@ -145,6 +145,9 @@ pub struct SauceEq {
     /// re-evaluates it when the band changes, so sending only changes is
     /// enough.
     sent_solo: u8,
+    /// Last `SauceEqParams::slope_drags` handed to `processor.set_slope_drag` (0 = none live,
+    /// as a new processor).
+    sent_drags: u32,
     /// Bypass crossfade position: the processed path's weight × `fade_len`
     /// for the next sample, from 0 (dry) to `fade_len` (processed).
     wet: u32,
@@ -218,6 +221,7 @@ impl SauceEq {
             processor: EqProcessor::new(f64::from(DEFAULT_SAMPLE_RATE), MAX_CHANNELS),
             sent: [None; MAX_BANDS],
             sent_solo: 0,
+            sent_drags: 0,
             wet: ramp_len(BYPASS_FADE_S, DEFAULT_SAMPLE_RATE),
             fade_len: ramp_len(BYPASS_FADE_S, DEFAULT_SAMPLE_RATE),
             output,
@@ -610,6 +614,16 @@ impl SauceEq {
     /// processor glides and fades (no second smoother). Allocation-free
     /// (atomic loads, a multiply per band and `set_band`).
     fn sync_bands(&mut self) {
+        // The slope drags live (#40) first: a drag's values then glide rate-limited.
+        let drags = self.params.slope_drags.load(Ordering::Relaxed);
+        if drags != self.sent_drags {
+            for i in 0..MAX_BANDS {
+                if (drags ^ self.sent_drags) >> i & 1 == 1 {
+                    self.processor.set_slope_drag(i, drags >> i & 1 == 1);
+                }
+            }
+            self.sent_drags = drags;
+        }
         let scale = f64::from(self.params.gain_scale.value());
         // The range cannot produce a non-finite value; 100 % if it ever did.
         let scale = if scale.is_finite() { scale } else { 1.0 };
@@ -867,6 +881,7 @@ impl Plugin for SauceEq {
         self.meter.set_channels(channels.min(MAX_CHANNELS));
         self.sent = [None; MAX_BANDS];
         self.sent_solo = 0;
+        self.sent_drags = 0;
         self.fade_len = ramp_len(BYPASS_FADE_S, sample_rate);
         self.wet = if self.params.bypass.value() {
             0
@@ -1000,6 +1015,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
+    use nice_plug::params::InternalParamMut;
     use nice_plug::plugin::ParamValue;
     use sauceeq_dsp::band::Shape;
 
@@ -1269,6 +1285,82 @@ mod tests {
         };
         plugin.reset();
         plugin
+    }
+
+    /// The level (dB re the input, a 20 Hz sine at 0.5) in the 0.1 s from 0.4 s after the start
+    /// of a 0.1 s host move of band 0's Slope index 9 → 1 (96 → 6 dB/oct) on a 30 Hz Low Cut at
+    /// 48 kHz, through `process`'s order in host buffers of `buffer` samples, one value per
+    /// buffer as a host delivers a GUI drag: with `drag` the editor's slope-drag bit is set with
+    /// each value but the last, which lands one buffer after the release (the bit already
+    /// clear); without it, never (automation).
+    fn level_after_a_slope_move(drag: bool, buffer: usize) -> f64 {
+        let mut plugin = with_params(|p| {
+            let band = &mut p.bands[0];
+            band.used = BoolParam::new("u", true);
+            // Shape 2 is the Low Cut (`sync_bands_sends_scaled_gain_bands_only`).
+            band.shape = IntParam::new("s", 2, band.shape.range());
+            // The Frequency's plain value is log2 Hz.
+            band.freq = FloatParam::new("f", 30f32.log2(), band.freq.range());
+            band.slope = FloatParam::new("sl", 9.0, band.slope.range());
+        });
+        plugin.reset();
+        let band = plugin.params.band(0);
+        assert_eq!((band.shape, band.freq_hz), (Shape::LowCut, 30.0));
+        let values = 4_800usize.div_ceil(buffer);
+        let window = 19_200 + buffer..24_000 + buffer;
+        let mut tail = Vec::new();
+        for k in 0..30_000usize.div_ceil(buffer) {
+            if (1..=values).contains(&k) {
+                let index = 9.0 - 8.0 * k as f32 / values as f32;
+                let live = drag && k < values;
+                plugin
+                    .params
+                    .slope_drags
+                    .store(u32::from(live), Ordering::Relaxed);
+                // SAFETY: the pointer is into `plugin.params`, alive; nothing else holds it.
+                unsafe {
+                    plugin.params.bands[0]
+                        .slope
+                        ._internal_set_plain_value(index)
+                };
+            }
+            let sine = |n: usize| {
+                let t = (k * buffer + n) as f64 / 48_000.0;
+                (0.5 * (std::f64::consts::TAU * 20.0 * t).sin()) as f32
+            };
+            let mut left: Vec<f32> = (0..buffer).map(sine).collect();
+            let mut right = left.clone();
+            plugin.sync_bands();
+            plugin.sync_solo();
+            plugin.run(&mut [&mut left[..], &mut right[..]], false, false, false);
+            for (n, v) in left.into_iter().enumerate() {
+                if window.contains(&(k * buffer + n)) {
+                    tail.push(v);
+                }
+            }
+        }
+        let rms =
+            (tail.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / tail.len() as f64).sqrt();
+        20.0 * (rms / (0.5 / 2f64.sqrt())).log10()
+    }
+
+    // #40 through the plug-in: with the editor's slope-drag bit set, the processor rate-limits the
+    // slope (8 index/s per 100 Hz: at 30 Hz 2.4 index/s), so 0.4 – 0.5 s after the move starts
+    // the Low Cut is still near 70 dB/oct and a 20 Hz sine stays far down; the same values as
+    // automation have arrived at 6 dB/oct, where 20 Hz is about 5 dB down. One value per 64
+    // samples, per 512, per 16 ms (768) and per 1024, the last landing after the release.
+    #[test]
+    fn a_slope_drag_through_the_plugin_is_rate_limited_and_automation_is_not() {
+        for buffer in [64, 512, 768, 1024] {
+            let dragged = level_after_a_slope_move(true, buffer);
+            let automated = level_after_a_slope_move(false, buffer);
+            eprintln!("a value per {buffer}: dragged {dragged:.1} dB, automated {automated:.1} dB");
+            assert!(dragged < -35.0, "per {buffer}, dragged: {dragged:.1} dB");
+            assert!(
+                automated > -10.0,
+                "per {buffer}, automated: {automated:.1} dB"
+            );
+        }
     }
 
     /// One host block of `len` samples of silence in `process`'s order:
