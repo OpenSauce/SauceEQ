@@ -2955,7 +2955,7 @@ impl SauceApp {
             E::DragEnd => return,
             E::Over(b) | E::Bypass(b) | E::Delete(b) | E::SoloPress(b) => b,
             E::Drag { band, .. } | E::Wheel { band, .. } | E::Entry { band, .. } => band,
-            E::Menu { band, .. } | E::SlopeMenu { band, .. } => band,
+            E::Menu { band, .. } | E::SlopeMenu { band, .. } | E::Picker { band, .. } => band,
         };
         if !self.state.is_used(band) {
             return self.close_box_edit();
@@ -3014,6 +3014,22 @@ impl SauceApp {
                     param_display::slope_menu_anchor(regions, shown.as_ref(), size, band, at);
                 if let Some(anchor) = anchor {
                     self.menus.open_from_box(&self.state, band, anchor);
+                }
+                return;
+            }
+            // A click on the box's shape button opens its shape picker above or below the box
+            // (`param_display::picker`), a menu of the menus' layer: one menu at a time, a solo
+            // still held ends first, as for ⇕; opening it changes nothing. A cell is
+            // `Message::Menu` (`menus::choose`: one gesture, one undo state). The box as the
+            // layer placed it, in the canvas's size.
+            E::Picker { size, .. } => {
+                self.set_solo(None);
+                self.range_menu.close();
+                self.context.close();
+                let shown = self.param_display();
+                let from = param_display::picker_from(self.regions, shown.as_ref(), size, band);
+                if let Some(from) = from {
+                    self.menus.open_picker(&self.state, band, from);
                 }
                 return;
             }

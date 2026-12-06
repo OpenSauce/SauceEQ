@@ -77,6 +77,7 @@ use crate::graph::interaction::Action;
 use crate::model::EqState;
 use crate::panel::buttons::{Cells, PanelButton, hit_in};
 use crate::panel::{self, shown_band};
+use crate::param_display::picker::{self, PickerFrom};
 use crate::regions::{ListPad, Regions};
 use crate::theme;
 use crate::widgets::list;
@@ -200,6 +201,9 @@ pub enum Anchor {
     /// (`regions::BoxSlopeMenu::ThreePlaces`): a click on its
     /// slope value or slope well opened it from this box ([`MenuBox::from_box`]).
     BoxPlaces(FromBox),
+    /// The parameter box's shape button: a click on it opened the shape menu as the box's
+    /// shape picker, a grid of cells at this place (`param_display::picker`).
+    Picker(PickerFrom),
 }
 
 /// The box a slope menu opens from by the three places ([`Anchor::BoxPlaces`]), window px.
@@ -352,12 +356,44 @@ impl Menus {
             .map(|o| o.kind)
     }
 
-    /// Whether the open menu hangs beside the parameter box ([`Anchor::Box`]): the app keeps the
-    /// box's band hovered under it, as under the band menu its ⌄ opens.
+    /// Whether the open menu hangs from the parameter box (its slope menu, [`Anchor::Box`],
+    /// [`Anchor::BoxPlaces`], or its shape picker, [`Anchor::Picker`]): the app keeps the
+    /// box's band hovered under it, as under the band menu its ⌄ opens, so the box stays shown.
     #[must_use]
     pub fn beside_box(&self) -> bool {
+        self.open.is_some_and(|o| {
+            matches!(
+                o.anchor,
+                Anchor::Box(_) | Anchor::BoxPlaces(_) | Anchor::Picker(_)
+            )
+        })
+    }
+
+    /// Whether `band`'s box has its shape picker open: its shape button is drawn engaged.
+    #[must_use]
+    pub fn picker_open(&self, band: BandId) -> bool {
         self.open
-            .is_some_and(|o| matches!(o.anchor, Anchor::Box(_) | Anchor::BoxPlaces(_)))
+            .is_some_and(|o| o.band == band && matches!(o.anchor, Anchor::Picker(_)))
+    }
+
+    /// A click on the shape button of `band`'s parameter box: opens `band`'s shape picker at
+    /// `from` (`param_display::picker_from`), the shape menu's rows as its cells, instead of any
+    /// menu open (one menu at a time). Nothing for a band not used. Opening it changes nothing.
+    /// The picker opens and closes at once: no fade either way ([`Fade::at_once`]).
+    pub fn open_picker(&mut self, eq: &EqState, band: BandId, from: PickerFrom) {
+        if !eq.is_used(band) {
+            return;
+        }
+        self.serial += 1;
+        self.open = Some(Open {
+            kind: MenuKind::Shape,
+            band,
+            serial: self.serial,
+            anchor: Anchor::Picker(from),
+        });
+        // It opens at once: no fade-in to run frames for, and a fade-out of the menu a row
+        // closed is cut, as by any opening.
+        (self.fade_until, self.opened, self.chosen) = (None, Some(Instant::now()), None);
     }
 
     /// Closes the open menu: another menu opened (one menu at a time).
@@ -435,7 +471,10 @@ impl Menus {
         let Some(open) = self.open.take() else {
             return Vec::new();
         };
-        if matches!(event, Event::Choose(_)) {
+        if matches!(event, Event::Choose(_)) && matches!(open.anchor, Anchor::Picker(_)) {
+            // The picker closes at once, with no fade-out.
+            (self.fade_until, self.chosen) = (None, None);
+        } else if matches!(event, Event::Choose(_)) {
             self.fading(FADE_OUT_DELAY_MS, FADE_OUT_MS);
             let boxed = matches!(open.anchor, Anchor::Box(_) | Anchor::BoxPlaces(_));
             self.chosen = (open.kind == MenuKind::Slope && boxed).then_some(open.band);
@@ -476,7 +515,7 @@ impl Menus {
             Anchor::Panel => shown_band(eq) != Some(open.band),
             // Not fixed here: a host restore that switches the
             // parameter box off leaves an open slope menu beside an invisible box.
-            Anchor::Box(_) | Anchor::BoxPlaces(_) => !eq.is_used(open.band),
+            Anchor::Box(_) | Anchor::BoxPlaces(_) | Anchor::Picker(_) => !eq.is_used(open.band),
         };
         if gone || rows(open.kind, &p).is_none() {
             self.open = None;
@@ -782,12 +821,18 @@ pub struct Place {
     /// The layout the panel hangs on: its control's press cell is that layout's
     /// ([`Regions::panel_cells`]).
     pub regions: &'static Regions,
+    /// The box's shape picker ([`Anchor::Picker`]): its cells are the rows, its control the
+    /// box's shape button (`param_display::picker::spot`); `None` for every other menu.
+    pub picker: Option<PickerFrom>,
 }
 
 impl Place {
     /// What window point `p` is on this menu.
     #[must_use]
     pub fn spot(self, p: Point) -> Spot {
+        if let Some(from) = self.picker {
+            return picker::spot(from, self.frame.rows, p);
+        }
         let cells = self.regions.panel_cells;
         let control = |pp: Point| hit_in(cells, p, pp.x, pp.y) == Some(self.kind.control());
         match self.frame.spot(p.x - self.origin.x, p.y - self.origin.y) {
@@ -881,10 +926,12 @@ impl Model {
     #[must_use]
     pub fn place(&self, size: Size) -> Option<Place> {
         let (kind, frame, regions) = (self.open.kind, self.frame(), self.regions);
-        let beside = match self.open.anchor {
-            Anchor::Box(at) => Some(frame.beside(at, size)),
-            Anchor::BoxPlaces(from) => Some(frame.from_box(from, size)),
-            Anchor::Panel => None,
+        let (beside, picker) = match self.open.anchor {
+            Anchor::Box(at) => (Some(frame.beside(at, size)), None),
+            Anchor::BoxPlaces(from) => (Some(frame.from_box(from, size)), None),
+            // Placed by the box when it opened (`param_display::picker::place`).
+            Anchor::Picker(from) => (Some(from.rect.position()), Some(from)),
+            Anchor::Panel => (None, None),
         };
         if let Some(origin) = beside {
             let panel = None;
@@ -894,6 +941,7 @@ impl Model {
                 origin,
                 panel,
                 regions,
+                picker,
             });
         }
         let panel = panel::widget::origin(self.panel.as_ref()?, size, regions)?;
@@ -907,6 +955,7 @@ impl Model {
             origin: frame.hung(panel, anchor.beside, size),
             panel: Some(panel),
             regions,
+            picker: None,
         })
     }
 }
@@ -1056,6 +1105,13 @@ impl Routing {
     pub fn is_open(&self, serial: u64) -> bool {
         self.closed != Some(serial)
     }
+
+    /// The row the held left press landed on, if one is held: the shape picker draws that cell
+    /// pressed. Read for drawing only.
+    #[must_use]
+    pub fn pressed_row(&self) -> Option<usize> {
+        self.pressed
+    }
 }
 
 /// [`Routing::route`]'s output: a row index, mapped to its [`Item`] by the layer.
@@ -1143,6 +1199,8 @@ enum Since {
 /// - The fade-in is the press's ([`Fade::pressed`]): a menu that opens with no mouse
 ///   button event since the last frame — already open when the layer is built (a scene's or a
 ///   test's fresh interface), or opened by the app's messages alone — is drawn settled.
+/// - The box's shape picker has neither: it is drawn whole from the first frame it is open and
+///   not at all from the first frame after it closed ([`Fade::at_once`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fade {
     /// The layer has seen its first event.
@@ -1185,6 +1243,12 @@ impl Fade {
     /// A mouse button was pressed or released: a menu it opens fades in.
     pub fn pressed(&mut self) {
         self.input = true;
+    }
+
+    /// The open menu opens at once, with no fade-in (the box's shape picker): called on every
+    /// event after [`Fade::see`] while it is open.
+    pub fn at_once(&mut self) {
+        self.entering = None;
     }
 
     /// The open menu was closed by a click on a row: it fades out.
@@ -1302,10 +1366,12 @@ struct State {
     place: Option<Place>,
     pairing: Pairing,
     hover: Hover,
+    /// The row of the held left press after the last event ([`Routing::pressed_row`]).
+    pressed: Option<usize>,
     fade: Fade,
     /// The menu a click on a row closed, as it was drawn then: its model, origin and lit row,
     /// drawn while [`Fade::closing`] lasts.
-    left: Option<(Model, Point, Option<usize>)>,
+    left: Option<(Model, Point, Option<usize>, Option<usize>)>,
     cache: canvas::Cache,
     /// What the cache drew: the menu, its origin, the lit row, the palette it was filled in
     /// (the state outlives a closed menu, so a reopened one checks the mode) and
@@ -1313,8 +1379,16 @@ struct State {
     drawn: RefCell<Option<Drawn>>,
 }
 
-/// What a menu's cache drew ([`State::drawn`]).
-type Drawn = (Model, Point, Option<usize>, &'static theme::Palette, f32);
+/// What a menu's cache drew ([`State::drawn`]): the menu, its origin, the lit row, the pressed
+/// row, the palette and the fade's opacity.
+type Drawn = (
+    Model,
+    Point,
+    Option<usize>,
+    Option<usize>,
+    &'static theme::Palette,
+    f32,
+);
 
 impl Widget<Message, Theme, Renderer> for MenuLayer {
     fn tag(&self) -> tree::Tag {
@@ -1370,6 +1444,12 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             state.fade.pressed();
         }
         state.fade.see(open);
+        // The box's shape picker opens and closes at once: no fade either way.
+        let picker =
+            (self.model.as_ref()).is_some_and(|m| matches!(m.open.anchor, Anchor::Picker(_)));
+        if picker {
+            state.fade.at_once();
+        }
         if let IcedEvent::Window(window::Event::RedrawRequested(now)) = event {
             state.fade.frame(*now);
             if state.fade.animating() {
@@ -1414,13 +1494,21 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         // A row's click closes the menu with a fade-out of it as drawn; the second press of a
         // double-click on that row (rule 5: taken, the menu closed) ends the fade at once, and
         // says so, so the app's reading of the fade ends in the same frame (`Event::FadeCut`).
-        if let (Some(RowEvent::Choose(_)), Some(m), Some(pl)) = (out, &self.model, place) {
-            state.left = Some((m.clone(), pl.origin, lit));
+        // The picker's cell closes it at once: nothing of it is drawn after.
+        if let (Some(RowEvent::Choose(_)), Some(m), Some(pl)) = (out, &self.model, place)
+            && !picker
+        {
+            state.left = Some((m.clone(), pl.origin, lit, None));
             state.fade.clicked();
         }
         let cut = capture && open.is_none() && matches!(event, mouse::Event::ButtonPressed(_));
         if cut {
             state.fade.cut();
+        }
+        // The picker draws its held cell pressed: a change of it is a new frame.
+        let pressed = state.routing.pressed_row();
+        if pressed != std::mem::replace(&mut state.pressed, pressed) {
+            shell.request_redraw();
         }
         let item = |row: usize| self.model.as_ref().map(|m| m.rows[row].item);
         let message = match out {
@@ -1474,15 +1562,16 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         let state = tree.state.downcast_ref::<State>();
         // The open menu at its fade-in's opacity, else the menu a click closed while it fades
         // out ([`Fade`]).
-        let (m, o, lit, opacity) = match (&self.model, &state.left, state.fade.closing()) {
+        let (m, o, lit, pressed, opacity) = match (&self.model, &state.left, state.fade.closing()) {
             (Some(m), ..) => {
                 let Some(o) = m.origin(bounds.size()) else {
                     return;
                 };
                 let lit = state.hover.row(m.open.serial);
-                (m, o, lit, state.fade.opening())
+                let pressed = state.routing.pressed_row();
+                (m, o, lit, pressed, state.fade.opening())
             }
-            (None, Some((m, o, lit)), Some(opacity)) => (m, *o, *lit, opacity),
+            (None, Some((m, o, lit, pressed)), Some(opacity)) => (m, *o, *lit, *pressed, opacity),
             _ => return,
         };
         if opacity <= 0.0 {
@@ -1491,16 +1580,24 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         let palette = theme::palette();
         let same = matches!(
             &*state.drawn.borrow(),
-            Some((dm, dp, dl, dpal, da))
-                if dm == m && *dp == o && *dl == lit && *dpal == palette && *da == opacity
+            Some((dm, dp, dl, dpr, dpal, da))
+                if dm == m && *dp == o && *dl == lit && *dpr == pressed && *dpal == palette
+                    && *da == opacity
         );
         if !same {
             state.cache.clear();
-            *state.drawn.borrow_mut() = Some((m.clone(), o, lit, palette, opacity));
+            *state.drawn.borrow_mut() = Some((m.clone(), o, lit, pressed, palette, opacity));
         }
         let geometry = state.cache.draw(renderer, bounds.size(), |f| {
             let o = o + iced::Vector::new(bounds.x, bounds.y);
             let ink = Ink(opacity);
+            // The box's shape picker: its own block and cells (`param_display::picker`).
+            if let Anchor::Picker(from) = m.open.anchor {
+                let rect = Rectangle::new(o, from.rect.size());
+                let band = m.open.band.index();
+                picker::draw(f, rect, band, &m.rows, lit, pressed, opacity);
+                return;
+            }
             draw_block(f, o, m.frame(), ink);
             match m.open.kind {
                 MenuKind::Shape => shape::draw(f, o, m, lit, ink),

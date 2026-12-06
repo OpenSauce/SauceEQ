@@ -22,6 +22,7 @@ pub mod draw;
 pub mod edit;
 pub mod input;
 pub mod layout;
+pub mod picker;
 pub mod placement;
 pub mod rows3;
 pub mod state;
@@ -327,6 +328,21 @@ pub fn slope_menu_anchor(
     }
 }
 
+/// Where a click on the shape button of `band`'s box opens its shape picker on `regions`
+/// (`regions::BoxPicker`, [`picker::place`]): from the box `shown` (the layer's model,
+/// [`model`]) as placed in a `size` window — the window the box layer saw the click in —
+/// `None` when `band`'s box is not the one shown.
+#[must_use]
+pub fn picker_from(
+    regions: &Regions,
+    shown: Option<&Model>,
+    size: Size,
+    band: BandId,
+) -> Option<picker::PickerFrom> {
+    let m = shown.filter(|m| m.band == band)?;
+    picker::from_box(&geometry(m, size), regions.hover_box.picker, size)
+}
+
 /// The box layer's index in `SauceApp::view`'s stack for a layout's `layer`
 /// (`HoverBox::layer`), the stack without it being the graph (0), the range drop-down's and the
 /// right-click menus' shields (1, 2), the band controls (3), the bars (4), the hover panels, the
@@ -364,6 +380,9 @@ pub enum BoxOpen {
     /// That slope menu open but not drawn yet (its fade-in's delay): the slope well keeps
     /// the press tint of the click that opened it, at rest when the slope value opened it.
     SlopeMenuComing,
+    /// The shape picker its shape button opened, while it is open (`menus::Anchor::Picker`):
+    /// the shape button.
+    Picker,
 }
 
 /// The box's open menu (the lead's call i): the right-click band menu of the band the
@@ -395,6 +414,9 @@ pub fn box_open_at(
         .is_some_and(|o| o.target == Menu::Band(band))
     {
         return Some(BoxOpen::BandMenu);
+    }
+    if menus.picker_open(band) {
+        return Some(BoxOpen::Picker);
     }
     if menus.slope_shown_beside_box_at(band, now) {
         return Some(BoxOpen::SlopeMenu);

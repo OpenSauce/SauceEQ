@@ -582,7 +582,8 @@ mod b1_function {
 
     /// Bypass and delete act on the release on their
     /// well; solo while the press is held; the band-menu well opens the band menu on the press at
-    /// its anchor (the well's bottom-left, box (106, 50)); the shape button keeps the band hovered;
+    /// its anchor (the well's bottom-left, box (106, 50)); the shape button keeps the band hovered
+    /// on the press and opens its shape picker on the release;
     /// either rectangle of the slope control and the slope value open the slope menu on the
     /// release; the three columns between the rectangles open nothing.
     #[test]
@@ -616,7 +617,7 @@ mod b1_function {
         );
         assert_eq!(
             click(bell, centre(&pb, Target::Icon, 0)),
-            [over, (None, true)]
+            on_release(BoxEvent::Picker { band, size: WINDOW })
         );
 
         let at = pc.slope_anchor().expect("the slope control");
@@ -739,6 +740,8 @@ fn scenes_with_a_box() {
         "hp-48db-80hz",
         "paramdisplay-below",
         "paramdisplay-clamped-right",
+        // Part d1's new scene: the box with its shape picker open.
+        "box-picker-open",
     ];
     assert_eq!(with_box, expected);
 }
@@ -3947,7 +3950,8 @@ mod c3 {
         is(&rig, &img, &p, (63.0, 41.0), well, "released off");
         assert!(rig.app.param_display().is_some(), "{mode:?}: not deleted");
 
-        // The shape button pressed: the press tint (its picker is part d1's).
+        // The shape button pressed: the press tint; released on it, its picker opens and the
+        // button is engaged, untinted; Escape closes the picker.
         rig.to(mid(&p, 84.0, 20.0));
         rig.press(Button::Left);
         let img = rig.frame();
@@ -3960,6 +3964,12 @@ mod c3 {
             "shape",
         );
         rig.release(Button::Left);
+        let band = BandId::new(0).expect("band 1");
+        assert!(rig.app.menus().picker_open(band), "{mode:?}: the picker");
+        let img = rig.frame();
+        is(&rig, &img, &p, (84.0, 41.0), on_fill, "shape engaged");
+        rig.batch(&[escape()]);
+        assert_eq!(rig.app.menus().open(), None, "{mode:?}: Escape closes it");
 
         // Bypass pressed: engaged at once, no tint; released off it, the state before.
         rig.to(mid(&p, 27.0, 15.0));
@@ -4954,5 +4964,748 @@ mod c3 {
             is(&rig, &img, &p, top, well, "the fade-out has ended");
             assert_eq!(slope(&rig), chosen, "{mode:?}");
         }
+    }
+}
+
+/// The box's shape picker: a click on the shape button opens it above or below the box; a click on
+/// a cell sets that shape (one undo state, one host gesture) and closes it; Escape, a press outside
+/// it and a second click on the shape button close it with no change; the shape button is engaged
+/// while it is open. Expected values are the picker's own numbers, written out: 126 × 46, cells
+/// 22 × 18 at x 4 + 24 (k mod 5), y 4 + 20 ⌊k / 5⌋, the shapes in menu order with Bell first; above
+/// its box (rows t − 50 … t − 5) only for a box above its node with t ≥ 79, else from the box's
+/// last row + 5.
+mod d1 {
+    use std::time::{Duration, Instant};
+
+    use iced::Rectangle;
+    use iced::mouse::Button;
+
+    use super::b2::{Rig, centre_of, escape};
+    use super::c1::{INK_LEVELS, drawn_in, extent};
+    use super::c2::{POP_1, ROLES, Rgb, at, hover_op, near, press_op, rig_with, tint};
+    use super::*;
+    use crate::app::Message;
+    use crate::backend::{BandParam, Call, ParamId};
+    use crate::menus::{self, Item as MenuItem, MenuKind, Spot};
+    use crate::param_display::BoxOpen;
+    use crate::param_display::constants as k;
+    use crate::param_display::draw::{Tint, Well};
+    use crate::param_display::picker::{self, PickerFrom};
+    use crate::param_display::placement::{self, Placement, Side};
+    use crate::theme::{self, Mode};
+
+    /// Band 1.
+    fn one() -> BandId {
+        BandId::new(0).expect("band 1")
+    }
+
+    /// A box w 126 at column 500, top row `top`, on `side` of its node.
+    fn a_box(top: f32, side: Side) -> Placement {
+        Placement {
+            x0: 500.0,
+            top,
+            w: 126.0,
+            h: 54.0,
+            side,
+            pointer: None,
+            field_cap_rows: 8.0,
+        }
+    }
+
+    /// The picker of `p` on the product layout in the 1187 × 712 window: its first and last rows.
+    fn rows_of(p: &Placement) -> (f32, f32) {
+        let r = picker::place(p, Regions::PRODUCT.hover_box.picker, WINDOW);
+        (r.y, r.y + r.height - 1.0)
+    }
+
+    /// The picker the app has open, as placed.
+    fn open_picker(rig: &Rig) -> PickerFrom {
+        let open = rig.app.menus().open().expect("a menu open");
+        match open.anchor {
+            menus::Anchor::Picker(from) => from,
+            other => panic!("not the picker: {other:?}"),
+        }
+    }
+
+    /// The window point in the middle of cell `n` of the picker `from`.
+    fn cell_mid(from: PickerFrom, n: usize) -> Point {
+        picker::cell(from.rect.position(), n).center()
+    }
+
+    /// The picker's size, its ten cells' places and size, their order (the shapes' menu order,
+    /// Bell first), the current shape's cell engaged, each cell's states and what a point is on.
+    #[test]
+    fn picker_cells() {
+        assert_eq!(k::PICK_SIZE, (126.0, 46.0));
+        let o = Point::new(300.0, 100.0);
+        let cells: Vec<(f32, f32, f32, f32)> = (0..10)
+            .map(|n| picker::cell(o, n))
+            .map(|r| (r.x - o.x, r.y - o.y, r.width, r.height))
+            .collect();
+        let want: Vec<(f32, f32, f32, f32)> = [4.0, 24.0]
+            .into_iter()
+            .flat_map(|y| [4.0, 28.0, 52.0, 76.0, 100.0].map(|x| (x, y, 22.0, 18.0)))
+            .collect();
+        assert_eq!(cells, want);
+        assert_eq!(Shape::ALL.len(), 10, "ten cells");
+        // Order and the current cell: the shape menu's rows for a Low Cut.
+        let rows = menus::rows(MenuKind::Shape, &low_cut()).expect("rows");
+        let order: Vec<MenuItem> = rows.iter().map(|r| r.item).collect();
+        let want = [
+            Shape::Bell,
+            Shape::LowShelf,
+            Shape::LowCut,
+            Shape::HighShelf,
+            Shape::HighCut,
+            Shape::Notch,
+            Shape::BandPass,
+            Shape::TiltShelf,
+            Shape::FlatTilt,
+            Shape::AllPass,
+        ]
+        .map(MenuItem::Shape);
+        assert_eq!(order, want);
+        let current: Vec<usize> = (rows.iter().enumerate())
+            .filter(|(_, r)| r.current)
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(current, [2], "the Low Cut's cell");
+        // The states: engaged for the current shape, the hover tint with no press held, the press
+        // tint on the held cell (none elsewhere while a press is held), over the engaged fill too.
+        assert_eq!(
+            picker::cell_state(true, 2, None, None),
+            (Well::Engaged, None)
+        );
+        assert_eq!(picker::cell_state(false, 3, None, None), (Well::Rest, None));
+        let hover = Some(Tint::Hover);
+        assert_eq!(
+            picker::cell_state(false, 3, Some(3), None),
+            (Well::Rest, hover)
+        );
+        assert_eq!(
+            picker::cell_state(true, 2, Some(2), None),
+            (Well::Engaged, hover)
+        );
+        let press = Some(Tint::Press);
+        assert_eq!(
+            picker::cell_state(false, 3, Some(3), Some(3)),
+            (Well::Rest, press)
+        );
+        assert_eq!(
+            picker::cell_state(false, 3, Some(3), Some(4)),
+            (Well::Rest, None)
+        );
+        // What a point is on: a cell, the block between the cells, the shape button, outside.
+        let from = PickerFrom {
+            rect: Rectangle::new(o, Size::new(126.0, 46.0)),
+            button: Rectangle::new(Point::new(584.0, 234.0), Size::new(20.0, 16.0)),
+        };
+        let spot = |x: f32, y: f32| picker::spot(from, 10, Point::new(o.x + x, o.y + y));
+        assert_eq!(spot(4.0, 4.0), Spot::Row(0));
+        assert_eq!(spot(25.9, 21.9), Spot::Row(0));
+        assert_eq!(spot(26.0, 10.0), Spot::Frame, "the 2 px between cells");
+        assert_eq!(spot(100.0, 24.0), Spot::Row(9));
+        assert_eq!(spot(121.5, 41.5), Spot::Row(9));
+        assert_eq!(spot(1.0, 1.0), Spot::Frame, "the pad");
+        assert_eq!(spot(126.0, 10.0), Spot::Outside);
+        let on_button = picker::spot(from, 10, Point::new(590.0, 240.0));
+        assert_eq!(on_button, Spot::Control);
+    }
+
+    /// The picker's place: above a box above its node only for a top row ≥ 29 (t ≥ 79; a node at
+    /// y 151.5 gives t 79), else below — t + 58 … t + 103 under a box above, from the last row + 5
+    /// under a box below; its columns the box's.
+    #[test]
+    fn picker_places() {
+        assert_eq!(
+            rows_of(&a_box(79.0, Side::Above)),
+            (29.0, 74.0),
+            "t 79: above"
+        );
+        assert_eq!(
+            rows_of(&a_box(200.0, Side::Above)),
+            (150.0, 195.0),
+            "t 200: above"
+        );
+        assert_eq!(
+            rows_of(&a_box(78.0, Side::Above)),
+            (136.0, 181.0),
+            "t 78: below"
+        );
+        assert_eq!(
+            rows_of(&a_box(50.0, Side::Above)),
+            (108.0, 153.0),
+            "t 50: below"
+        );
+        assert_eq!(
+            rows_of(&a_box(80.0, Side::Below)),
+            (138.0, 183.0),
+            "a box below"
+        );
+        assert_eq!(
+            rows_of(&a_box(300.0, Side::Below)),
+            (358.0, 403.0),
+            "a box below"
+        );
+        let rule = Regions::PRODUCT.hover_box.picker;
+        let r = picker::place(&a_box(200.0, Side::Above), rule, WINDOW);
+        assert_eq!(
+            (r.x, r.width, r.height),
+            (500.0, 126.0, 46.0),
+            "the box's columns"
+        );
+        // The node boundary: y_n 151.5 → t 79 (above), 151.4 → t 78 (below).
+        let limits = placement::Limits {
+            plot_top: 25.0,
+            plot_left: 0.0,
+            plot_right: 1187.0,
+            zero_db_y: 300.0,
+            bottom_y: 600.0,
+        };
+        for (y_n, t, rows) in [(151.5, 79.0, (29.0, 74.0)), (151.4, 78.0, (136.0, 181.0))] {
+            let p = placement::place(600.0, y_n, 126.0, 54.0, 8.0, limits);
+            assert_eq!((p.top, p.side), (t, Side::Above), "y_n {y_n}");
+            assert_eq!(rows_of(&p), rows, "y_n {y_n}");
+        }
+        // The product's boxes: BELL1's above its node, the picker above it; `below()`'s box below
+        // its node, the picker under it. Neither covers its box.
+        for (params, above) in [(bell1(), true), (below(), false)] {
+            let m = model(&Regions::PRODUCT, params);
+            let placed = geometry(&m, WINDOW);
+            let side = if above { Side::Above } else { Side::Below };
+            assert_eq!(placed.placement.side, side, "{params:?}");
+            let from = param_display::picker_from(&Regions::PRODUCT, Some(&m), WINDOW, m.band)
+                .expect("a picker");
+            let (b, r) = (placed.rect(), from.rect);
+            assert_eq!(r.x, b.x, "{params:?}: the box's left");
+            let want = if above {
+                b.y - 50.0
+            } else {
+                b.y + b.height - 1.0 + 5.0
+            };
+            assert_eq!(r.y, want, "{params:?}");
+            assert!(
+                r.intersection(&b).is_none(),
+                "{params:?}: it covers its box"
+            );
+            assert_eq!(from.button, area(&placed, Target::Icon).rect());
+        }
+        // A wider box (137): the picker keeps its 126, left-aligned to the box, either side.
+        for side in [Side::Above, Side::Below] {
+            let wide = Placement {
+                w: 137.0,
+                ..a_box(200.0, side)
+            };
+            let r = picker::place(&wide, rule, WINDOW);
+            assert_eq!((r.x, r.width), (500.0, 126.0), "w 137, {side:?}");
+        }
+        // At 712: below a box above for +8.1 … +8.9 dB, above for every lower node with its box
+        // above.
+        for gain in [8.9, 8.5, 8.1] {
+            let got = picker_side(gain, WINDOW);
+            assert_eq!(got, (Side::Above, Side::Below), "712, {gain} dB");
+        }
+        assert_eq!(picker_side(8.0, WINDOW), (Side::Above, Side::Above), "712");
+        every_lower_node_above(8.0, WINDOW);
+        // At 384: below for every node at 122.5 ≤ y_n < 151.5, above for lower ones. +3.0 dB lies
+        // on y_n 122.5 and −3.0 dB on y_n 151.5, the rule's boundary (above): below for +3.0 …
+        // −2.9 dB.
+        let low = Size::new(WINDOW.width, 384.0);
+        for gain in [3.0, 1.5, 0.0, -1.5, -2.9] {
+            let got = picker_side(gain, low);
+            assert_eq!(got, (Side::Above, Side::Below), "384, {gain} dB");
+        }
+        assert_eq!(picker_side(-3.0, low), (Side::Above, Side::Above), "384");
+        every_lower_node_above(-3.0, low);
+    }
+
+    /// BELL1 at `gain_db` on the product layout in a `size` window: the side of its node its box
+    /// is on and the side of its box the picker is on (above: rows t − 50 … t − 5; below a box
+    /// above: t + 58 … t + 103; below a box below: from its last row + 5); it never covers it.
+    fn picker_side(gain_db: f64, size: Size) -> (Side, Side) {
+        let m = model(&Regions::PRODUCT, BandParams { gain_db, ..bell1() });
+        let placed = geometry(&m, size);
+        let from = param_display::picker_from(&Regions::PRODUCT, Some(&m), size, m.band)
+            .expect("a picker");
+        let (b, r) = (placed.rect(), from.rect);
+        assert!(
+            r.intersection(&b).is_none(),
+            "{gain_db} dB: it covers its box"
+        );
+        let (t, last) = (b.y, b.y + b.height - 1.0);
+        let side = if r.y < t {
+            assert_eq!((r.y, r.y + 45.0), (t - 50.0, t - 5.0), "{gain_db} dB");
+            Side::Above
+        } else {
+            assert_eq!(r.y, last + 5.0, "{gain_db} dB");
+            Side::Below
+        };
+        (placed.placement.side, side)
+    }
+
+    /// Every node from `from` dB down to −12 dB in 0.1 dB steps whose box is above it has the
+    /// picker above its box in a `size` window.
+    fn every_lower_node_above(from: f64, size: Size) {
+        for step in 0..=((from + 12.0) * 10.0).round() as i32 {
+            let gain = from - f64::from(step) / 10.0;
+            let (boxed, side) = picker_side(gain, size);
+            if boxed == Side::Above {
+                assert_eq!(
+                    side,
+                    Side::Above,
+                    "{} × {}, {gain} dB",
+                    size.width,
+                    size.height
+                );
+            }
+        }
+    }
+
+    /// The pixel of `img` at (`dx`, `dy`) inside cell `n` of the picker `from`.
+    fn cell_px(rig: &Rig, img: &[u8], from: PickerFrom, n: usize, (dx, dy): (f32, f32)) -> Rgb {
+        let c = picker::cell(from.rect.position(), n);
+        rig.px(img, (c.x + dx, c.y + dy))
+    }
+
+    /// The picker drawn through the app, both modes: opened by a click on BELL1's shape button,
+    /// drawn whole and the shape button engaged (`--c-chip-on`) on the first frame after the
+    /// click (no fade-in, no frames left to run); the block r 12, filled and edged as the box; the
+    /// Bell cell engaged, the others `--bc-well`, each mark 14 × 9 in the band's mark colour; the
+    /// box still shown with the pointer on a cell; the cell under the pointer takes the hover
+    /// tint, a held one the press tint, over the engaged fill too; Escape closes it, the shape
+    /// button at rest and the picker gone on the next frame.
+    #[test]
+    fn the_picker_drawn_and_the_shape_button_engaged() {
+        theme::load_fonts();
+        for (mode, well, _, on_fill, _, mark) in ROLES {
+            let mut rig = rig_with(bell1(), false, mode);
+            let p = rig.placed();
+            let shape = centre_of(&p, Target::Icon);
+            let at_shape = |rig: &Rig, img: &[u8]| rig.px(img, at(&p, 85.0, 41.0));
+            let under = rig.frame();
+            assert!(near(at_shape(&rig, &under), well, 1), "{mode:?}: at rest");
+            rig.click(shape);
+            let from = open_picker(&rig);
+            let now = Instant::now();
+            assert_eq!(box_open(&rig, now), Some(BoxOpen::Picker), "{mode:?}");
+            assert!(!rig.app.menus().animating_at(now), "{mode:?}: no fade-in");
+            // The first frame after the click: engaged, the picker whole.
+            let img = rig.frame();
+            assert!(near(at_shape(&rig, &img), on_fill, 1), "{mode:?}: engaged");
+            // Inside a cell, left of its mark (the mark 14 × 9 centred: columns 4 … 17).
+            let inside = (2.0, 9.0);
+            let bell = cell_px(&rig, &img, from, 0, inside);
+            assert!(near(bell, on_fill, 1), "{mode:?} Bell: {bell:?}");
+            for n in 1..10 {
+                let got = cell_px(&rig, &img, from, n, inside);
+                assert!(near(got, well, 1), "{mode:?} cell {n}: {got:?}");
+            }
+            block_as_the_box(&rig, (&img, &under), &p, from, mode);
+            marks(&rig, &img, &p, from, (well, on_fill, mark), mode);
+            // The pointer on a cell: the box still shown, its shape button engaged.
+            rig.to(cell_mid(from, 3));
+            let img = rig.frame();
+            assert!(rig.app.param_display().is_some(), "{mode:?}: the box shown");
+            assert!(near(at_shape(&rig, &img), on_fill, 1), "{mode:?}: engaged");
+            let lit = tint(well, POP_1, hover_op(mode));
+            let got = cell_px(&rig, &img, from, 3, inside);
+            assert!(near(got, lit, 1), "{mode:?} pointed: {got:?}");
+            let got = cell_px(&rig, &img, from, 4, inside);
+            assert!(near(got, well, 1), "{mode:?}: {got:?}");
+            rig.press(Button::Left);
+            let img = rig.frame();
+            let held = tint(well, POP_1, press_op(mode));
+            let got = cell_px(&rig, &img, from, 3, inside);
+            assert!(near(got, held, 1), "{mode:?} pressed: {got:?}");
+            // Released off every cell (on the block's pad): nothing chosen, still open.
+            let pad = Point::new(from.rect.x + 1.5, from.rect.y + 1.5);
+            rig.to(pad);
+            rig.release(Button::Left);
+            assert_eq!(rig.app.state().snapshot.bands[0].params.shape, Shape::Bell);
+            assert!(rig.app.menus().picker_open(one()), "{mode:?}: still open");
+            // The current (engaged) cell pointed at, then pressed: the tints over its fill.
+            rig.to(cell_mid(from, 0));
+            let img = rig.frame();
+            let lit = tint(on_fill, POP_1, hover_op(mode));
+            let got = cell_px(&rig, &img, from, 0, inside);
+            assert!(near(got, lit, 1), "{mode:?} current pointed: {got:?}");
+            rig.press(Button::Left);
+            let img = rig.frame();
+            let held = tint(on_fill, POP_1, press_op(mode));
+            let got = cell_px(&rig, &img, from, 0, inside);
+            assert!(near(got, held, 1), "{mode:?} current pressed: {got:?}");
+            rig.to(pad);
+            rig.release(Button::Left);
+            assert!(rig.app.menus().picker_open(one()), "{mode:?}: still open");
+            rig.batch(&[escape()]);
+            assert_eq!(rig.app.menus().open(), None, "{mode:?}: Escape closes it");
+            let img = rig.frame();
+            assert!(near(at_shape(&rig, &img), well, 1), "{mode:?}: at rest");
+            let gone = cell_px(&rig, &img, from, 9, inside);
+            let was = cell_px(&rig, &under, from, 9, inside);
+            assert!(near(gone, was, 1), "{mode:?}: the picker gone");
+        }
+    }
+
+    /// What the app's box reads at `now` for its band (`param_display::box_open_at`).
+    fn box_open(rig: &Rig, now: Instant) -> Option<BoxOpen> {
+        let shown = rig.app.param_display();
+        let (context, menus) = (rig.app.context_menu(), rig.app.menus());
+        param_display::box_open_at(shown.as_ref(), context, menus, now)
+    }
+
+    /// The picker's block in `img` (`under`: the same moment with it closed): r 12 — its corner
+    /// pixel (2, 2) what lies beneath, its arc and edge in the top-left corner the box's own
+    /// corner's —, its ground the box's flat ground and its edge rows and column the box's.
+    fn block_as_the_box(
+        rig: &Rig,
+        (img, under): (&[u8], &[u8]),
+        p: &PlacedBox,
+        from: PickerFrom,
+        mode: Mode,
+    ) {
+        let o = from.rect.position();
+        let pk = |img: &[u8], x: f32, y: f32| rig.px(img, (o.x + x, o.y + y));
+        let bx = |x: f32, y: f32| rig.px(img, at(p, x, y));
+        let fill = pk(img, 60.0, 22.0);
+        assert!(near(fill, bx(4.0, 38.0), 1), "{mode:?}: the box's ground");
+        for (x, y) in [(63.0, 0.0), (63.0, 1.0), (0.0, 23.0), (1.0, 23.0)] {
+            let got = pk(img, x, y);
+            assert!(near(got, bx(x, y), 1), "{mode:?} edge ({x}, {y}): {got:?}");
+        }
+        assert!(!near(pk(img, 63.0, 0.0), fill, 8), "{mode:?}: an edge");
+        let beneath = pk(under, 2.0, 2.0);
+        assert!(
+            near(pk(img, 2.0, 2.0), beneath, 1),
+            "{mode:?}: outside r 12"
+        );
+        // The corner's arc and edge, in the pad clear of the cells (and of the box's texts):
+        // the r 12 arc crosses (3, 3), (2, 4), (0, 8); the edge's ring holds the others.
+        let ring = [
+            (3, 3),
+            (2, 4),
+            (4, 2),
+            (0, 8),
+            (8, 0),
+            (3, 4),
+            (4, 3),
+            (1, 6),
+            (6, 1),
+        ];
+        for (x, y) in ring.into_iter().chain([(0, 10), (10, 0), (2, 5), (5, 2)]) {
+            let (x, y) = (x as f32, y as f32);
+            let got = pk(img, x, y);
+            assert!(
+                near(got, bx(x, y), 1),
+                "{mode:?} corner ({x}, {y}): {got:?}"
+            );
+        }
+    }
+
+    /// The cells' marks in `img`: every rest cell's ink a mix of `--bc-well` and the band's mark
+    /// colour (reaching it), inside the 14 × 9 box at cell px (4, 5) (scanned 2 px around it,
+    /// clear of the cell's r 5 corners); the engaged Bell cell's mark pixel for pixel the box's
+    /// engaged shape button's (its 14 × 9 box at box px (87, 38)).
+    fn marks(
+        rig: &Rig,
+        img: &[u8],
+        p: &PlacedBox,
+        from: PickerFrom,
+        (well, on_fill, mark): (Rgb, Rgb, Rgb),
+        mode: Mode,
+    ) {
+        for n in 1..10 {
+            let c = picker::cell(from.rect.position(), n);
+            let mut inks = Vec::new();
+            for y in 2..16 {
+                for x in 2..20 {
+                    let got = rig.px(img, (c.x + x as f32, c.y + y as f32));
+                    if !near(got, well, INK_LEVELS) {
+                        inks.push((x, y, got));
+                    }
+                }
+            }
+            let what = format!("{mode:?} cell {n}");
+            drawn_in(&inks, well, mark, 0.97, &what);
+            let ((x0, x1), (y0, y1)) = extent(&inks);
+            assert!(
+                x0 >= 4 && x1 <= 17 && y0 >= 5 && y1 <= 13,
+                "{what}: {inks:?}"
+            );
+        }
+        let c = picker::cell(from.rect.position(), 0);
+        for dy in -1..10 {
+            for dx in -1..15 {
+                let (dx, dy) = (dx as f32, dy as f32);
+                let got = rig.px(img, (c.x + 4.0 + dx, c.y + 5.0 + dy));
+                let want = rig.px(img, at(p, 87.0 + dx, 38.0 + dy));
+                assert!(near(got, want, 1), "{mode:?} Bell ({dx}, {dy}): {got:?}");
+            }
+        }
+        let inked = (0..9).any(|y| {
+            let got = rig.px(img, (c.x + 11.0, c.y + 5.0 + y as f32));
+            !near(got, on_fill, INK_LEVELS)
+        });
+        assert!(inked, "{mode:?}: the Bell's mark drawn");
+    }
+
+    /// One way to close the open picker (the rig, the picker, the shape button's centre) and
+    /// whether it leaves the pointer on the shape button.
+    type Closing = (&'static str, fn(&mut Rig, PickerFrom, Point), bool);
+
+    /// The picker closes at once, each way: on the first frame after a cell's click, Escape, a
+    /// press outside and a second click on the shape button, the shape button is no longer
+    /// engaged — at rest, or pointed at with the pointer left on it — and nothing of the picker
+    /// is drawn (no fade-out), nor are frames left to run.
+    #[test]
+    fn the_picker_closes_at_once() {
+        theme::load_fonts();
+        let (mode, well) = (Mode::Dark, ROLES[0].1);
+        let closings: [Closing; 4] = [
+            (
+                "a cell",
+                |rig, from, _| {
+                    rig.click(cell_mid(from, 1));
+                },
+                false,
+            ),
+            (
+                "Escape",
+                |rig, _, _| {
+                    rig.batch(&[escape()]);
+                },
+                true,
+            ),
+            (
+                "a press outside",
+                |rig, _, _| {
+                    rig.click(Point::new(150.0, 420.0));
+                },
+                false,
+            ),
+            (
+                "a second click",
+                |rig, _, shape| {
+                    rig.click(shape);
+                },
+                true,
+            ),
+        ];
+        for (how, close, on_button) in closings {
+            let mut rig = rig_with(bell1(), false, mode);
+            let p = rig.placed();
+            let shape = centre_of(&p, Target::Icon);
+            let under = rig.frame();
+            rig.click(shape);
+            let from = open_picker(&rig);
+            let _ = rig.frame();
+            close(&mut rig, from, shape);
+            assert_eq!(rig.app.menus().open(), None, "{how}: closed");
+            let now = Instant::now();
+            assert_eq!(box_open(&rig, now), None, "{how}");
+            assert!(!rig.app.menus().animating_at(now), "{how}: no fade-out");
+            let img = rig.frame();
+            let rest = rig.px(&img, at(&p, 85.0, 41.0));
+            let want = if on_button {
+                tint(well, POP_1, hover_op(mode))
+            } else {
+                well
+            };
+            assert!(near(rest, want, 1), "{how}: not engaged: {rest:?}");
+            let inside = (2.0, 9.0);
+            let gone = cell_px(&rig, &img, from, 9, inside);
+            let was = cell_px(&rig, &under, from, 9, inside);
+            assert!(
+                near(gone, was, 1),
+                "{how}: the picker gone: {gone:?} {was:?}"
+            );
+        }
+        // The cell chose its shape (the Low Shelf).
+        let mut rig = rig_with(bell1(), false, mode);
+        rig.click(centre_of(&rig.placed(), Target::Icon));
+        let from = open_picker(&rig);
+        rig.click(cell_mid(from, 1));
+        let shape = rig.app.state().snapshot.bands[0].params.shape;
+        assert_eq!(shape, Shape::LowShelf);
+    }
+
+    /// The menus' clock for the picker, on `_at` readers: opened, no fade runs; a chosen cell
+    /// closes it with no fade-out to run frames for, and nothing reads it shown after.
+    #[test]
+    fn the_picker_on_the_menus_clock() {
+        use crate::menus::Menus;
+        let rig = rig_with(bell1(), false, Mode::Dark);
+        let eq = rig.app.state();
+        let from = PickerFrom {
+            rect: Rectangle::new(Point::new(300.0, 100.0), Size::new(126.0, 46.0)),
+            button: Rectangle::new(Point::new(384.0, 184.0), Size::new(20.0, 16.0)),
+        };
+        let mut menus = Menus::default();
+        menus.open_picker(eq, one(), from);
+        let t0 = Instant::now();
+        assert!(menus.picker_open(one()));
+        for ms in [0, 1, 76, 77, 256, 300] {
+            let at = t0 + Duration::from_millis(ms);
+            assert!(!menus.animating_at(at), "+{ms} ms: no fade-in");
+        }
+        let _ = menus.on_event(eq, menus::Event::Choose(MenuItem::Shape(Shape::Notch)));
+        let c0 = Instant::now();
+        assert!(!menus.picker_open(one()), "closed at once");
+        for ms in [0, 1, 69, 70, 268, 269] {
+            let at = c0 + Duration::from_millis(ms);
+            assert!(!menus.animating_at(at), "+{ms} ms: no fade-out");
+            assert!(!menus.slope_shown_beside_box_at(one(), at), "+{ms} ms");
+        }
+    }
+
+    /// Whether `messages` hold a box or display message (what a consumed press never reaches).
+    fn reached_below(messages: &[Message]) -> bool {
+        messages.iter().any(|m| {
+            matches!(
+                m,
+                Message::ParamDisplay(_) | Message::Interaction { .. } | Message::Graph(_)
+            )
+        })
+    }
+
+    /// Whether `messages` hold the box's picker event.
+    fn picker_event(messages: &[Message]) -> bool {
+        let picker = |m: &Message| {
+            matches!(
+                m,
+                Message::ParamDisplay(param_display::Event::Picker { .. })
+            )
+        };
+        messages.iter().any(picker)
+    }
+
+    /// The picker's function through the app as the shell drives it: a click on the shape button
+    /// opens it on the release with nothing changed (no host call, no undo state); a second click
+    /// on the button, Escape and a press outside it each close it with no change, the press and
+    /// its release reaching nothing beneath (the dark menus' rule); a click on a cell sets that
+    /// shape on the band — one undo state, one begin / set / end — and closes it; the current
+    /// shape's cell records nothing.
+    #[test]
+    fn the_picker_opens_chooses_and_closes() {
+        theme::load_fonts();
+        let mut rig = rig_with(bell1(), false, Mode::Dark);
+        let shape = centre_of(&rig.placed(), Target::Icon);
+        let state = |rig: &Rig| rig.app.state().snapshot.bands[0];
+        let undo = |rig: &Rig| rig.app.state().undo.past.len();
+        let (before, depth, calls) = (state(&rig), undo(&rig), rig.mock.calls().len());
+
+        // Open: the shape menu of band 1 at the picker's place; nothing changed.
+        let [press, release] = rig.click(shape);
+        assert!(!picker_event(&press), "not on the press: {press:?}");
+        assert!(picker_event(&release), "on the release: {release:?}");
+        let open = rig.app.menus().open().expect("open");
+        assert_eq!((open.kind, open.band), (MenuKind::Shape, one()));
+        assert!(rig.app.menus().beside_box(), "the box's band kept hovered");
+        let _ = open_picker(&rig);
+        assert_eq!((state(&rig), undo(&rig)), (before, depth));
+        assert_eq!(rig.mock.calls().len(), calls, "no host call");
+
+        // A second click on the shape button closes it; neither half reaches the box.
+        let [press, release] = rig.click(shape);
+        assert_eq!(rig.app.menus().open(), None, "closed by the second click");
+        assert!(!reached_below(&press), "{press:?}");
+        assert!(!reached_below(&release), "{release:?}");
+        assert!(rig.app.param_display().is_some(), "the box still shows");
+
+        // Escape.
+        rig.click(shape);
+        assert!(rig.app.menus().picker_open(one()));
+        rig.batch(&[escape()]);
+        assert_eq!(rig.app.menus().open(), None, "Escape closes it");
+
+        // A press outside, on the empty plot: closes it, consumed with its release.
+        rig.click(shape);
+        let from = open_picker(&rig);
+        let away = Point::new(150.0, 420.0);
+        assert!(!from.rect.contains(away));
+        let [press, release] = rig.click(away);
+        assert_eq!(rig.app.menus().open(), None, "a press outside closes it");
+        assert!(!reached_below(&press), "{press:?}");
+        assert!(!reached_below(&release), "{release:?}");
+        assert_eq!((state(&rig), undo(&rig)), (before, depth), "no change");
+        assert_eq!(rig.mock.calls().len(), calls, "no host call");
+
+        // A cell: the Notch (cell 5), one gesture, one undo state; the picker closed.
+        let mut rig = rig_with(bell1(), false, Mode::Dark);
+        rig.click(shape);
+        let from = open_picker(&rig);
+        rig.mock.clear_calls();
+        let depth = undo(&rig);
+        rig.click(cell_mid(from, 5));
+        assert_eq!(rig.app.menus().open(), None, "a chosen cell closes it");
+        assert_eq!(state(&rig).params.shape, Shape::Notch);
+        assert_eq!(undo(&rig), depth + 1, "one undo state");
+        let id = ParamId::Band(one(), BandParam::Shape);
+        let calls = rig.mock.calls();
+        let count = |f: fn(&Call) -> bool| calls.iter().filter(|c| f(c)).count();
+        let begins = count(|c| matches!(c, Call::Begin(_)));
+        assert_eq!(calls.first(), Some(&Call::Begin(id)), "{calls:?}");
+        assert_eq!(calls.last(), Some(&Call::End(id)), "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(c, Call::Set(p, _) if *p == id)),
+            "{calls:?}"
+        );
+        assert_eq!(count(|c| matches!(c, Call::End(_))), begins, "{calls:?}");
+        rig.mock.assert_bracketed();
+
+        // The current shape's cell: nothing changes, nothing recorded; the picker closes.
+        let notch = BandParams {
+            shape: Shape::Notch,
+            ..bell1()
+        };
+        let mut rig = rig_with(notch, false, Mode::Dark);
+        let shape = centre_of(&rig.placed(), Target::Icon);
+        rig.click(shape);
+        let from = open_picker(&rig);
+        let (depth, calls) = (undo(&rig), rig.mock.calls().len());
+        rig.click(cell_mid(from, 5));
+        assert_eq!(rig.app.menus().open(), None);
+        let now = (undo(&rig), rig.mock.calls().len());
+        assert_eq!(now, (depth, calls), "nothing recorded");
+    }
+
+    /// The same through `SauceApp`'s messages alone: the box's picker event opens band 1's shape
+    /// picker; a chosen cell (`Message::Menu`) is one undo state and one gesture, the picker
+    /// closed; undo puts the shape back.
+    #[test]
+    fn the_picker_through_the_app() {
+        use std::sync::Arc;
+
+        use crate::app::SauceApp;
+        use crate::backend::MockBackend;
+
+        let mock = MockBackend::new(super::b2::one_band(bell1()));
+        let mut app = SauceApp::with_regions(Arc::new(mock.clone()), &Regions::PRODUCT);
+        app.update(Message::Resized(WINDOW));
+        app.state_mut().hover = Some(crate::model::Hover::band(one()));
+        let event = param_display::Event::Picker {
+            band: one(),
+            size: WINDOW,
+        };
+        app.update(Message::ParamDisplay(event));
+        assert!(app.menus().picker_open(one()), "opened");
+        let depth = app.state().undo.past.len();
+        let choose = menus::Event::Choose(MenuItem::Shape(Shape::HighShelf));
+        app.update(Message::Menu(choose));
+        assert_eq!(app.menus().open(), None, "closed");
+        assert_eq!(app.state().snapshot.bands[0].params.shape, Shape::HighShelf);
+        assert_eq!(app.state().undo.past.len(), depth + 1, "one undo state");
+        let id = ParamId::Band(one(), BandParam::Shape);
+        assert_eq!(mock.calls().first(), Some(&Call::Begin(id)));
+        assert_eq!(mock.calls().last(), Some(&Call::End(id)));
+        mock.assert_bracketed();
+        app.update(Message::Undo);
+        assert_eq!(
+            app.state().snapshot.bands[0].params.shape,
+            Shape::Bell,
+            "undone"
+        );
     }
 }
