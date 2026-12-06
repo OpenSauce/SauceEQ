@@ -205,8 +205,9 @@ fn slope_calls(mock: &MockBackend, band: BandId, from: usize) -> Vec<Call> {
         .collect()
 }
 
-// Each wheel event over the open menu is one host gesture (begin, set, end) and one undo state,
-// as the panel's slope-text wheel (`Message::PanelSlopeWheel`: one gesture per event, not grouped);
+// Each wheel event over the open menu is one host gesture (begin, set, end) and one undo state
+// (the panel's slope-text wheel, `Message::PanelSlopeWheel`, is also one gesture per event, but its
+// notches group into one undo step under the 525 ms rule);
 // the menu stays open and its model carries the live slope for the current row's text.
 #[test]
 fn row_wheel_over_the_menu_one_gesture_per_notch_menu_stays_open() {
