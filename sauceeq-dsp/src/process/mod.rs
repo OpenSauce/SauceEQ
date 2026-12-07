@@ -44,6 +44,12 @@
 //! marks the band; [`EqProcessor::auto_gain_target`] evaluates the marked bands and returns the
 //! linear target gain; `process` never evaluates it and does not apply it (the plug-in does).
 //!
+//! **Dynamic bands** ([`EqProcessor::set_dynamics`]): once per chunk a dynamic band reads its
+//! detector (fed with the plug-in's input, or the key, never the cascade), steps its move `g`
+//! and designs at its effective gain (`set_band`'s gain + `g`, held to ±30 dB) whenever the glide
+//! moves or `g` changed; with `g` back at 0.0 the band is the static band bit for bit
+//! (`dynamic.rs`).
+//!
 //! Real-time rules: no allocation, lock, I/O or panic path after [`EqProcessor::new`];
 //! state below 1e-20 is flushed after every block (denormal-safe without FTZ),
 //! non-finite state zeroes the band.
@@ -57,6 +63,7 @@
 pub mod auto_gain;
 #[cfg(test)]
 mod bit_exact;
+mod dynamic;
 #[cfg(test)]
 mod reference;
 mod solo;
@@ -65,15 +72,18 @@ mod tests;
 #[cfg(test)]
 mod timing;
 
+pub use dynamic::DynamicReadout;
 pub use solo::solo_listen_band;
 
 // The slope map is the band's (#41): `slope_index` gives a brickwall cut 10 (it never glides:
 // Brickwall ↔ a slope crossfades); `slope_from_index` only ever sees a glide's index, 0 … 9
 // (both ends a dB/oct slope; a brickwall's index is snapped, `retarget`).
 use crate::band::{
-    BandParams, MAX_BANDS, SLOPE_INDEX_DB, Shape, Slope, slope_from_index, slope_index,
+    BandParams, Dynamics, MAX_BANDS, SLOPE_INDEX_DB, Shape, Slope, slope_from_index, slope_index,
 };
+use crate::dynamics::{DEPTH_MAX, DEPTH_MIN};
 use crate::filter::{self, Biquad, Cache, Design, MAX_SECTIONS, Sections, Unsupported};
+use dynamic::BandDynamics;
 use std::ops::Range;
 
 /// Most channels the processor keeps state for; extra channels pass through.
@@ -659,6 +669,8 @@ struct Band {
     /// The pure calls this band's designs repeat (`filter::design_cached`:
     /// the same results as `filter::design`).
     cache: Cache,
+    /// Dynamics: settings, detector, move and the move the active set is designed at.
+    dynamics: BandDynamics,
 }
 
 impl Band {
@@ -678,6 +690,7 @@ impl Band {
         drag_live: false,
         slewing: false,
         cache: Cache::new(),
+        dynamics: BandDynamics::IDLE,
     };
 
     /// Sets `target` (clamped, `None` = unused): a glide within the active
@@ -690,6 +703,9 @@ impl Band {
         self.target = params;
         if params.map(|p| p.slope) != before {
             self.slewing |= self.drag_live;
+        }
+        if !self.capable() {
+            self.dynamics.discard();
         }
         let same = !self.restart && glides(self.wanted(), self.active.topology) && !self.jumps();
         match (self.fade_left > 0, same) {
@@ -720,6 +736,11 @@ impl Band {
         if let Some(p) = self.glide {
             self.smoother.snap(&p);
         }
+        let capable = self.capable();
+        match self.target {
+            Some(p) => self.dynamics.reset(capable, &p, fs),
+            None => self.dynamics.discard(),
+        }
     }
 
     /// A slope jump of [`JUMP_INDEX`] or more towards a gentler slope, or either way on a
@@ -739,6 +760,18 @@ impl Band {
             )
     }
 
+    /// Whether the band can run its dynamics: on (used, enabled, designable) with a gain shape.
+    fn capable(&self) -> bool {
+        matches!(self.wanted(), Topology::On(shape, _) if crate::dynamics::supports(shape))
+    }
+
+    /// [`Band::follow`] at the effective gain (the move added); the move is then designed.
+    fn follow_effective(&mut self, now: &BandParams, fs: f64, fade_len: usize) {
+        let effective = self.dynamics.effective(now);
+        self.follow(&effective, fs, fade_len);
+        self.dynamics.designed = self.dynamics.g();
+    }
+
     /// The topology `target` asks for.
     fn wanted(&self) -> Topology {
         match self.target {
@@ -751,13 +784,20 @@ impl Band {
     /// `target` when it is on, with the smoothers snapped to it.
     fn start_fade(&mut self, fs: f64, fade_len: usize) {
         let topology = self.wanted();
-        let (sections, structure) = match (topology, self.target) {
-            (Topology::On(..), Some(p)) => (
-                filter::design_cached(&p, DESIGN, fs, &mut self.cache).unwrap_or(Sections::EMPTY),
-                structure(&p),
-            ),
-            _ => (Sections::EMPTY, Path::OFF.structure),
+        // A change between two gain shapes keeps the move: the incoming set has it.
+        let (sections, structure, designed) = match (topology, self.target) {
+            (Topology::On(..), Some(p)) => {
+                let p = self.dynamics.effective(&p);
+                (
+                    filter::design_cached(&p, DESIGN, fs, &mut self.cache)
+                        .unwrap_or(Sections::EMPTY),
+                    structure(&p),
+                    self.dynamics.g(),
+                )
+            }
+            _ => (Sections::EMPTY, Path::OFF.structure, 0.0),
         };
+        self.dynamics.designed = designed;
         self.begin_fade(topology, structure, sections, fade_len);
         self.glide = self.target;
         if let Some(p) = self.glide {
@@ -816,7 +856,7 @@ impl Band {
         if self.smoother.moving() {
             return;
         }
-        self.follow(&p, fs, fade_len);
+        self.follow_effective(&p, fs, fade_len);
     }
 
     /// Re-designs the active set at `now` (a glide's chunk, or the target):
@@ -854,26 +894,39 @@ impl Band {
             && let Some(p) = self.glide
         {
             let now = self.smoother.params(&p);
-            self.follow(&now, fs, fade_len);
+            self.follow_effective(&now, fs, fade_len);
         }
     }
 
-    /// Chunk boundary: start a held change, step the smoothers and re-design
-    /// the active set from `glide` (never from a held `target`).
-    fn tick(&mut self, k: f64, fs: f64, fade_len: usize) {
+    /// Chunk boundary: start a held change, step the smoothers and the dynamics, and re-design
+    /// the active set from `glide` (never from a held `target`) when the glide moves or the
+    /// move changed. `depth`: the global Depth of the moves.
+    fn tick(&mut self, k: f64, fs: f64, fade_len: usize, depth: f64) {
         self.start_held(fs, fade_len);
-        if let (Topology::On(..), Some(p), true) =
-            (self.active.topology, self.glide, self.smoother.moving())
+        let mut now = None;
+        let mut glided = false;
+        if let (Topology::On(..), Some(p)) = (self.active.topology, self.glide) {
+            if self.smoother.moving() {
+                // A drag's slope: at most DRAG_SLEW·f0/100 index per second.
+                let slew = if self.slewing {
+                    DRAG_SLEW * p.freq_hz / 100.0 * CHUNK as f64 / fs
+                } else {
+                    f64::INFINITY
+                };
+                self.smoother.step(k, slew);
+                glided = true;
+            }
+            now = Some(self.smoother.params(&p));
+        }
+        let capable = self.capable();
+        match now {
+            Some(now) => self.dynamics.tick(capable, &now, fs, depth),
+            None => self.dynamics.discard(),
+        }
+        if let Some(now) = now
+            && (glided || self.dynamics.g() != self.dynamics.designed)
         {
-            // A drag's slope: at most DRAG_SLEW·f0/100 index per second.
-            let slew = if self.slewing {
-                DRAG_SLEW * p.freq_hz / 100.0 * CHUNK as f64 / fs
-            } else {
-                f64::INFINITY
-            };
-            self.smoother.step(k, slew);
-            let now = self.smoother.params(&p);
-            self.follow(&now, fs, fade_len);
+            self.follow_effective(&now, fs, fade_len);
         }
         if self.slewing && !self.drag_live && self.smoother.cur[3] == self.smoother.target[3] {
             self.slewing = false;
@@ -937,12 +990,16 @@ impl Band {
         self.fade_left = self.fade_left.saturating_sub(range.len());
     }
 
+    /// Block end: denormals flushed; non-finite sections or detector state zero the sections
+    /// and clear the dynamics (the next tick designs the band back to its static gain).
     fn flush(&mut self) {
         let fading = self.fade_left > 0;
-        if !(self.active.flush() & (!fading || self.old.flush())) {
+        let detector = self.dynamics.flush();
+        if !(self.active.flush() & (!fading || self.old.flush()) & detector) {
             self.active.state = Path::OFF.state;
             self.old.state = Path::OFF.state;
             self.active.hist_valid = false;
+            self.dynamics.guard();
         }
     }
 }
@@ -1027,6 +1084,8 @@ pub struct EqProcessor {
     /// Auto Gain's law: the dirty bits `set_band` sets, the per-band rows
     /// (one heap block, allocated here only) and the last target.
     auto_gain: auto_gain::AutoGain,
+    /// The global Depth of the dynamic moves (a factor, 1.0 = 100 %).
+    depth: f64,
 }
 
 impl EqProcessor {
@@ -1042,6 +1101,7 @@ impl EqProcessor {
             bands: [Band::UNUSED; MAX_BANDS],
             solo: Solo::NONE,
             auto_gain: auto_gain::AutoGain::new(),
+            depth: 1.0,
         };
         p.set_sample_rate(fs);
         p
@@ -1097,6 +1157,44 @@ impl EqProcessor {
         if self.solo.requested == Some(i) {
             self.update_solo();
         }
+    }
+
+    /// Band `i`'s dynamics (`None` = static), clamped ([`Dynamics::clamp`]). Call at block start,
+    /// like `set_band`. `None` releases a running move through the smoother; once the move and
+    /// the move the band is designed at are both 0.0 the band is the static band again. A band
+    /// that is off, unused or of a shape without gain ignores them. Does not mark Auto Gain (it
+    /// counts the static gain). Out-of-range `i` is ignored. Allocation-free.
+    pub fn set_dynamics(&mut self, i: usize, dynamics: Option<Dynamics>) {
+        if let Some(b) = self.bands.get_mut(i) {
+            b.dynamics.set(dynamics);
+        }
+    }
+
+    /// Whether band `i`'s detector reads the key given to [`EqProcessor::process_with_key`]
+    /// (`true`) or the plug-in's input (`false`, the default). On the sidechain with no key it
+    /// hears silence, so the band stays at rest (no fallback to the input). Kept across `reset`.
+    /// Out-of-range `i` is ignored. Allocation-free.
+    pub fn set_dynamic_source(&mut self, i: usize, sidechain: bool) {
+        if let Some(b) = self.bands.get_mut(i) {
+            b.dynamics.set_sidechain(sidechain);
+        }
+    }
+
+    /// The global Depth of the dynamic moves as a factor (1.0 = 100 %), clamped
+    /// [`DEPTH_MIN`] … [`DEPTH_MAX`], NaN → 1.0; default 1.0. The static gains get their Depth
+    /// from the caller (`BandParams::with_gain_scale` before `set_band`). Call at block start.
+    pub fn set_dynamic_depth(&mut self, depth: f64) {
+        self.depth = if depth.is_nan() {
+            1.0
+        } else {
+            depth.clamp(DEPTH_MIN, DEPTH_MAX)
+        };
+    }
+
+    /// Band `i`'s dynamics at its last chunk tick (move, level, threshold), or `None` while it
+    /// runs the static path. Cleared at once by `reset`, a rate change and a non-finite block.
+    pub fn dynamic_state(&self, i: usize) -> Option<DynamicReadout> {
+        self.bands.get(i).and_then(|b| b.dynamics.readout())
     }
 
     /// Whether a slope drag on band `i` is live (the plug-in: from the drag's first move to
@@ -1212,6 +1310,15 @@ impl EqProcessor {
     /// processed over their common length; further channels and the tail of
     /// longer ones are left unchanged.
     pub fn process(&mut self, channels: &mut [&mut [f32]]) {
+        self.process_with_key(channels, None);
+    }
+
+    /// [`EqProcessor::process`] with an optional key: a dynamic band whose source is the
+    /// sidechain ([`EqProcessor::set_dynamic_source`]) detects from `key` (silence when `None`)
+    /// over the same frame indices (samples past a key channel's end read as silence, channels past
+    /// [`MAX_CHANNELS`] are ignored); every other dynamic band detects from the input. The
+    /// detector reads up to the previous sample at each chunk tick: no latency.
+    pub fn process_with_key(&mut self, channels: &mut [&mut [f32]], key: Option<&[&[f32]]>) {
         let n_ch = channels.len().min(self.channels);
         let channels = channels.get_mut(..n_ch).unwrap_or_default();
         let frames = channels.iter().map(|c| c.len()).min().unwrap_or(0);
@@ -1221,14 +1328,25 @@ impl EqProcessor {
             let solo = self.solo.runs();
             if self.chunk_pos == 0 {
                 for b in &mut self.bands {
-                    b.tick(self.k, self.fs, self.fade_len);
+                    b.tick(self.k, self.fs, self.fade_len, self.depth);
                 }
                 if solo {
-                    self.solo.path.tick(self.k, self.fs, self.fade_len);
+                    self.solo
+                        .path
+                        .tick(self.k, self.fs, self.fade_len, self.depth);
                 }
             }
             let len = (CHUNK - self.chunk_pos).min(frames - done);
             let range = done..done + len;
+            // Detection on the input (still in `channels` until the write-back) or the key.
+            for b in &mut self.bands {
+                match (key, b.dynamics.uses_key()) {
+                    (Some(key), true) => b.dynamics.detect(key, range.clone()),
+                    // No key: the sidechain is silence (the band stays at rest).
+                    (None, true) => b.dynamics.detect::<&[f32]>(&[], range.clone()),
+                    (_, false) => b.dynamics.detect(channels, range.clone()),
+                }
+            }
             let mut bufs = [[0.0f64; CHUNK]; MAX_CHANNELS];
             let bufs = bufs.get_mut(..n_ch).unwrap_or_default();
             for (buf, ch) in bufs.iter_mut().zip(channels.iter()) {
