@@ -36,6 +36,7 @@ use sauceeq_dsp::units::{gain, q};
 
 use super::buttons::{self as b, PanelButton};
 use super::constants as k;
+use super::dynamics::wells;
 use super::placement::{self, BASE_DIAMETER};
 use super::{Dims, KnobId, Model, dynamics, gesture};
 use crate::app::Message;
@@ -849,6 +850,35 @@ pub(crate) struct State {
     valued: Cell<Option<Values>>,
     /// The pointer look the last event left ([`button_lit`]): a change requests a redraw.
     lit: Option<Lit>,
+    /// Ctrl (Cmd on macOS) held: a press on a value well resets it.
+    command: bool,
+    /// The dynamics section's value wells: their press, their own cache (a drag redraws them,
+    /// not the block), what it drew, and the pointer look the last event left.
+    wells: wells::Press,
+    wells_cache: canvas::Cache,
+    welled: Cell<Option<WellFace>>,
+    well_lit: Option<(wells::Well, Tint)>,
+}
+
+/// What the value wells show besides geometry: the shown band's settings and dims, their
+/// pointer look, the band's pop and the palette.
+type WellFace = (
+    crate::backend::params::BandDynamics,
+    Dims,
+    Option<(wells::Well, Tint)>,
+    Color,
+    &'static theme::Palette,
+);
+
+/// The value well lit for `m`'s open section: the one a press holds (pressed), else the one
+/// under block-local `at` with no press held and no menu open (pointed at).
+fn well_lit(state: &State, m: &Model, at: Option<Point>) -> Option<(wells::Well, Tint)> {
+    if let Some(w) = state.wells.held() {
+        return Some((w, Tint::Pressed));
+    }
+    let free = state.buttons.taken == 0 && state.buttons.passed == 0 && m.menu.is_none();
+    let w = at.and_then(|p| wells::Well::under(p, m)).filter(|_| free)?;
+    Some((w, Tint::Pointed))
 }
 
 impl State {
@@ -989,8 +1019,20 @@ impl Widget<Message, Theme, Renderer> for Panel {
                 let inside = centre
                     .zip(at)
                     .is_some_and(|(c, p)| state.takes((h, w), regions, c, p, on));
-                // The block just widened or narrowed: a press on it is taken and does nothing.
+                // The block just widened or narrowed: a press on it is taken and does nothing. It
+                // is still the panel's press, on no button: its moves and release stay here, a
+                // button left pressed by a lost release is cleared, and a held ⏻ whose release
+                // was lost is taken back (routing rule 1), and so is a value well's press (its drag
+                // ends: with no section the wells only end a held press).
                 if self.settling && inside && matches!(e, mouse::Event::ButtonPressed(_)) {
+                    let (_, button) = state.buttons.route_button(e, inside, None);
+                    if let Some(button) = button {
+                        shell.publish(button.message(size));
+                    }
+                    let cx = wells::Context::default();
+                    for (well, input) in state.wells.on_mouse(e, None, cx) {
+                        shell.publish(Message::PanelWell { well, input, size });
+                    }
                     shell.capture_event();
                     return;
                 }
@@ -998,6 +1040,28 @@ impl Widget<Message, Theme, Renderer> for Panel {
                 let (route, button) = state.buttons.route_button(e, inside, on);
                 if let Some(button) = button {
                     shell.publish(button.message(size));
+                }
+                // The dynamics section's value wells: drag, wheel, reset, typed entry.
+                let section = self.model.filter(|m| dynamics::open_on(m, regions));
+                let local = centre.zip(at).map(|(c, p)| {
+                    let o = origin_at(c, h, regions);
+                    Point::new(p.x - o.x, p.y - o.y)
+                });
+                let cx = wells::Context {
+                    at: local,
+                    inside,
+                    wheel_free: route.knobs,
+                    shift: state.shift,
+                    command: state.command,
+                    t_ms: state.wheel_ms(Instant::now()) as f64,
+                };
+                for (well, input) in state.wells.on_mouse(e, section.as_ref(), cx) {
+                    shell.publish(Message::PanelWell { well, input, size });
+                }
+                let lit = section.and_then(|m| well_lit(state, &m, local));
+                if lit != state.well_lit {
+                    state.well_lit = lit;
+                    shell.request_redraw();
                 }
                 // The steps' and wells' pointed-at and pressed tints are drawn
                 // from the pointer and the press: a change redraws.
@@ -1023,6 +1087,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
             _ => {
                 if let Some(m) = held {
                     state.shift = m.shift();
+                    state.command = m.command();
                 }
                 Route {
                     knobs: true,
@@ -1157,6 +1222,22 @@ impl Widget<Message, Theme, Renderer> for Panel {
             draw_under(f, size, a0, (&m, lit), regions)
         });
         renderer.with_translation(shift, |r| r.draw_geometry(under));
+        // The section's value wells, live: their own cache, so a drag redraws them only.
+        if dynamics::open_on(&m, regions) && regions.panel_body == PanelBody::Block {
+            let local = cursor.position_in(bounds).map(|p| {
+                let o = origin_at(c, h, regions);
+                Point::new(p.x - o.x, p.y - o.y)
+            });
+            let lit = well_lit(state, &m, local);
+            let face = (m.dynamics, m.dims, lit, tint(&m), theme::palette());
+            if state.welled.replace(Some(face)) != Some(face) {
+                state.wells_cache.clear();
+            }
+            let drawn = state.wells_cache.draw(renderer, frame, |f| {
+                wells::draw(f, origin_at(a0, h, regions), &m, lit, tint(&m));
+            });
+            renderer.with_translation(shift, |r| r.draw_geometry(drawn));
+        }
         // The value lines, live: from the shown band's values, which a knob
         // turn sets on each move.
         let palette = theme::palette();

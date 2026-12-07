@@ -229,8 +229,8 @@ pub enum Action {
     SetBand(BandId, BandParams),
     /// Gives a band these dynamics settings (clamped, `BandDynamics::clamp`) inside the open
     /// gesture: each of the nine that differs is written and reaches the host — among those a
-    /// `BeginGesture` of this batch opened for the band, or every one with none named (a gesture
-    /// begun in an earlier batch).
+    /// `BeginGesture` or a `ContinueGesture` of this batch named for the band; with none named,
+    /// nothing (a continuing drag names its ids, so a host change to the others stays).
     SetDynamics(BandId, crate::backend::params::BandDynamics),
     /// Closes the gesture opened on these parameters.
     EndGesture(Vec<ParamId>),
@@ -1094,8 +1094,9 @@ pub fn apply(actions: &[Action], eq: &mut EqState, backend: &dyn ParamBackend) {
 }
 
 /// [`Action::SetDynamics`]: each of `band`'s nine dynamics ids whose value in `to` (clamped)
-/// differs from the current one is written and sent — among the ids of `band` a `BeginGesture` of
-/// this batch opened (`open`), or all nine when it opened none of them.
+/// differs from the current one is written and sent — among the ids of `band` this batch named
+/// (`open`: its `BeginGesture` or `ContinueGesture`); none when it named none of them, so nothing
+/// is sent outside a gesture and a host change to an id the gesture does not hold stays.
 fn set_dynamics(
     eq: &mut EqState,
     backend: &dyn ParamBackend,
@@ -1116,8 +1117,7 @@ fn set_dynamics(
         (BandParam::DetLow, ParamValue::Float(to.low_hz)),
         (BandParam::DetHigh, ParamValue::Float(to.high_hz)),
     ];
-    let any = values.iter().any(|&(bp, _)| named(bp));
-    for (bp, new) in values.into_iter().filter(|&(bp, _)| !any || named(bp)) {
+    for (bp, new) in values.into_iter().filter(|&(bp, _)| named(bp)) {
         let p = ParamId::Band(band, bp);
         if !eq.snapshot.get(p).same_as(new) && eq.snapshot.set(p, new) {
             backend.set(p, new);

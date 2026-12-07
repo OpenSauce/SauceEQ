@@ -2,7 +2,10 @@
 //! dynamic, its parts' places, which of them take input, and what its switches do. Pure.
 //!
 //! Places are block-local px from the block's top-left (the panel origin). The section's value
-//! wells, their gestures and the live line are drawn and handled by their own modules.
+//! wells, their gestures and the live line are drawn and handled by their own modules
+//! ([`wells`]).
+
+pub mod wells;
 
 use iced::Point;
 use sauceeq_dsp::band::BandId;

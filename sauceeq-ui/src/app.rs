@@ -521,6 +521,15 @@ pub enum Message {
     /// A wheel turn on the panel's slope text: its notches (up positive), Shift
     /// (`panel::widget::slope_wheel`) and its time, whole ms on the panel's own clock.
     PanelSlopeWheel { notches: f32, fine: bool, t_ms: u64 },
+    /// A pointer input on a dynamics value well (`panel::dynamics::wells::Press`), with the window
+    /// size: `panel::gesture::well`, or its typed field opened.
+    PanelWell {
+        well: panel::dynamics::wells::Well,
+        input: panel::dynamics::wells::Input,
+        size: Size,
+    },
+    /// The open dynamics well field's layer (`entry::dynamics`).
+    DynEntry(entry::dynamics::Event),
     /// The open menu's layer: a row chosen or a press outside (`crate::menus`).
     Menu(menus::Event),
     /// The window was resized to this logical size (the editor persists it;
@@ -1364,6 +1373,9 @@ pub struct SauceApp {
     /// The open output gain or Depth field (`entry::output`; never open beside [`Self::entry`] or
     /// the save field: opening it closes a value field, and an open field takes every press).
     output_entry: Option<entry::output::Open>,
+    /// The open field of a dynamics value well (`entry::dynamics`; opening it closes a value
+    /// field and an output field).
+    dyn_entry: Option<entry::dynamics::Open>,
     /// The open preset save field (never open beside [`Self::entry`]: opening it closes that
     /// field, and while it is open its layer takes every press, so no value field opens).
     save_field: Option<entry::save::Open>,
@@ -1574,6 +1586,7 @@ impl SauceApp {
             box_edit: param_display::edit::Edit::default(),
             entry: None,
             output_entry: None,
+            dyn_entry: None,
             save_field: None,
             save_field_job: None,
             undo: UndoGate::default(),
@@ -2280,6 +2293,23 @@ impl SauceApp {
                         .apply(Owner::OneShot, &actions, &mut self.state, backend);
                 }
             }
+            // A drag is one gesture across its messages, a wheel turn or a reset one of its own
+            // (no wheel burst, as the band knobs'); a double-click on the value opens its field.
+            Message::PanelWell { well, input, size } => {
+                self.window = size;
+                if input == panel::dynamics::wells::Input::Entry {
+                    if let Some(open) = entry::dynamics::open(&self.state, well) {
+                        (self.entry, self.output_entry) = (None, None);
+                        self.dyn_entry = Some(open);
+                    }
+                } else {
+                    let actions = panel::gesture::well(&mut self.panel, &self.state, well, input);
+                    let backend = self.backend.as_ref();
+                    self.undo
+                        .apply(Owner::Panel, &actions, &mut self.state, backend);
+                }
+            }
+            Message::DynEntry(event) => self.on_dyn_entry(event),
             Message::PanelCancel { button } => {
                 if button == panel::PanelButton::Bypass {
                     self.cancel_bypass(false);
@@ -2473,6 +2503,11 @@ impl SauceApp {
         let stale = |o: &entry::Open| entry::stale(&self.state, o, self.window, self.regions);
         if self.entry.as_ref().is_some_and(stale) {
             self.entry = None;
+        }
+        let (eq, window, regions) = (&self.state, self.window, self.regions);
+        let dyn_stale = |o: &entry::dynamics::Open| entry::dynamics::stale(eq, o, window, regions);
+        if self.dyn_entry.as_ref().is_some_and(dyn_stale) {
+            self.dyn_entry = None;
         }
         // An output field closes untouched once it has no place, or its drawer is no longer open.
         if self
@@ -2780,6 +2815,7 @@ impl SauceApp {
         self.menus.close();
         self.entry = None;
         self.output_entry = None;
+        self.dyn_entry = None;
         self.save_field = None;
         self.delete_confirm = None;
         self.end_open_presses();
@@ -2986,6 +3022,7 @@ impl SauceApp {
             || self.context.is_open()
             || self.entry.is_some()
             || self.output_entry.is_some()
+            || self.dyn_entry.is_some()
             || self.save_field.is_some()
             || self.about.is_some()
             || self.delete_confirm.is_some()
@@ -3565,10 +3602,11 @@ impl SauceApp {
         );
         // The typed-entry layer above every other one (`crate::entry::layer`): the save field
         // while it is open (no value field is then), else a value field or nothing.
-        let entry = match (&self.save_field, &self.output_entry) {
-            (Some(open), _) => entry::save::view(regions, open),
-            (None, Some(open)) => entry::output::view(regions, open),
-            (None, None) => entry::layer::view(&self.state, regions, self.entry.as_ref()),
+        let entry = match (&self.save_field, &self.output_entry, &self.dyn_entry) {
+            (Some(open), _, _) => entry::save::view(regions, open),
+            (None, Some(open), _) => entry::output::view(regions, open),
+            (None, None, Some(open)) => entry::dynamics::view(&self.state, regions, open),
+            (None, None, None) => entry::layer::view(&self.state, regions, self.entry.as_ref()),
         };
         // The hover panels above the bars, below the lists, menus and the entry field.
         let hover = crate::hoverpanel::layer::view(
@@ -3685,6 +3723,43 @@ impl SauceApp {
     #[must_use]
     pub fn entry(&self) -> Option<&entry::Open> {
         self.entry.as_ref()
+    }
+
+    /// The open field of a dynamics value well.
+    #[must_use]
+    pub fn dyn_entry(&self) -> Option<&entry::dynamics::Open> {
+        self.dyn_entry.as_ref()
+    }
+
+    /// A dynamics value well's field (`entry::dynamics`): its commit applied first through
+    /// `panel::gesture::well_typed` as [`Owner::Panel`] (one undo state, balanced host begin /
+    /// end), then the field closes, stays (invalid text, selected again) or Tab opens the next.
+    fn on_dyn_entry(&mut self, event: entry::dynamics::Event) {
+        use entry::dynamics as d;
+        let Some(open) = self.dyn_entry.as_mut() else {
+            return;
+        };
+        let handled = match event {
+            d::Event::Input(text) => return open.set_text(text),
+            d::Event::Field(event) => d::handle(open, &self.state, &event),
+            d::Event::Away => d::away(open, &self.state),
+        };
+        if let Some((well, value)) = handled.apply {
+            let actions = panel::gesture::well_typed(&mut self.panel, &self.state, well, value);
+            let backend = self.backend.as_ref();
+            self.undo
+                .apply(Owner::Panel, &actions, &mut self.state, backend);
+        }
+        let keep = match handled.then {
+            entry::Then::Stay => true,
+            entry::Then::Close => false,
+            entry::Then::Tab(dir) => {
+                (self.dyn_entry.as_mut()).is_some_and(|open| d::tab(open, &self.state, dir))
+            }
+        };
+        if !keep {
+            self.dyn_entry = None;
+        }
     }
 
     /// Opens the typed-entry field `field` of `band` at `place` (the panel's knobs, the parameter
@@ -3830,6 +3905,7 @@ impl SauceApp {
             covered: self.menus.open().is_some()
                 || self.entry.is_some()
                 || self.output_entry.is_some()
+                || self.dyn_entry.is_some()
                 || self.save_field.is_some()
                 || self.delete_confirm.is_some(),
             // `Save as`'s field and the button's only: `Save` at rest beside Rename's (E-3).
