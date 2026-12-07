@@ -88,7 +88,7 @@ use crate::band::{
 };
 use crate::dynamics::{DEPTH_MAX, DEPTH_MIN};
 use crate::filter::{self, Biquad, Cache, Design, MAX_SECTIONS, Sections, Unsupported};
-use dynamic::{BandDynamics, Pass, Tuning};
+use dynamic::{BandDynamics, Pass, PoleTrend, Tuning};
 use std::ops::Range;
 
 /// Most channels the processor keeps state for; extra channels pass through.
@@ -461,9 +461,23 @@ impl Ramp {
         1.0 - (r + 1).min(self.len) as f64 / self.len as f64
     }
 
+    /// [`Ramp::left`] at ramp samples `pos …` for a run of up to [`CHUNK`] samples: computed
+    /// once per run for every section (one division per sample, not per sample and section).
+    fn lefts(&self) -> [f64; CHUNK] {
+        let mut u = [0.0; CHUNK];
+        for (j, v) in u.iter_mut().enumerate() {
+            *v = self.left(self.pos + j);
+        }
+        u
+    }
+
     /// Section `new` at ramp sample `r`, `d` = `from − new`.
     fn at(&self, new: &Biquad, d: &Biquad, r: usize) -> Biquad {
-        let u = self.left(r);
+        Ramp::at_left(new, d, self.left(r))
+    }
+
+    /// Section `new` with `u` = [`Ramp::left`] of `d` = `from − new` left.
+    fn at_left(new: &Biquad, d: &Biquad, u: f64) -> Biquad {
         if u == 0.0 {
             return *new;
         }
@@ -602,6 +616,7 @@ impl Path {
     /// [`Path::run`] during a ramp: each sample's coefficients from [`Ramp::at`].
     fn run_ramp(&mut self, ch: usize, buf: &mut [f64]) {
         let r = self.ramp;
+        let lefts = r.lefts();
         let (Some(state), Some(hist)) = (self.state.get_mut(ch), self.hist.get_mut(ch)) else {
             return;
         };
@@ -614,7 +629,8 @@ impl Path {
             let d = minus(f, s);
             let [mut z1, mut z2] = *z;
             for (j, x) in buf.iter_mut().enumerate() {
-                let c = r.at(s, &d, r.pos + j);
+                let u = lefts.get(j).copied().unwrap_or_else(|| r.left(r.pos + j));
+                let c = Ramp::at_left(s, &d, u);
                 let y = c.b0 * *x + z1;
                 z1 = c.b1 * *x - c.a1 * y + z2;
                 z2 = c.b2 * *x - c.a2 * y;
@@ -629,6 +645,7 @@ impl Path {
     /// channels.
     fn run_both_ramp(&mut self, x0: &mut [f64], x1: &mut [f64]) {
         let r = self.ramp;
+        let lefts = r.lefts();
         let [st0, st1] = &mut self.state;
         let [h0, h1] = &mut self.hist;
         let (mut n0, mut n1) = (h0.iter_mut(), h1.iter_mut());
@@ -643,7 +660,8 @@ impl Path {
             let [mut p1, mut p2] = *z0;
             let [mut q1, mut q2] = *z1;
             for (j, (x, u)) in x0.iter_mut().zip(x1.iter_mut()).enumerate() {
-                let c = r.at(s, &d, r.pos + j);
+                let w = lefts.get(j).copied().unwrap_or_else(|| r.left(r.pos + j));
+                let c = Ramp::at_left(s, &d, w);
                 let y = c.b0 * *x + p1;
                 p1 = c.b1 * *x - c.a1 * y + p2;
                 p2 = c.b2 * *x - c.a2 * y;
@@ -879,8 +897,11 @@ struct Band {
     /// Dynamics: settings, detector, move and the move the active set is designed at.
     dynamics: BandDynamics,
     /// Filter designs this band's re-designs have run ([`EqProcessor::redesigns`]): every
-    /// design `follow_effective` runs, both of a bounded tick's. Never reset; wraps.
+    /// design `follow_effective` runs. Never reset; wraps.
     redesigns: u64,
+    /// How the slowest pole moved with the move over the last bounded re-design: the onset
+    /// bound's next step without a design to read the new poles.
+    trend: PoleTrend,
 }
 
 impl Band {
@@ -902,6 +923,7 @@ impl Band {
         cache: Cache::new(),
         dynamics: BandDynamics::IDLE,
         redesigns: 0,
+        trend: PoleTrend::NONE,
     };
 
     /// Sets `target` (clamped, `None` = unused): a glide within the active
@@ -917,6 +939,7 @@ impl Band {
         }
         if !self.capable() {
             self.dynamics.discard();
+            self.trend = PoleTrend::NONE;
         }
         let same = !self.restart && glides(self.wanted(), self.active.topology) && !self.jumps();
         match (self.fade_left > 0, same) {
@@ -952,6 +975,7 @@ impl Band {
             Some(p) => self.dynamics.reset(capable, &p, fs),
             None => self.dynamics.discard(),
         }
+        self.trend = PoleTrend::NONE;
     }
 
     /// A slope jump of [`JUMP_INDEX`] or more towards a gentler slope, or either way on a
@@ -986,8 +1010,11 @@ impl Band {
     /// A moving band (`g` or the designed move not 0.0, the ramp's test; at rest the band is the
     /// static band) moves its designed move towards `g` by at most [`dynamic::tau_step`] of the
     /// slower of the active design and the new one (a rest design at 0 dB is identities,
-    /// so the new one counts too); when the new design's poles ask for a smaller step, the
-    /// move is designed once more at that step (at most two designs). A move that crosses a
+    /// so the new one counts too). The new design's poles come from the trend the last bounded
+    /// re-design measured ([`PoleTrend`]), so a bounded tick designs once; without a trend
+    /// (the first bounded tick after rest, a glide, a regroup, an identity design) the move is
+    /// designed at the active design's step to read them, and once more at their smaller
+    /// step when they ask for one (at most two designs). A move that crosses a
     /// Bell's regrouping boundary lands on the boundary's new side, found by a fixed
     /// [`BISECT_STEPS`] bisection, so the outgoing and incoming designs agree where the state is
     /// re-derived (boundary-first); the next ticks go on as `Keep`.
@@ -1009,25 +1036,43 @@ impl Band {
             _ => g,
         };
         let mut designed = None;
+        let tau_from = if bounded {
+            pole_tau(self.active.sections.as_slice())
+        } else {
+            1.0
+        };
         if bounded {
-            m = dynamic::toward(
-                base,
-                g,
-                dynamic::tau_step(pole_tau(self.active.sections.as_slice()), dt),
-            );
-            let p = self.dynamics.effective_at(now, m);
-            let tried = if m != base {
-                self.redesigns = self.redesigns.wrapping_add(1);
-                filter::design_cached(&p, DESIGN, fs, &mut self.cache).ok()
-            } else {
-                None
-            };
-            if let Some(s) = tried {
-                let limit = dynamic::tau_step(pole_tau(s.as_slice()), dt);
-                if (m - base).abs() > limit {
-                    m = dynamic::toward(base, g, limit);
-                } else {
-                    designed = Some((m, s));
+            match self.trend.step(now, base, g, tau_from, dt) {
+                Some(s) => {
+                    m = dynamic::toward(base, g, s);
+                    if m == base {
+                        self.trend.idle(tau_from, dt);
+                        return;
+                    }
+                }
+                None => {
+                    // No trend for this design: read the new design's poles from a design at
+                    // the active design's step (less the debt), and design once more at their
+                    // smaller step (less the debt) when they ask for one. A debt of a step or
+                    // more holds the move at `base` (a glide still follows its params there);
+                    // the landing pays it.
+                    self.trend.forget();
+                    m = dynamic::toward(base, g, self.trend.first_step(tau_from, dt).max(0.0));
+                    let p = self.dynamics.effective_at(now, m);
+                    let tried = if m != base {
+                        self.redesigns = self.redesigns.wrapping_add(1);
+                        filter::design_cached(&p, DESIGN, fs, &mut self.cache).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(s) = tried {
+                        let limit = self.trend.first_step(pole_tau(s.as_slice()), dt);
+                        if (m - base).abs() > limit {
+                            m = dynamic::toward(base, g, limit.max(0.0));
+                        } else {
+                            designed = Some((m, s));
+                        }
+                    }
                 }
             }
         }
@@ -1059,6 +1104,15 @@ impl Band {
         let sections = designed.and_then(|(at, s)| (at == m).then_some(s));
         if self.follow(&p, sections, fs, fade_len, ramp) {
             self.dynamics.designed_to(m);
+            if bounded {
+                let tau_to = pole_tau(self.active.sections.as_slice());
+                self.trend.landed(now, (base, tau_from), (m, tau_to), dt);
+                // A regroup's `τp` jumps, so it teaches no trend; a band back at rest departs
+                // again without one. Both keep the debt.
+                if change != Change::Keep || !self.dynamics.moving() {
+                    self.trend.forget();
+                }
+            }
         }
     }
 
@@ -1243,7 +1297,10 @@ impl Band {
         let hold = self.fade_left > 0 && self.old.topology == Topology::Off;
         match now {
             Some(now) => self.dynamics.tick(capable, &now, fs, pass, hold),
-            None => self.dynamics.discard(),
+            None => {
+                self.dynamics.discard();
+                self.trend = PoleTrend::NONE;
+            }
         }
         // After the guard (state zeroed) the next re-design steps, as a reset band would; the
         // flag lives one tick only, so a band at rest at the guard ramps its next move.

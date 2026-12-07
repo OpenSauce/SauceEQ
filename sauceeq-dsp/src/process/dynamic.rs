@@ -52,6 +52,106 @@ pub(super) fn tau_step(tau: f64, dt: usize) -> f64 {
     TAU_BOUND_R * dt as f64 / tau
 }
 
+/// How a band's slowest pole moves with its move, learnt from its last bounded re-design: the
+/// onset bound's step for the next one without designing to read the new design's `τp`.
+///
+/// The bound asks a step `s` to keep `s ≤ TAU_BOUND_R · dt / τp` for the slower of the active
+/// design and the new one. With `τp(base + s) = τp(base) · e^(c·s)` (`c` = d ln τp / d move in
+/// the step's direction, measured over the last step), `s = L / (1 + c·L)`, `L` the active
+/// design's step, keeps it (`s·e^(c·s) ≤ L` for every `c ≥ 0`); moving towards faster poles
+/// (`c ≤ 0`) the active design is the slower and `s = L`. What the new design's poles then
+/// ask is checked once it is made: a step past it is owed and taken off the next steps
+/// ([`PoleTrend::landed`]), with or without a trend.
+///
+/// What is guaranteed: every bounded tick leaves the debt `d' ≥ d + |move| − B` (`B` the
+/// bound's own step for that tick, from the slower of its two designs; a tick that does not
+/// move pays `B`), and a new debt is at most that tick's prediction error, less than one step
+/// of the active design. Summed, the moves over any run of bounded ticks stay inside the
+/// bound's steps over it plus the debt at its end: plus one step's error. A glide, a regroup,
+/// an identity design or a stay at rest drops only the trend, never the debt; only a reset
+/// or a band leaving dynamics ([`PoleTrend::NONE`]) clears it. A tick that does not reach
+/// [`PoleTrend`] (within the skip, held behind a fade) pays nothing, which only keeps the
+/// next steps smaller.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PoleTrend {
+    /// The params (before the move) and the designed move the trend was measured to, its
+    /// d ln τp / d move per dB: valid only while the band is still there.
+    known: Option<(BandParams, f64, f64)>,
+    /// dB the moves went past the bound so far (≥ 0).
+    debt: f64,
+}
+
+impl PoleTrend {
+    pub(super) const NONE: PoleTrend = PoleTrend {
+        known: None,
+        debt: 0.0,
+    };
+
+    /// The bounded step from the designed move `base` towards `g` for a band at `now` whose
+    /// active design's slowest pole is `tau` samples, over `dt` samples, less the debt (0: the
+    /// tick pays instead of moving); `None` when the trend does not know this design (the
+    /// first bounded tick after rest or a reset, a glide, a regroup, an identity design): the
+    /// caller designs to read the new design's `τp`, from [`PoleTrend::first_step`].
+    pub(super) fn step(
+        &self,
+        now: &BandParams,
+        base: f64,
+        g: f64,
+        tau: f64,
+        dt: usize,
+    ) -> Option<f64> {
+        let (p, at, slope) = self.known?;
+        if p != *now || at != base || tau <= 1.0 {
+            return None;
+        }
+        let l = tau_step(tau, dt) - self.debt;
+        if l <= 0.0 {
+            return Some(0.0);
+        }
+        let c = if g > base { slope } else { -slope };
+        Some(if c > 0.0 { l / (1.0 + c * l) } else { l })
+    }
+
+    /// A bounded re-design that kept its structure (a regroup's `τp` jumps, so it teaches no
+    /// trend: [`PoleTrend::forget`]) landed: `from` = (the designed move before, the active
+    /// design's `τp`), `to` = (the move it landed on, the new design's `τp`), over `dt` samples.
+    /// Records the trend and the debt; every bounded landing comes here, a regroup's too (its
+    /// caller then forgets the trend, keeping the debt). The debt is kept on an identity
+    /// design as well: its step is the other design's, so what it owes is still exact, and
+    /// writing it off would let a run of ticks pass the bound by more than one step's error.
+    pub(super) fn landed(&mut self, now: &BandParams, from: (f64, f64), to: (f64, f64), dt: usize) {
+        let ((base, tau_from), (m, tau_to)) = (from, to);
+        let owed = self.debt + (m - base).abs() - tau_step(tau_from.max(tau_to), dt);
+        self.debt = owed.max(0.0);
+        let slope = (tau_to / tau_from).ln() / (m - base);
+        self.known =
+            (tau_from > 1.0 && tau_to > 1.0 && slope.is_finite()).then_some((*now, m, slope));
+    }
+
+    /// A bounded tick without a trend: the active design's step less the debt (≤ 0: the tick
+    /// does not move and pays one step).
+    pub(super) fn first_step(&self, tau: f64, dt: usize) -> f64 {
+        tau_step(tau, dt) - self.debt
+    }
+
+    /// The debt in dB (≥ 0): what the moves went past the bound and the next steps still owe.
+    #[cfg(test)]
+    pub(super) fn owed(&self) -> f64 {
+        self.debt
+    }
+
+    /// The trend dropped, the debt kept: the next bounded tick designs to read `τp` and still
+    /// takes the debt off its step.
+    pub(super) fn forget(&mut self) {
+        self.known = None;
+    }
+
+    /// A bounded tick that did not move: the debt is paid by one step of `tau`.
+    pub(super) fn idle(&mut self, tau: f64, dt: usize) {
+        self.debt = (self.debt - tau_step(tau, dt)).max(0.0);
+    }
+}
+
 /// `from` moved towards `to` by at most `step` dB: `to` itself (bit for bit) once within
 /// reach, so a release ends on exactly 0.0.
 pub(super) fn toward(from: f64, to: f64, step: f64) -> f64 {
@@ -137,6 +237,9 @@ pub(super) struct BandDynamics {
     /// The move before this stride tick's smoother step: a move equal to it holds still, so
     /// the skip lets it land ([`BandDynamics::wants_design`]).
     held_g: f64,
+    /// The move's target at the last stride tick is 0.0 (a release): the skip is off, so the
+    /// final approach to the static band designs every tick ([`BandDynamics::wants_design`]).
+    releasing_to_0: bool,
     readout: DynamicReadout,
     /// The next re-design steps (no ramp): the guard zeroed the sections' state, so the band
     /// recovers like a reset one.
@@ -156,6 +259,7 @@ impl BandDynamics {
         times_for: None,
         designed: 0.0,
         held_g: 0.0,
+        releasing_to_0: false,
         step_next: false,
         readout: DynamicReadout {
             move_db: 0.0,
@@ -221,6 +325,8 @@ impl BandDynamics {
         self.smoother.reset();
         self.auto = None;
         self.designed = 0.0;
+        self.held_g = 0.0;
+        self.releasing_to_0 = false;
         self.step_next = false;
     }
 
@@ -334,6 +440,7 @@ impl BandDynamics {
             self.times_for = Some(key);
         }
         self.held_g = self.g();
+        self.releasing_to_0 = target == 0.0;
         if !hold {
             self.smoother.step(target, self.times, dt);
         }
@@ -351,10 +458,16 @@ impl BandDynamics {
     /// tick's step), so a designed move that trails by `skip_db` or more re-designs each stride
     /// tick, however small the onset bound's step ([`TAU_BOUND_R`]). A move that holds still
     /// this tick, or is back at 0.0, always re-designs: every band lands on its move exactly,
-    /// and a release ends exactly static.
+    /// and a release ends exactly static. While the move's target is 0.0 (a release) nothing
+    /// is skipped: the approach to the static band designs every tick, so its small steps do
+    /// not land as rare 0.05 dB ones (`b2_the_skip_on_a_release_to_0` measures the zipper).
     pub(super) fn wants_design(&self, skip_db: f64) -> bool {
         let g = self.g();
-        g != self.designed && (g == 0.0 || g == self.held_g || (g - self.designed).abs() >= skip_db)
+        g != self.designed
+            && (g == 0.0
+                || g == self.held_g
+                || self.releasing_to_0
+                || (g - self.designed).abs() >= skip_db)
     }
 
     /// Whether the next re-design must step (the guard ran since the last tick); consumed by

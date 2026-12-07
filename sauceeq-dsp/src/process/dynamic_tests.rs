@@ -278,17 +278,17 @@ fn release_zipper(t: Tuning, release_pct: f64) -> ReleaseZipper {
 }
 
 /// The skip's release to 0 at release 0, 50 and 100 % (measured 2026-12-07, dB re the −50 dBFS
-/// tone): each skipped move lands as one ramped step of just over 0.05 dB (0.0511 / 0.0503 /
-/// 0.0502 dB; skip off 0.0015 / 0.0010 / 0.0010, `SNAP_DB`), the last one onto exactly 0.0.
-/// The zipper against the per-sample design is −55.55 / −49.07 / −49.31 dB (largest sample step
-/// −52.96 / −48.02 / −60.24; skip off −82.71 / −81.49 / −78.30), against the skip-off run
-/// −44.88 / −44.88 / −44.86 dB (the 0.05 dB lag itself; largest step −61.64 / −62.56 /
-/// −60.29). Stepping every tick without the skip is −62.68 / −70.16 / −74.53 dB: on a release
-/// the skip's rarer 0.05 dB landings zip more than stepping its 0.001 dB ticks. With stride 2 as
-/// well (the shipped tuning): zipper −46.29 / −57.61 / −69.42 dB (largest step −51.20 / −62.37 /
-/// −79.16), against skip off −44.91 / −44.84 / −44.83 (largest step −62.62 / −62.53 / −62.51),
-/// landing 0.0518 / 0.0507 / 0.0502 dB. Pinned for both: zipper ≤ −45 dB, against skip off
-/// ≤ −44 dB, largest steps ≤ −45 dB, landing ≤ 0.052 dB.
+/// tone). The skip is off while the move's target is 0.0, so a release designs every tick: the
+/// shipped tuning (skip and stride 2) has zipper −79.81 / −78.52 / −82.14 dB against the
+/// per-sample design (largest sample step −84.75 / −83.30 / −91.87), −69.54 / −76.66 / −80.23 dB
+/// against the skip-off run (largest step −87.22 / −91.16 / −89.02), landing 0.0030 / 0.0014 /
+/// 0.0010 dB; the skip alone is the skip-off run's zipper (−82.71 / −81.49 / −78.30 dB, landing
+/// 0.0015 / 0.0010 / 0.0010). Before that rule each skipped move landed as one ramped step of
+/// just over 0.05 dB: shipped zipper −46.29 / −57.61 / −69.42 dB, against skip off −44.91 /
+/// −44.84 / −44.83 (the 0.05 dB lag itself), landing 0.0518 / 0.0507 / 0.0502 dB; the skip alone
+/// −55.55 / −49.07 / −49.31 dB. Stepping every tick without the skip is −62.68 / −70.16 / −74.53
+/// dB. Pinned for both: zipper and largest steps ≤ −75 dB, against skip off ≤ −65 dB, landing
+/// ≤ 0.005 dB.
 #[test]
 fn b2_the_skip_on_a_release_to_0() {
     for release_pct in [0.0, 50.0, 100.0] {
@@ -317,11 +317,11 @@ fn b2_the_skip_on_a_release_to_0() {
         );
         for (name, r) in [("skip", &on), ("skip and stride 2", &both)] {
             let t = format!("{release_pct} % {name}");
-            assert!(r.zipper <= -45.0, "{t}: {:.2}", r.zipper);
-            assert!(r.zipper_step <= -45.0, "{t}: {:.2}", r.zipper_step);
-            assert!(r.off <= -44.0, "{t}: {:.2}", r.off);
-            assert!(r.off_step <= -45.0, "{t}: {:.2}", r.off_step);
-            assert!(r.landing <= 0.052, "{t}: {:.4}", r.landing);
+            assert!(r.zipper <= -75.0, "{t}: {:.2}", r.zipper);
+            assert!(r.zipper_step <= -75.0, "{t}: {:.2}", r.zipper_step);
+            assert!(r.off <= -65.0, "{t}: {:.2}", r.off);
+            assert!(r.off_step <= -75.0, "{t}: {:.2}", r.off_step);
+            assert!(r.landing <= 0.005, "{t}: {:.4}", r.landing);
         }
         let t = release_pct;
         assert!(base.landing <= 0.002, "{t}: {:.4}", base.landing);
@@ -496,6 +496,77 @@ fn c1_an_interrupted_ramp_starts_from_its_current_value() {
             assert!((s.b1 - f.b1).abs() > 1e-6, "{pos}");
         }
     }
+}
+
+/// What a glide of a moving band hears at 1 kHz ([`b8_the_glide_lag_of_stride_2`]): the band
+/// (Bell 1 kHz, static 0 dB, T −40, R −12, attack 0 %) holds its full move under a −28 dBFS
+/// tone for 0.3 s, then its static gain steps to +12 dB, which glides (`SMOOTH_TAU_S`) while
+/// the move stays. After each 16-sample block: the coefficients the band ran at its last
+/// sample against the design of the glide's params at the designed move, in dB at 1 kHz.
+/// Returns the largest difference in dB and the lag in samples: the area between the two
+/// over the glide, over the 12 dB it moves.
+fn glide_lag(t: Tuning) -> (f64, f64) {
+    let mut p = processor(t, bell(0.0), dynamics(-40.0, -12.0, 0.0, 50.0), 1);
+    run(&mut p, &sine(secs(0.3), |_| -28.0), CHUNK);
+    let band = &p.bands[SLOT];
+    assert!(
+        (band.dynamics.designed + 12.0).abs() < 1e-9,
+        "the full move first"
+    );
+    p.set_band(SLOT, Some(bell(12.0)));
+    let w = 2.0 * PI * 1e3 / FS;
+    let db = |sections: &[Biquad]| -> f64 {
+        sections
+            .iter()
+            .map(|s| 10.0 * s.magnitude_sq(w).log10())
+            .sum()
+    };
+    let (mut worst, mut area) = (0.0f64, 0.0);
+    let input = sine(secs(0.2), |_| -28.0);
+    for block in input.chunks(CHUNK) {
+        let mut buf = block.to_vec();
+        p.process(&mut [&mut buf]);
+        let band = &p.bands[SLOT];
+        let held = band.active.held();
+        let heard = db(&held[..band.active.count()]);
+        let now = band.smoother.params(&band.glide.unwrap());
+        let target = filter::design(
+            &band.dynamics.effective_at(&now, band.dynamics.designed),
+            DESIGN,
+            FS,
+        )
+        .unwrap();
+        let e = db(target.as_slice()) - heard;
+        worst = worst.max(e.abs());
+        area += e * CHUNK as f64;
+    }
+    (worst, area / 12.0)
+}
+
+/// Stride 2's glide lag (47b review): during a glide a moving band re-designs every 16
+/// samples, each a 32-sample ramp restarted halfway, so it trails the glide by about two chunks
+/// where stride 1's 16-sample ramps trail by one. Measured (2026-12-07), a +12 dB static gain
+/// glide of a band holding a −12 dB move, read at each chunk's end: stride 1's ramps end there,
+/// so it is on the glide's design (0.00 samples, 0.000 dB); stride 2 lags 15.97 samples
+/// (0.33 ms, one chunk), at most 0.182 dB. The glide itself takes `SMOOTH_TAU_S` (20 ms) per
+/// e-fold; once it stops the ramp lands within 32 samples. Pinned as upper limits (+ 1 sample,
+/// + 0.01 dB).
+#[test]
+fn b8_the_glide_lag_of_stride_2() {
+    let (err2, lag2) = glide_lag(Tuning::DEFAULT);
+    let (err1, lag1) = glide_lag(tuning(0.05, 1, true));
+    println!(
+        "glide lag: stride 2 {lag2:.2} samples (worst {err2:.3} dB), stride 1 {lag1:.2} samples \
+         (worst {err1:.3} dB)"
+    );
+    assert!(
+        lag2 <= 16.97 && err2 <= 0.192,
+        "stride 2: {lag2:.2}, {err2:.3}"
+    );
+    assert!(
+        lag1 <= 1.0 && err1 <= 0.01,
+        "stride 1: {lag1:.2}, {err1:.3}"
+    );
 }
 
 /// A band switched on while its key is above threshold starts its move only after
@@ -1688,6 +1759,154 @@ const T90_BELL_100: [[f64; 3]; 2] = [[4.67, 22.67, 6.67], [15.33, 22.67, 15.33]]
 const T90_LS_100: [[f64; 3]; 2] = [[3.33, 6.67, 4.67], [8.00, 8.67, 8.00]];
 const T90_BELL_30: [[f64; 3]; 2] = [[14.00, 73.33, 19.33], [14.00, 73.33, 19.33]];
 const T90_BELL_1K_96: [[f64; 3]; 2] = [[18.00, 42.00, 19.33], [18.00, 42.00, 19.33]];
+
+/// The trend's step, by hand: a step 0 → 1 dB at 32 samples from τp 100 to 100·e^0.5 samples
+/// teaches d ln τp / d move = 0.5 per dB. From there (τp 164.87, `L` = 6 · 32 / 164.87 =
+/// 1.1645 dB) a step up, towards slower poles, is `L / (1 + 0.5 · L)` = 0.7360 dB, a step down
+/// `L`. The trend knows only that band at that move: other params, another designed move or
+/// an identity design (τp 1) read `None`. A step past the bound (0 → 2 dB, allowed 1.1645) is
+/// owed: 0.8355 dB off the next step, and a tick that does not move pays one step of it.
+#[test]
+fn the_pole_trend_steps_inside_the_bound() {
+    use super::dynamic::PoleTrend;
+    let tau = 100.0 * 0.5f64.exp();
+    let l = 6.0 * 32.0 / tau;
+    let p = bell(3.0);
+    let mut t = PoleTrend::NONE;
+    assert_eq!(t.step(&p, 0.0, 5.0, 100.0, 32), None);
+    t.landed(&p, (0.0, 100.0), (1.0, tau), 32);
+    let up = t.step(&p, 1.0, 5.0, tau, 32).unwrap();
+    assert!(
+        (up - 0.736_0).abs() < 1e-4 && (up - l / (1.0 + 0.5 * l)).abs() < 1e-12,
+        "{up}"
+    );
+    assert_eq!(t.step(&p, 1.0, -5.0, tau, 32), Some(l));
+    assert_eq!(t.step(&bell(4.0), 1.0, 5.0, tau, 32), None);
+    assert_eq!(t.step(&p, 0.5, 5.0, tau, 32), None);
+    assert_eq!(t.step(&p, 1.0, 5.0, 1.0, 32), None);
+    let mut owing = PoleTrend::NONE;
+    owing.landed(&p, (0.0, 100.0), (2.0, tau), 32);
+    let next = owing.step(&p, 2.0, -5.0, tau, 32).unwrap();
+    assert!(
+        (next - (l - (2.0 - l))).abs() < 1e-12 && (next - 0.329).abs() < 1e-3,
+        "{next}"
+    );
+    owing.idle(tau, 32);
+    assert_eq!(owing.step(&p, 2.0, -5.0, tau, 32), Some(l));
+}
+
+/// What a bounded band's ticks did against the onset bound ([`bound_run`]): the bounded
+/// ticks, those that ended owing, those that designed twice, those during the glide and after
+/// it stopped, and the largest debt.
+#[derive(Debug, Default)]
+struct BoundRun {
+    ticks: usize,
+    owing: usize,
+    twice: usize,
+    gliding: usize,
+    after_glide: usize,
+    debt_max: f64,
+}
+
+/// A Bell (1 kHz, Q 1, 24 dB/oct, static +3 dB, T −40, R −24, attack and release 0 %) under a
+/// 1 kHz tone: rest, an attack, a reversal (the tone drops: the move releases to rest), and a
+/// second attack from rest. With `glide`, its Q steps to 0.5 on the first tick that ends owing,
+/// which glides (`SMOOTH_TAU_S`) and stops before the second attack. At every bounded tick
+/// (on the stride, the move, the debt or the design count changed), from the band's sections
+/// before and after it: `A` = the active design's step, `B` = the step of the slower of the
+/// two designs, `|Δm|` the move. Asserts the debt after the tick ≤ `A − B` (< one step), and
+/// the largest sum of `|Δm| − B` over any run of ticks ending there, the glide, the rest and
+/// the departures inside it included, ≤ the debt after it: the moves of any run stay inside
+/// its summed bound plus one step's error. A tick that does not reach the trend (within the
+/// skip) neither moves nor pays, so leaving it out changes neither side.
+fn bound_run(glide: bool) -> BoundRun {
+    use super::dynamic::tau_step;
+    use super::pole_tau;
+    let t = Tuning::DEFAULT;
+    let dt = t.ramp_len();
+    let band = |q: f64| BandParams {
+        slope: Slope::DbPerOct(24.0),
+        q,
+        ..bell(3.0)
+    };
+    let mut p = processor(t, band(1.0), dynamics(-40.0, -24.0, 0.0, 0.0), 1);
+    let input = sine(secs(1.2), |i| match i {
+        _ if i < secs(0.05) => -70.0,
+        _ if i < secs(0.09) => -10.0,
+        _ if i < secs(0.9) => -70.0,
+        _ => -10.0,
+    });
+    let mut run = BoundRun::default();
+    let (mut worst_run, mut glided) = (0.0f64, false);
+    for (n, block) in input.chunks(CHUNK).enumerate() {
+        let read = |p: &EqProcessor| {
+            let b = &p.bands[SLOT];
+            let tau = pole_tau(b.active.sections.as_slice());
+            (b.dynamics.designed, tau, b.trend.owed(), b.redesigns)
+        };
+        let (m0, tau0, d0, r0) = read(&p);
+        let on_stride = p.chunks.is_multiple_of(t.stride());
+        let mut buf = block.to_vec();
+        p.process(&mut [&mut buf]);
+        let (m1, tau1, d1, r1) = read(&p);
+        if !on_stride || (m1 == m0 && d1 == d0 && r1 == r0) {
+            continue;
+        }
+        let (a, bound) = (tau_step(tau0, dt), tau_step(tau0.max(tau1), dt));
+        let x = (m1 - m0).abs() - bound;
+        worst_run = x + worst_run.max(0.0);
+        run.ticks += 1;
+        run.owing += usize::from(d1 > 0.0);
+        run.twice += usize::from(r1 - r0 >= 2);
+        run.debt_max = run.debt_max.max(d1);
+        match (glided, p.bands[SLOT].smoother.moving()) {
+            (true, true) => run.gliding += 1,
+            (true, false) => run.after_glide += 1,
+            _ => {}
+        }
+        let eps = 1e-9 * (1.0 + a);
+        assert!(
+            d1 <= (a - bound).max(0.0) + eps,
+            "chunk {n}: debt {d1} past this tick's error {}",
+            a - bound
+        );
+        assert!(
+            worst_run <= d1 + eps,
+            "chunk {n}: a run of ticks past its bound by {worst_run}, owing {d1} ({run:?})"
+        );
+        if glide && !glided && d1 > 1e-3 {
+            p.set_band(SLOT, Some(band(0.5)));
+            glided = true;
+        }
+    }
+    assert!(!glide || glided, "no tick ended owing: {run:?}");
+    run
+}
+
+/// The onset bound's debt is repaid across every forget ([`bound_run`]): a glide starting on
+/// the tick after one that ended owing takes the debt off its step instead of writing it off,
+/// and a band back at rest departs without a trend. Measured (2026-12-07): without the glide
+/// 1232 bounded ticks, 4 ending owing, the largest debt 0.247 dB (the attack's third tick),
+/// none designing twice; with it 1287, the glide starting on 0.078 dB owed (the attack's
+/// second tick) and repaying it on its first tick (designing twice: no trend), 265 ticks
+/// while it glides and 1020 after it stopped. Pinned: the largest debts (± 0.001 dB), so the
+/// run keeps ending owing and the glide keeps starting on a debt; at most one tick designing
+/// twice (a trend that never applies designs twice on every tick that slows the poles).
+#[test]
+fn the_debt_repays_across_forgets() {
+    let still = bound_run(false);
+    let glide = bound_run(true);
+    println!("bound run, no glide: {still:?}\nbound run, glide: {glide:?}");
+    assert!(
+        still.owing >= 2 && (still.debt_max - 0.247).abs() < 1e-3,
+        "{still:?}"
+    );
+    assert!(
+        (glide.debt_max - 0.078).abs() < 1e-3 && glide.gliding > 0 && glide.after_glide > 0,
+        "{glide:?}"
+    );
+    assert!(still.twice == 0 && glide.twice <= 1, "{still:?} {glide:?}");
+}
 
 /// The slowest pole in the legal range (every gain shape at 10 and 20 Hz, Q 0.025 … 40, its
 /// slopes up to 96 dB/oct, ±30 dB, 48 kHz) and so the slowest bounded move: the full 60 dB
