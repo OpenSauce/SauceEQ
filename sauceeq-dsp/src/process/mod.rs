@@ -46,8 +46,11 @@
 //!
 //! **Dynamic bands** ([`EqProcessor::set_dynamics`]): once per chunk a dynamic band reads its
 //! detector (fed with the plug-in's input, or the key, never the cascade), steps its move `g`
-//! and designs at its effective gain (`set_band`'s gain + `g`, held to ±30 dB) whenever the glide
-//! moves or `g` changed; with `g` back at 0.0 the band is the static band bit for bit
+//! and designs at its effective gain (`set_band`'s gain + the designed move, held to ±30 dB)
+//! whenever the glide moves or `g` differs from the designed move. The designed move follows `g`
+//! at most `6 · 16 / τp` dB per chunk, `τp` the design's slowest pole time constant in samples
+//! (the onset bound), and a move across a Bell's regrouping boundary lands on its new side
+//! first; with `g` and the designed move back at 0.0 the band is the static band bit for bit
 //! (`dynamic.rs`).
 //!
 //! Real-time rules: no allocation, lock, I/O or panic path after [`EqProcessor::new`];
@@ -334,6 +337,35 @@ fn change(from: Structure, to: Structure, now: &BandParams) -> (Change, bool) {
         _ => Change::LadderStart,
     };
     (c, c.fades(now))
+}
+
+/// The fixed step count of a boundary-first regroup's bisection: 24 halvings of
+/// a move step of at most 60 dB leave the boundary found to 4e-6 dB.
+const BISECT_STEPS: usize = 24;
+const _: () = assert!(BISECT_STEPS == 24);
+
+/// The smallest `1 − |p|` the pole scan uses: a pole on or past the unit circle (rounding)
+/// or a non-finite section reads as this, never as a division by ≤ 0.
+const POLE_GAP_MIN: f64 = 1e-9;
+const _: () = assert!(POLE_GAP_MIN == 1e-9);
+
+/// The slowest pole's time constant in samples, `1 / (1 − |p|max)` (1.0 for no sections or
+/// identities), the onset bound's `τp`. Per section (poles of `z² + a1·z + a2`): a
+/// complex pair has `|p| = √a2`, a real pair `(|a1| + √(a1² − 4·a2)) / 2`, which a first-order
+/// section (`a2 = 0`) reads as `|a1|`.
+fn pole_tau(sections: &[Biquad]) -> f64 {
+    let mut r_max = 0.0f64;
+    for s in sections {
+        let d = s.a1 * s.a1 - 4.0 * s.a2;
+        let r = if d < 0.0 {
+            s.a2.sqrt()
+        } else {
+            0.5 * (s.a1.abs() + d.sqrt())
+        };
+        // A non-finite section reads as the unit circle.
+        r_max = r_max.max(if r.is_finite() { r.min(1.0) } else { 1.0 });
+    }
+    1.0 / (1.0 - r_max).max(POLE_GAP_MIN)
 }
 
 /// The TDF-II state of `s` after its inputs `x` and outputs `y` (`[n−1, n−2, …]`):
@@ -940,12 +972,86 @@ impl Band {
         matches!(self.wanted(), Topology::On(shape, _) if crate::dynamics::supports(shape))
     }
 
-    /// [`Band::follow`] at the effective gain (the move added); the move is then designed.
-    /// `ramp`: a `Keep` re-design ramps over that many samples (0: stepped).
-    fn follow_effective(&mut self, now: &BandParams, fs: f64, fade_len: usize, ramp: usize) {
-        let effective = self.dynamics.effective(now);
-        self.follow(&effective, fs, fade_len, ramp);
-        self.dynamics.designed = self.dynamics.g();
+    /// [`Band::follow`] at the effective gain of the move this re-design lands on, which then
+    /// is the designed move (only when it designs: a change held behind a running fade keeps
+    /// the move the held set has). `ramp`: a `Keep` re-design ramps over that many samples
+    /// (0: stepped). `dt`: the time step in samples this re-design covers (a tick's
+    /// [`Tuning::ramp_len`] on the stride; 0 off it and for a call between ticks, which keeps
+    /// the designed move). `step`: the guard zeroed the state, so the move goes straight to `g`.
+    ///
+    /// A moving band (`g` or the designed move not 0.0, the ramp's test; at rest the band is the
+    /// static band) moves its designed move towards `g` by at most [`dynamic::tau_step`] of the
+    /// slower of the active design and the new one (a rest design at 0 dB is identities,
+    /// so the new one counts too); when the new design's poles ask for a smaller step, the
+    /// move is designed once more at that step (at most two designs). A move that crosses a
+    /// Bell's regrouping boundary lands on the boundary's new side, found by a fixed
+    /// [`BISECT_STEPS`] bisection, so the outgoing and incoming designs agree where the state is
+    /// re-derived (boundary-first); the next ticks go on as `Keep`.
+    fn follow_effective(
+        &mut self,
+        now: &BandParams,
+        fs: f64,
+        fade_len: usize,
+        ramp: usize,
+        dt: usize,
+        step: bool,
+    ) {
+        let base = self.dynamics.designed;
+        let g = self.dynamics.g();
+        let bounded = self.dynamics.moving() && dt > 0 && !step;
+        let mut m = match () {
+            _ if step => g,
+            _ if dt == 0 => base,
+            _ => g,
+        };
+        let mut designed = None;
+        if bounded {
+            m = dynamic::toward(
+                base,
+                g,
+                dynamic::tau_step(pole_tau(self.active.sections.as_slice()), dt),
+            );
+            let p = self.dynamics.effective_at(now, m);
+            if m != base
+                && let Ok(s) = filter::design_cached(&p, DESIGN, fs, &mut self.cache)
+            {
+                let limit = dynamic::tau_step(pole_tau(s.as_slice()), dt);
+                if (m - base).abs() > limit {
+                    m = dynamic::toward(base, g, limit);
+                } else {
+                    designed = Some((m, s));
+                }
+            }
+        }
+        let p = self.dynamics.effective_at(now, m);
+        let (change, fades) = change(self.active.structure, structure(&p), &p);
+        if fades && self.fade_left > 0 {
+            self.held = true;
+            return;
+        }
+        if bounded && change == Change::Regroup {
+            let old = self.active.structure;
+            let at = |x: f64| structure(&self.dynamics.effective_at(now, x));
+            // The glide's own params moved the structure (no sign change on the move's axis):
+            // today's step at `m`.
+            if at(base) == old {
+                let (mut lo, mut hi) = (base, m);
+                for _ in 0..BISECT_STEPS {
+                    let mid = 0.5 * (lo + hi);
+                    if at(mid) == old {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                m = hi;
+            }
+        }
+        let p = self.dynamics.effective_at(now, m);
+        let sections = designed.and_then(|(at, s)| (at == m).then_some(s));
+        if self.follow(&p, sections, fs, fade_len, ramp) {
+            self.dynamics.designed_to(m);
+        }
     }
 
     /// The topology `target` asks for.
@@ -960,20 +1066,23 @@ impl Band {
     /// `target` when it is on, with the smoothers snapped to it.
     fn start_fade(&mut self, fs: f64, fade_len: usize) {
         let topology = self.wanted();
-        // A change between two gain shapes keeps the move: the incoming set has it.
+        // A change between two gain shapes keeps the designed move: the incoming set has it
+        // (no time passes here, so the onset bound lets the move go nowhere; the next ticks
+        // catch up).
         let (sections, structure, designed) = match (topology, self.target) {
             (Topology::On(..), Some(p)) => {
-                let p = self.dynamics.effective(&p);
+                let m = self.dynamics.designed;
+                let p = self.dynamics.effective_at(&p, m);
                 (
                     filter::design_cached(&p, DESIGN, fs, &mut self.cache)
                         .unwrap_or(Sections::EMPTY),
                     structure(&p),
-                    self.dynamics.g(),
+                    m,
                 )
             }
             _ => (Sections::EMPTY, Path::OFF.structure, 0.0),
         };
-        self.dynamics.designed = designed;
+        self.dynamics.designed_to(designed);
         self.begin_fade(topology, structure, sections, fade_len);
         self.glide = self.target;
         if let Some(p) = self.glide {
@@ -1033,24 +1142,37 @@ impl Band {
         if self.smoother.moving() {
             return;
         }
-        self.follow_effective(&p, fs, fade_len, 0);
+        // Between ticks: at the designed move.
+        self.follow_effective(&p, fs, fade_len, 0, 0, false);
     }
 
     /// Re-designs the active set at `now` (a glide's chunk, or the target):
     /// state kept or re-derived ([`Change`]); a structure change crossfades
     /// from the last design, or waits while a fade runs.
     /// `ramp` > 0: a `Keep` ramps its coefficients over that many samples; any other change
-    /// steps (and ends a running ramp).
-    fn follow(&mut self, now: &BandParams, fs: f64, fade_len: usize, ramp: usize) {
+    /// steps (and ends a running ramp). `designed`: `now`'s design when the caller has it.
+    /// Returns whether it designed.
+    fn follow(
+        &mut self,
+        now: &BandParams,
+        designed: Option<Sections>,
+        fs: f64,
+        fade_len: usize,
+        ramp: usize,
+    ) -> bool {
         let to = structure(now);
         let (change, fades) = change(self.active.structure, to, now);
         if fades && self.fade_left > 0 {
             self.held = true;
-            return;
+            return false;
         }
         self.held = false;
-        let Ok(s) = filter::design_cached(now, DESIGN, fs, &mut self.cache) else {
-            return;
+        let s = match designed {
+            Some(s) => s,
+            None => match filter::design_cached(now, DESIGN, fs, &mut self.cache) {
+                Ok(s) => s,
+                Err(_) => return false,
+            },
         };
         if fades {
             self.old = self.active;
@@ -1063,6 +1185,7 @@ impl Band {
         }
         self.active.topology = Topology::On(now.shape, now.slope);
         self.active.structure = to;
+        true
     }
 
     /// Starts a held topology change (or restart), or a held structure
@@ -1077,7 +1200,9 @@ impl Band {
             && let Some(p) = self.glide
         {
             let now = self.smoother.params(&p);
-            self.follow_effective(&now, fs, fade_len, 0);
+            // At the designed move the held set has: a move that waited behind the fade
+            // crosses on the next tick, boundary-first.
+            self.follow_effective(&now, fs, fade_len, 0, 0, false);
         }
     }
 
@@ -1102,7 +1227,6 @@ impl Band {
             now = Some(self.smoother.params(&p));
         }
         let capable = self.capable();
-        let before = self.dynamics.designed;
         // A band switched on (fading in from Off) starts its move only after the fade: a
         // move's structure change would wait behind the fade-in, then step.
         let hold = self.fade_left > 0 && self.old.topology == Topology::Off;
@@ -1113,17 +1237,26 @@ impl Band {
         // After the guard (state zeroed) the next re-design steps, as a reset band would; the
         // flag lives one tick only, so a band at rest at the guard ramps its next move.
         let step = self.dynamics.take_step();
+        // The move steps on the stride only, so a designed move that trails it (the onset
+        // bound) catches up there too, a stride's time step at a time; the guard's step goes at
+        // once.
         if let Some(now) = now
-            && (glided || self.dynamics.wants_design(pass.tuning.skip_db))
+            && (glided
+                || ((pass.on_stride || step) && self.dynamics.wants_design(pass.tuning.skip_db)))
         {
             // Only a moving band ramps: at rest (both moves 0.0) it is the static band.
-            let moving = self.dynamics.g() != 0.0 || before != 0.0;
+            let moving = self.dynamics.moving();
             let ramp = if pass.tuning.interpolate && moving && !step {
                 pass.tuning.ramp_len()
             } else {
                 0
             };
-            self.follow_effective(&now, fs, fade_len, ramp);
+            let dt = if pass.on_stride {
+                pass.tuning.ramp_len()
+            } else {
+                0
+            };
+            self.follow_effective(&now, fs, fade_len, ramp, dt, step);
         }
         if self.slewing && !self.drag_live && self.smoother.cur[3] == self.smoother.target[3] {
             self.slewing = false;

@@ -460,7 +460,9 @@ fn run_split(p: &mut EqProcessor, input: &[f32], channels: usize) -> (Vec<Vec<f3
             p.process(&mut bufs);
             let band = &p.bands[SLOT];
             if len == 1 {
-                let now = band.dynamics.effective(&band.glide.unwrap());
+                let now = band
+                    .dynamics
+                    .effective_at(&band.glide.unwrap(), band.dynamics.g());
                 let (c, _) = change(before, band.active.structure, &now);
                 let ramps = band.active.ramp.len > 0;
                 assert!(c == Change::Keep || !ramps, "{c:?} ramps");
@@ -530,7 +532,9 @@ fn b5_the_ramp_ends_on_the_new_set_and_advances_once_per_sample() {
         let mut buf = buf.to_vec();
         p.process(&mut [&mut buf]);
         let band = &p.bands[SLOT];
-        let effective = band.dynamics.effective(&band.glide.unwrap());
+        let effective = band
+            .dynamics
+            .effective_at(&band.glide.unwrap(), band.dynamics.g());
         let design: Sections = filter::design(&effective, DESIGN, FS).unwrap();
         assert_eq!(band.active.sections, design);
         assert_eq!(band.active.ramp.len, 0);
@@ -620,6 +624,25 @@ mod sweep {
         /// [`PUMP_REST`] samples of silence (the band settles at rest, its fade-in over), then
         /// a 1 kHz sine of peak 1 gated on for [`PUMP_ON`] samples every [`PUMP_PERIOD`].
         Pump,
+        /// The late onset: [`PUMP_REST`] samples of silence (the band at rest, its fade-in long
+        /// over), then [`Key::Square`] at this frequency.
+        Late(f64),
+        /// The reversed regroup order: [`PUMP_REST`] samples of silence, then the 1 kHz sine of
+        /// [`Key::Pump`] on for [`REVERSED_ON`] samples, off until the release starts a fade
+        /// (it crossed the regroup point), on again at the next block (the attack crosses back
+        /// inside that fade), and so on; [`REVERSED_N`] samples.
+        Reversed,
+    }
+
+    impl Case {
+        /// The same case keyed late ([`Key::Late`]); a pumped case stays as it is.
+        pub(super) fn late(self) -> Case {
+            let key = match self.key {
+                Key::Square(hz) => Key::Late(hz),
+                k => k,
+            };
+            Case { key, ..self }
+        }
     }
 
     /// One case: the band (static gain unscaled), its dynamics, Depth, the input's frequency
@@ -746,19 +769,39 @@ mod sweep {
     const PUMP_THRESHOLD_DB: f64 = -8.0;
     const PUMP_CROSS_DB: f64 = 5.91;
 
-    fn tone(hz: f64) -> Vec<f32> {
-        (0..N)
+    /// [`Key::Reversed`]: 0.75 s, the key on for 100 ms at a time.
+    const REVERSED_N: usize = 36_000;
+    const REVERSED_ON: usize = 4_800;
+
+    /// A case's length in samples.
+    fn len(k: Key) -> usize {
+        match k {
+            Key::Reversed => REVERSED_N,
+            _ => N,
+        }
+    }
+
+    fn tone(hz: f64, n: usize) -> Vec<f32> {
+        (0..n)
             .map(|i| (0.25 * (2.0 * PI * hz * i as f64 / FS).sin()) as f32)
             .collect()
     }
 
-    fn key(k: Key) -> Vec<f32> {
-        (0..N)
+    /// The 1 kHz sine of peak 1 the pumped and reversed keys gate.
+    fn gated(i: usize) -> f32 {
+        (2.0 * PI * 1e3 * i as f64 / FS).sin() as f32
+    }
+
+    /// The key's samples (for [`Key::Reversed`], which follows the band: silence).
+    fn key(k: Key, n: usize) -> Vec<f32> {
+        (0..n)
             .map(|i| match k {
-                Key::Square(hz) if (hz * i as f64 / FS).fract() < 0.5 => 1.0,
-                Key::Square(_) => -1.0,
+                Key::Late(_) if i < PUMP_REST => 0.0,
+                Key::Square(hz) | Key::Late(hz) if (hz * i as f64 / FS).fract() < 0.5 => 1.0,
+                Key::Square(_) | Key::Late(_) => -1.0,
                 Key::Pump if i < PUMP_REST || (i - PUMP_REST) % PUMP_PERIOD >= PUMP_ON => 0.0,
-                Key::Pump => (2.0 * PI * 1e3 * i as f64 / FS).sin() as f32,
+                Key::Pump => gated(i),
+                Key::Reversed => 0.0,
             })
             .collect()
     }
@@ -770,9 +813,14 @@ mod sweep {
     /// One run of a case at a tuning: the output, and the blocks after [`PUMP_REST`] that ended
     /// with a structure change held behind a running fade (the move crossed back within one
     /// fade).
-    fn run(c: &Case, t: Tuning) -> (Vec<f32>, usize) {
-        let input = tone(c.tone_hz);
-        let key = key(c.key);
+    pub(super) fn run(
+        c: &Case,
+        t: Tuning,
+        each: &mut dyn FnMut(&EqProcessor),
+    ) -> (Vec<f32>, usize) {
+        let n = len(c.key);
+        let input = tone(c.tone_hz, n);
+        let mut key = key(c.key, n);
         let sent = c.band.with_gain_scale(c.depth);
         let mut p = EqProcessor::new(FS, 1);
         p.set_tuning(t);
@@ -782,18 +830,35 @@ mod sweep {
         p.set_dynamic_source(0, true);
         let mut out = input.clone();
         let mut held = 0;
+        // Key::Reversed: on from PUMP_REST for REVERSED_ON samples, then off until the release
+        // starts a fade (crosses the regroup point), then on again at the next block.
+        let mut on_until = PUMP_REST + REVERSED_ON;
+        let mut waiting = false;
         for (k, buf) in out.chunks_mut(BLOCK).enumerate() {
-            let key = &key[k * BLOCK..k * BLOCK + buf.len()];
+            let at = k * BLOCK;
+            let key = &mut key[at..at + buf.len()];
+            if matches!(c.key, Key::Reversed) && at >= PUMP_REST && at < on_until {
+                for (j, v) in key.iter_mut().enumerate() {
+                    *v = gated(at + j);
+                }
+            }
             p.process_with_key(&mut [buf], Some(&[key]));
             let b = &p.bands[0];
-            held += usize::from(b.held && k * BLOCK >= PUMP_REST);
+            held += usize::from(b.held && at >= PUMP_REST);
+            each(&p);
+            if matches!(c.key, Key::Reversed) && at + BLOCK >= on_until {
+                if waiting && b.fade_left > 0 {
+                    on_until = at + BLOCK + REVERSED_ON;
+                }
+                waiting = at + BLOCK >= on_until;
+            }
         }
         (out, held)
     }
 
     /// The largest peak of the case's five static twins.
     fn twins(c: &Case) -> f64 {
-        let input = tone(c.tone_hz);
+        let input = tone(c.tone_hz, len(c.key));
         let sent = c.band.with_gain_scale(c.depth);
         // set_band's clamp, then the move's reach.
         let s = sent.gain_db.clamp(GAIN_MIN, GAIN_MAX);
@@ -829,8 +894,8 @@ mod sweep {
 
     pub(super) fn excess(c: &Case) -> Excess {
         let twins = twins(c);
-        let (ramped, held) = run(c, Tuning::DEFAULT);
-        let (stepped, _) = run(c, tuning(0.0, 1, false));
+        let (ramped, held) = run(c, Tuning::DEFAULT, &mut |_| {});
+        let (stepped, _) = run(c, tuning(0.0, 1, false), &mut |_| {});
         let finite = ramped.iter().chain(&stepped).all(|v| v.is_finite());
         let db = |y: &[f32]| 20.0 * (peak(y) / twins).log10();
         Excess {
@@ -886,7 +951,7 @@ mod sweep {
     }
 
     /// A regrouping Bell's `pre` boundary to 1e-9 dB: bisected inside its 0.1 dB scan step.
-    fn boundary(slope: f32, scan_db: f64) -> f64 {
+    pub(super) fn boundary(slope: f32, scan_db: f64) -> f64 {
         let at = |db| structure(&regroup_bell(slope, REGROUP_Q, db));
         let (mut lo, mut hi) = (scan_db, scan_db + 0.1);
         assert_ne!(at(lo), at(hi), "{slope}: a boundary in the step");
@@ -923,6 +988,30 @@ mod sweep {
         }
         out
     }
+
+    /// The reversed regroup order ([`Key::Reversed`]): the regrouping Bells from 3 and 1 dB on
+    /// either side of their boundary, moving across it (R ∓6), the Free detector and threshold
+    /// of [`pumped`]. The release crosses back first and starts a regroup fade; the attack
+    /// crosses again inside it, so that change is held until the fade ends.
+    pub(super) fn reversed() -> Vec<Case> {
+        let mut out = Vec::new();
+        for (slope, scan_db) in REGROUPS {
+            let b = boundary(slope, scan_db);
+            let bell = |db| regroup_bell(slope, REGROUP_Q, db);
+            for (from, range) in [
+                (b + 3.0, -6.0),
+                (b - 3.0, 6.0),
+                (b + 1.0, -6.0),
+                (b - 1.0, 6.0),
+            ] {
+                let mut c = forced_case(bell(from), range, Key::Reversed);
+                c.d.free = Some(PUMP_FREE);
+                c.d.threshold_db = PUMP_THRESHOLD_DB;
+                out.push(c);
+            }
+        }
+        out
+    }
 }
 
 /// The sweep's forced cases (the regrouping Bells keyed from the start, 0 dB crossings) pass
@@ -935,26 +1024,128 @@ fn sweep_forced_cases_stay_finite_and_within_their_static_twins() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The sweep's random cases (numbered after the forced ones, as before the split).
+/// The sweep's random cases (numbered after the forced ones). A fast onset through a low or
+/// steep design (Flat / Tilt shelves at 30 – 160 Hz, a High Shelf at Q 27, a 92 dB/oct Bell)
+/// overshot its twins by up to 18.4 dB (case 67) before the onset bound.
 #[test]
-// Fails (2026-12-07, with the fade-in hold): 8 of 200 random cases exceed the bound, ramped up to
-// 18.4 dB (case 67). A fast move's onset through a steep or high-Q design overshoots its twins;
-// before the hold the band's fade-in from Off hid that onset. The same cases keyed only after 50 ms
-// at rest (no fade involved) exceed alike. The fix is the onset follow-up of #47, which un-ignores
-// this test with the bound unchanged.
-#[ignore = "fails: a fast onset overshoots its twins; fixed and un-ignored by the onset follow-up of #47"]
 fn random_dynamic_bands_stay_finite_and_within_their_static_twins() {
     let (forced, random) = sweep::cases();
     let failures = sweep::check(&random, forced.len());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A measurement: the regrouping Bells keyed across their regroup point twice
-/// within one fade (a fading change held behind the running regroup fade, then stepped).
-/// Covers only the attack-then-release order (the attack crosses first, the slow release
-/// crosses back inside the fade, so the held design is stale by hundredths of a dB). The
-/// reverse order (release first, the attack back inside the fade) exceeds the bound; that
-/// case and its fix belong to the onset follow-up of #47.
+/// Every forced and random case keyed late: the band at rest for 50 ms, its fade-in long over,
+/// then the key (the onset with no fade involved).
+#[test]
+fn late_onset_dynamic_bands_stay_finite_and_within_their_static_twins() {
+    let (forced, random) = sweep::cases();
+    let late = |cases: &[sweep::Case]| cases.iter().map(|c| c.late()).collect::<Vec<_>>();
+    let mut failures = sweep::check(&late(&forced), 0);
+    failures.extend(sweep::check(&late(&random), forced.len()));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// One random case by its sweep number, from the start and late, within the bound.
+fn onset_case(i: usize) {
+    let (forced, random) = sweep::cases();
+    let c = random[i - forced.len()];
+    for (when, c) in [("from the start", c), ("late", c.late())] {
+        let e = sweep::excess(&c);
+        println!(
+            "case {i} {when}: stepped {:.3} dB, ramped {:.3} dB: {c:?}",
+            e.stepped, e.ramped
+        );
+        assert!(e.finite, "case {i} {when}");
+        assert!(
+            e.ramped <= sweep::bound(e.stepped),
+            "case {i} {when}: {:.3} dB",
+            e.ramped
+        );
+    }
+}
+
+/// Case 67 (a `Shape::FlatTilt` at 33 Hz): TDF-II state carried across a large step at poles near
+/// z = 1; 18.4 dB over its twins (16.7 late) before the bound.
+#[test]
+fn onset_case_67_the_kept_state_of_a_low_shelf() {
+    onset_case(67);
+}
+
+/// Case 43 (a Tilt at 162 Hz, 52 dB/oct): the speed itself, 19 dB in 1 ms through a design
+/// whose slowest pole rings ≈ 5 ms; 7.6 dB over (18.0 late) before the bound.
+#[test]
+fn onset_case_43_the_speed_of_a_steep_tilt() {
+    onset_case(43);
+}
+
+/// Case 174 (a `Shape::FlatTilt` at 4.3 kHz, Q 24): the coefficient ramp across one −11 dB chunk;
+/// 3.7 dB over (3.2 late) before the bound.
+#[test]
+fn onset_case_174_the_ramp_of_a_high_q_shelf() {
+    onset_case(174);
+}
+
+/// The reversed regroup order ([`sweep::reversed`]): in every setup the attack's crossing is
+/// held behind the release's regroup fade (the crossing still happens inside the fade with the
+/// bound), and the band stays within the bound. Before the boundary-first regroup 6 of 8 were
+/// over (1.6 – 6.1 dB).
+#[test]
+fn reversed_regroup_crosses_back_inside_the_fade_within_the_bound() {
+    for (i, c) in sweep::reversed().iter().enumerate() {
+        let e = sweep::excess(c);
+        println!(
+            "reversed {i}: {:?} from {:.2} dB, R {:+}: stepped {:.3} dB, ramped {:.3} dB (bound \
+             {:.3}), {} blocks held in a fade",
+            c.band.slope,
+            c.band.gain_db,
+            c.d.range_db,
+            e.stepped,
+            e.ramped,
+            sweep::bound(e.stepped),
+            e.held
+        );
+        assert!(e.finite, "reversed {i}");
+        assert!(
+            e.held >= 1,
+            "reversed {i}: the move crossed back within one fade"
+        );
+        assert!(e.ramped <= sweep::bound(e.stepped), "reversed {i}");
+        // Measured 2026-12-07: ≤ 0.04 dB with the boundary-first regroup, 0.69 dB without it
+        // (setup 1): the pin holds what boundary-first adds within the sweep's bound.
+        assert!(e.ramped <= REVERSED_PIN_DB, "reversed {i}: {:.3}", e.ramped);
+    }
+}
+
+/// [`reversed_regroup_crosses_back_inside_the_fade_within_the_bound`]'s pin, in dB.
+const REVERSED_PIN_DB: f64 = 0.2;
+
+/// While a change is held behind a running fade the designed move (and the readout) stays the
+/// move the held set is designed at, not the move the band asked for: in the reversed regroup
+/// order, after every block that ends held, the active sections are the design at the designed
+/// move.
+#[test]
+fn a_held_change_keeps_the_designed_move_of_the_held_set() {
+    let c = sweep::reversed()[1];
+    let mut held = 0;
+    sweep::run(&c, Tuning::DEFAULT, &mut |p| {
+        let b = &p.bands[0];
+        if b.held {
+            held += 1;
+            let at = b
+                .dynamics
+                .effective_at(&b.glide.unwrap(), b.dynamics.designed);
+            let design = filter::design(&at, DESIGN, FS).unwrap();
+            assert_eq!(b.active.sections, design, "held at {}", b.dynamics.designed);
+            assert_eq!(p.dynamic_state(0).unwrap().move_db, b.dynamics.designed);
+        }
+    });
+    assert!(held >= 1, "a change was held");
+}
+
+/// A measurement: the regrouping Bells keyed across their regroup point twice within one fade,
+/// the attack first (it crosses, and the slow release crosses back inside the fade, so the
+/// held design is stale by hundredths of a dB). The reverse order is
+/// [`reversed_regroup_crosses_back_inside_the_fade_within_the_bound`].
 #[test]
 fn pumped_regroup_twice_within_one_fade() {
     for (i, c) in sweep::pumped().iter().enumerate() {
@@ -977,4 +1168,380 @@ fn pumped_regroup_twice_within_one_fade() {
         );
         assert!(e.ramped <= sweep::bound(e.stepped), "pump {i}");
     }
+}
+
+/// A pure dynamic band (static 0 dB: its rest design is identity sections, whose poles say
+/// nothing) keyed from rest: the bound reads the new design's poles as well, so the first
+/// step out of rest is bounded too.
+#[test]
+fn onset_a_0_db_band_from_rest() {
+    let (forced, random) = sweep::cases();
+    for i in ONSET_FROM_REST {
+        let mut c = random[i - forced.len()].late();
+        c.band.gain_db = 0.0;
+        let e = sweep::excess(&c);
+        println!(
+            "case {i} at 0 dB, late: stepped {:.3} dB, ramped {:.3} dB",
+            e.stepped, e.ramped
+        );
+        assert!(e.finite, "case {i}");
+        assert!(
+            e.ramped <= sweep::bound(e.stepped),
+            "case {i}: {:.3}",
+            e.ramped
+        );
+    }
+}
+
+/// [`onset_a_0_db_band_from_rest`]'s cases: the sweep's random cases that, with their static
+/// gain at 0 dB and keyed late, exceed the bound when only the rest design's poles count
+/// (measured 2026-12-07: 3.0, 4.3, 2.3, 5.4 and 28.9 dB).
+const ONSET_FROM_REST: [usize; 5] = [19, 23, 49, 67, 208];
+
+/// Two sections from their poles: a complex pair `r·e^{±iθ}` and the real pair `p, q`.
+fn pair(r: f64, theta: f64) -> Biquad {
+    Biquad {
+        b0: 1.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: -2.0 * r * theta.cos(),
+        a2: r * r,
+    }
+}
+
+fn real(p: f64, q: f64) -> Biquad {
+    Biquad {
+        a1: -(p + q),
+        a2: p * q,
+        ..Biquad::IDENTITY
+    }
+}
+
+/// τp per section kind: a complex pair (√a2), a real pair with a pole near 1 and a small a2
+/// (a largest-a2 scan would read 0.316), a first-order section (a2 = 0), a negative real
+/// pole, identities and no sections (1.0), and the guard for a pole on or past the unit circle
+/// and a non-finite section (1e9). The largest over the sections counts.
+#[test]
+fn pole_tau_reads_the_slowest_pole_of_every_section_kind() {
+    use super::pole_tau;
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b;
+    assert!(close(pole_tau(&[pair(0.99, 0.3)]), 100.0));
+    assert!(close(pole_tau(&[real(0.9999, 0.1)]), 10_000.0));
+    assert!(close(pole_tau(&[real(0.999, 0.0)]), 1_000.0));
+    assert!(close(pole_tau(&[real(-0.98, 0.5)]), 50.0));
+    assert_eq!(pole_tau(&[Biquad::IDENTITY, Biquad::IDENTITY]), 1.0);
+    assert_eq!(pole_tau(&[]), 1.0);
+    assert!(close(pole_tau(&[real(1.01, 0.2)]), 1e9));
+    assert!(close(pole_tau(&[pair(1.0, 0.1)]), 1e9));
+    let nan = Biquad {
+        a1: f64::NAN,
+        ..Biquad::IDENTITY
+    };
+    assert!(close(pole_tau(&[nan]), 1e9));
+    assert!(close(
+        pole_tau(&[pair(0.9, 1.0), real(0.995, 0.3), real(0.5, 0.0)]),
+        200.0
+    ));
+}
+
+/// The regrouping Bell (15 dB/oct, Q 0.05) from 3 dB above its boundary, R −6, the key on from
+/// 50 ms at attack 0 %: the tick whose move crosses the boundary designs on its new side to
+/// 1e-5 dB, short of the move it was allowed (boundary-first), and crossfades; the next ticks
+/// keep the structure (`Keep`) and catch up with the move.
+#[test]
+fn a_regroup_lands_on_the_boundary_then_catches_up_by_keep() {
+    let b = sweep::boundary(15.0, 16.3);
+    let band = BandParams {
+        slope: Slope::DbPerOct(15.0),
+        q: 0.05,
+        ..bell(b + 3.0)
+    };
+    let mut d = dynamics(-8.0, -6.0, 0.0, 0.0);
+    d.free = Some((800.0, 1_250.0));
+    let mut p = processor(Tuning::DEFAULT, band, d, 1);
+    p.set_dynamic_source(SLOT, true);
+    let rest = secs(0.05);
+    let n = secs(0.4);
+    let key: Vec<f32> = (0..n)
+        .map(|i| match i {
+            _ if i < rest => 0.0,
+            _ => (2.0 * PI * 1e3 * i as f64 / FS).sin() as f32,
+        })
+        .collect();
+    let mut out = vec![0.0f32; n];
+    let start = p.bands[SLOT].active.structure;
+    let mut regroup = None;
+    let mut caught_up = false;
+    for (k, buf) in out.chunks_mut(CHUNK).enumerate() {
+        let before = p.bands[SLOT].active.structure;
+        let base = p.bands[SLOT].dynamics.designed;
+        p.process_with_key(&mut [buf], Some(&[&key[k * CHUNK..(k + 1) * CHUNK]]));
+        let band_now = &p.bands[SLOT];
+        let designed = band_now.dynamics.designed;
+        let structure_now = band_now.active.structure;
+        match regroup {
+            None if structure_now != before => {
+                assert_eq!(before, start);
+                let gain = band.gain_db + designed;
+                assert!(
+                    gain < b && b - gain <= 1e-5,
+                    "lands at {gain} (boundary {b})"
+                );
+                let at = |db: f64| {
+                    structure(&BandParams {
+                        gain_db: db,
+                        ..band
+                    })
+                };
+                assert_eq!(at(gain), structure_now);
+                assert_eq!(at(gain + 1e-5), start);
+                assert!(band_now.fade_left > 0, "the regroup crossfades");
+                assert!(
+                    band_now.dynamics.g() < designed,
+                    "the move is past the boundary"
+                );
+                println!("regroup at chunk {k}: from {base:.4} to {designed:.6} dB");
+                regroup = Some(k);
+            }
+            Some(_) => {
+                assert_eq!(structure_now, before, "chunk {k}: Keep after the regroup");
+                caught_up |= designed == band_now.dynamics.g();
+            }
+            None => {}
+        }
+    }
+    assert!(regroup.is_some(), "the move regrouped");
+    assert!(caught_up, "the designed move caught up");
+}
+
+/// A slow band (Bell 30 Hz Q 1, static 0 dB, T −60, R −30, attack 0 %) on its own tone stepping
+/// from −80 to −10 dBFS, in 16-sample blocks.
+fn slow_band() -> (EqProcessor, Vec<f32>) {
+    let band = BandParams {
+        freq_hz: 30.0,
+        ..bell(0.0)
+    };
+    let p = processor(Tuning::DEFAULT, band, dynamics(-60.0, -30.0, 0.0, 0.0), 1);
+    let step = secs(0.05);
+    let input = (0..secs(0.6))
+        .map(|i| {
+            let db = if i < step { -80.0 } else { -10.0 };
+            (10f64.powf(db / 20.0) * (2.0 * PI * 30.0 * i as f64 / FS).sin()) as f32
+        })
+        .collect();
+    (p, input)
+}
+
+/// The readout is the designed move: equal to it after every block, while the move `g` runs
+/// ahead of it during a bounded attack.
+#[test]
+fn the_readout_shows_the_designed_move() {
+    let (mut p, input) = slow_band();
+    let mut out = input.clone();
+    let mut trailing = 0;
+    for buf in out.chunks_mut(CHUNK) {
+        p.process(&mut [buf]);
+        let r = p.dynamic_state(SLOT).unwrap();
+        let d = &p.bands[SLOT].dynamics;
+        assert_eq!(r.move_db.to_bits(), d.designed.to_bits());
+        trailing += usize::from(d.g() < d.designed - 1.0);
+    }
+    println!("{trailing} blocks with the move more than 1 dB ahead of the designed move");
+    assert!(trailing >= 10, "{trailing}");
+    let d = &p.bands[SLOT].dynamics;
+    assert_eq!(d.designed, d.g(), "caught up");
+}
+
+/// The guard mid-move zeroes the state, and the next tick designs the band back to its static
+/// gain at once (no bounded creep back: no kept state to protect); after that the band moves
+/// from rest under the bound again. A release from a bounded band ends on exactly 0.0, the
+/// static design, and the band drops its dynamics.
+#[test]
+fn the_guard_steps_to_static_and_a_bounded_release_ends_exactly_static() {
+    let (mut p, input) = slow_band();
+    let static_design = filter::design(&p.bands[SLOT].target.unwrap(), DESIGN, FS).unwrap();
+    let mut out = input.clone();
+    let mid = secs(0.07) / CHUNK;
+    let mut after_guard = None;
+    for (k, buf) in out.chunks_mut(CHUNK).enumerate() {
+        if k == mid {
+            assert!(p.bands[SLOT].dynamics.designed < -1.0, "mid-move");
+            buf[3] = f32::NAN;
+        }
+        p.process(&mut [buf]);
+        if k == mid + 1 {
+            let band = &p.bands[SLOT];
+            assert_eq!(band.dynamics.designed, 0.0, "static at the next tick");
+            assert_eq!(band.active.sections, static_design);
+            after_guard = Some(k);
+        }
+    }
+    assert!(after_guard.is_some());
+    let d = &p.bands[SLOT].dynamics;
+    assert!(d.designed < -29.0, "moved again: {}", d.designed);
+    p.set_dynamics(SLOT, None);
+    let quiet = vec![0.0f32; secs(3.0)];
+    let mut out = quiet.clone();
+    let mut zero_at = None;
+    for (k, buf) in out.chunks_mut(CHUNK).enumerate() {
+        p.process(&mut [buf]);
+        let band = &p.bands[SLOT];
+        if zero_at.is_none() && band.dynamics.designed == 0.0 {
+            assert_eq!(band.active.sections, static_design, "bit for bit");
+            zero_at = Some(k);
+        }
+    }
+    let zero_at = zero_at.expect("reaches exactly 0.0");
+    println!("release: static after {zero_at} chunks");
+    assert!(p.dynamic_state(SLOT).is_none(), "dropped");
+}
+
+/// t90 of the designed move (the readout: what is heard) after a step of the band's own tone
+/// from −80 to −10 dBFS (T −60, Depth 1, 16-sample blocks, 48 kHz): the first block from the
+/// step whose move reaches 90 % of `move_db`, in ms.
+fn t90_ms(band: BandParams, attack_pct: f64, move_db: f64) -> f64 {
+    let mut p = processor(
+        Tuning::DEFAULT,
+        band,
+        dynamics(-60.0, move_db, attack_pct, 50.0),
+        1,
+    );
+    let step = secs(0.1);
+    let input: Vec<f32> = (0..secs(0.6))
+        .map(|i| {
+            let db = if i < step { -80.0 } else { -10.0 };
+            (10f64.powf(db / 20.0) * (2.0 * PI * band.freq_hz * i as f64 / FS).sin()) as f32
+        })
+        .collect();
+    let (_, moves) = run(&mut p, &input, CHUNK);
+    let last = *moves.last().unwrap();
+    assert!(
+        (last - move_db).abs() <= 0.1,
+        "{band:?} {attack_pct} {move_db}: settles at {last}"
+    );
+    let k = moves[step / CHUNK..]
+        .iter()
+        .position(|m| m.abs() >= 0.9 * move_db.abs())
+        .unwrap();
+    (k * CHUNK) as f64 / FS * 1e3
+}
+
+/// The attack's cost of the onset bound, as upper limits: each row's t90 (ms, [`t90_ms`]) at
+/// attack 0 % and 50 % for −12, −30 and +12 dB moves, measured with the bound (2026-12-07) plus
+/// one chunk (0.333 ms). A change that slows an attack further fails here.
+#[test]
+fn attack_t90_with_the_onset_bound_stays_within_its_measured_limits() {
+    let at = |freq_hz: f64, q: f64, slope: f32, shape: Shape| BandParams {
+        shape,
+        slope: Slope::DbPerOct(slope),
+        freq_hz,
+        q,
+        ..bell(0.0)
+    };
+    let rows = [
+        (
+            "Bell 1 kHz Q1",
+            at(1e3, 1.0, 12.0, Shape::Bell),
+            T90_BELL_1K,
+        ),
+        (
+            "Bell 300 Hz Q1",
+            at(300.0, 1.0, 12.0, Shape::Bell),
+            T90_BELL_300,
+        ),
+        (
+            "Bell 100 Hz Q1",
+            at(100.0, 1.0, 12.0, Shape::Bell),
+            T90_BELL_100,
+        ),
+        (
+            "LS 100 Hz",
+            at(100.0, 0.71, 12.0, Shape::LowShelf),
+            T90_LS_100,
+        ),
+        (
+            "Bell 30 Hz Q1",
+            at(30.0, 1.0, 12.0, Shape::Bell),
+            T90_BELL_30,
+        ),
+        (
+            "Bell 1 kHz Q8 96",
+            at(1e3, 8.0, 96.0, Shape::Bell),
+            T90_BELL_1K_96,
+        ),
+    ];
+    let chunk_ms = CHUNK as f64 / FS * 1e3;
+    let mut over = Vec::new();
+    for (name, band, limits) in rows {
+        for (a, attack) in [0.0, 50.0].into_iter().enumerate() {
+            for (m, move_db) in [-12.0, -30.0, 12.0].into_iter().enumerate() {
+                let t = t90_ms(band, attack, move_db);
+                let limit = limits[a][m] + chunk_ms;
+                println!("t90 {name}, attack {attack} %, {move_db:+} dB: {t:.2} ms");
+                if t > limit + 1e-9 {
+                    over.push(format!(
+                        "{name} {attack} % {move_db:+}: {t:.2} > {limit:.2}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
+/// [`attack_t90_with_the_onset_bound_stays_within_its_measured_limits`]: measured t90 in ms,
+/// `[attack 0 %, 50 %][−12, −30, +12 dB]`.
+const T90_BELL_1K: [[f64; 3]; 2] = [[2.67, 2.67, 2.67], [8.00, 8.00, 8.00]];
+const T90_BELL_300: [[f64; 3]; 2] = [[1.67, 7.67, 2.33], [11.67, 11.67, 11.67]];
+const T90_BELL_100: [[f64; 3]; 2] = [[4.33, 22.33, 6.00], [15.33, 22.33, 15.33]];
+const T90_LS_100: [[f64; 3]; 2] = [[3.67, 6.67, 4.67], [8.33, 8.67, 8.33]];
+const T90_BELL_30: [[f64; 3]; 2] = [[14.00, 72.33, 19.33], [14.33, 72.67, 19.33]];
+const T90_BELL_1K_96: [[f64; 3]; 2] = [[17.67, 41.67, 19.00], [17.67, 41.67, 19.00]];
+
+/// The slowest pole in the legal range (every gain shape at 10 and 20 Hz, Q 0.025 … 40, its
+/// slopes up to 96 dB/oct, ±30 dB, 48 kHz) and so the slowest bounded move: the full 60 dB
+/// takes `60 / (6 · 16 / τp)` chunks, `τp / 4800` s.
+#[test]
+fn the_slowest_pole_in_the_legal_range() {
+    use super::pole_tau;
+    use crate::units::q::{Q_MAX_PROVISIONAL, Q_MIN_PROVISIONAL};
+    let mut worst = (0.0f64, None);
+    for shape in [
+        Shape::Bell,
+        Shape::LowShelf,
+        Shape::HighShelf,
+        Shape::TiltShelf,
+        Shape::FlatTilt,
+    ] {
+        for freq_hz in [10.0, 20.0] {
+            for q in [Q_MIN_PROVISIONAL, 0.1, 0.71, 1.0, 10.0, Q_MAX_PROVISIONAL] {
+                for slope in [f64::from(shape.min_slope()), 12.0, 48.0, 96.0] {
+                    for gain_db in [-30.0, -12.0, -1.0, 1.0, 12.0, 30.0] {
+                        let b = BandParams {
+                            shape,
+                            slope: Slope::DbPerOct(slope as f32),
+                            freq_hz,
+                            gain_db,
+                            q,
+                            enabled: true,
+                        };
+                        if let Ok(s) = filter::design(&b, DESIGN, FS) {
+                            let tau = pole_tau(s.as_slice());
+                            if tau > worst.0 {
+                                worst = (tau, Some(b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (tau, b) = worst;
+    println!(
+        "slowest pole: τp {tau:.0} samples ({:.3} s), the full 60 dB move in {:.2} s: {b:?}",
+        tau / FS,
+        tau / 4_800.0
+    );
+    // Measured 2026-12-07: 278 780 samples (5.8 s), a Bell at 10 Hz, Q 40, 96 dB/oct, +30 dB.
+    assert!((278_000.0..279_500.0).contains(&tau), "{tau}");
 }

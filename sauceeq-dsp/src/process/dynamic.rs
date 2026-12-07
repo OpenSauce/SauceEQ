@@ -2,10 +2,10 @@
 //! move `g` and the move its sections are designed at.
 //!
 //! Once per chunk ([`BandDynamics::tick`]) the detector is configured from the gliding params,
-//! flushed, read, and the law's target goes through the smoother. The band designs at
-//! [`BandDynamics::effective`] gain whenever the glide moves or `g` differs from the designed
-//! move. The detector hears the plug-in's input (or the key, for a band whose source is the
-//! sidechain), never the cascade.
+//! flushed, read, and the law's target goes through the smoother. The band re-designs
+//! whenever the glide moves or `g` differs from the designed move, at a designed move that
+//! follows `g` under the onset bound ([`TAU_BOUND_R`]). The detector hears the plug-in's input
+//! (or the key, for a band whose source is the sidechain), never the cascade.
 //!
 //! Real-time rules: everything here is inline `Copy` state; no allocation, lock or panic path.
 #![deny(
@@ -37,6 +37,31 @@ const REDESIGN_STRIDE: usize = 1;
 /// stepped run only.
 const INTERPOLATE: bool = true;
 const _: () = assert!(SKIP_SMALL_MOVES_DB == 0.0 && REDESIGN_STRIDE == 1 && INTERPOLATE);
+/// The onset bound: per re-design tick a moving band's designed move goes at most
+/// `TAU_BOUND_R · dt / τp` dB towards `g`, `dt` the tick's time step in samples and `τp` the
+/// slowest pole's time constant in samples ([`tau_step`]). A band that changes faster than its
+/// own impulse response decays leaves its static twins behind: a low or steep design's state,
+/// carried across a large step, overshoots them by up to 18 dB.
+pub(super) const TAU_BOUND_R: f64 = 6.0;
+const _: () = assert!(TAU_BOUND_R == 6.0);
+
+/// The most a designed move may go in one re-design of time step `dt` samples, for a design
+/// whose slowest pole's time constant is `tau` samples ([`TAU_BOUND_R`]).
+pub(super) fn tau_step(tau: f64, dt: usize) -> f64 {
+    TAU_BOUND_R * dt as f64 / tau
+}
+
+/// `from` moved towards `to` by at most `step` dB: `to` itself (bit for bit) once within
+/// reach, so a release ends on exactly 0.0.
+pub(super) fn toward(from: f64, to: f64, step: f64) -> f64 {
+    if (to - from).abs() <= step {
+        to
+    } else if to > from {
+        from + step
+    } else {
+        from - step
+    }
+}
 
 /// The fallback consts as one processor holds them (read at `new`; unit tests switch them).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,7 +102,8 @@ pub(super) struct Pass {
 /// What a dynamic band did at its last chunk tick ([`super::EqProcessor::dynamic_state`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DynamicReadout {
-    /// The move `g` in dB (added to the band's gain).
+    /// The designed move in dB (added to the band's gain): the move the band's sections are
+    /// designed at, so what is heard. It trails `g` while the onset bound holds it.
     pub move_db: f64,
     /// The detector's level in dBFS ([`LEVEL_FLOOR_DB`] for silence or cleared state).
     pub level_db: f64,
@@ -157,18 +183,29 @@ impl BandDynamics {
         self.smoother.gain_db()
     }
 
-    /// `p` at the effective gain: `p` itself while the move is 0.0 (so a move back to 0
-    /// designs `p` bit for bit), else its gain plus the move, held to ±30 dB. `p`'s gain is
+    /// The move or the designed move is not 0.0: the band ramps and the onset bound and the
+    /// boundary-first regroup apply. At rest (both 0.0) it is the static band.
+    pub(super) fn moving(&self) -> bool {
+        self.g() != 0.0 || self.designed != 0.0
+    }
+
+    /// `p` at the effective gain of the move `m`: `p` itself while `m` is 0.0 (so a move back
+    /// to 0 designs `p` bit for bit), else its gain plus `m`, held to ±30 dB. `p`'s gain is
     /// `set_band`'s, already clamped: a Depth-scaled gain past ±30 still hears its move.
-    pub(super) fn effective(&self, p: &BandParams) -> BandParams {
-        let g = self.g();
-        if g == 0.0 || !p.shape.has_gain() {
+    pub(super) fn effective_at(&self, p: &BandParams, m: f64) -> BandParams {
+        if m == 0.0 || !p.shape.has_gain() {
             return *p;
         }
         BandParams {
-            gain_db: (p.gain_db + g).clamp(GAIN_MIN, GAIN_MAX),
+            gain_db: (p.gain_db + m).clamp(GAIN_MIN, GAIN_MAX),
             ..*p
         }
+    }
+
+    /// The active sections are now designed at the move `m`; the readout shows it.
+    pub(super) fn designed_to(&mut self, m: f64) {
+        self.designed = m;
+        self.readout.move_db = m;
     }
 
     /// Band off, unused or a shape without gain: everything back to rest, no release (the
@@ -291,13 +328,12 @@ impl BandDynamics {
             self.times = smoother_times(&d, now.shape, now.freq_hz, now.q);
             self.times_for = Some(key);
         }
-        let g = if hold {
-            self.g()
-        } else {
-            self.smoother.step(target, self.times, dt)
-        };
+        if !hold {
+            self.smoother.step(target, self.times, dt);
+        }
+        // The designed move until this tick's re-design (if any) lands: what is heard.
         self.readout = DynamicReadout {
-            move_db: g,
+            move_db: self.designed,
             level_db: level,
             threshold_db: threshold,
         };
@@ -305,7 +341,9 @@ impl BandDynamics {
 
     /// Whether the move asks for a re-design: it differs from the designed move, unless the
     /// difference is below `skip_db` and the move is not 0.0 (a move back to 0.0 always
-    /// re-designs, so the band ends exactly static).
+    /// re-designs, so the band ends exactly static). How far a re-design goes is the onset
+    /// bound's ([`TAU_BOUND_R`]): a designed move that trails by `skip_db` or more re-designs
+    /// each stride tick until within it.
     pub(super) fn wants_design(&self, skip_db: f64) -> bool {
         let g = self.g();
         g != self.designed && (g == 0.0 || (g - self.designed).abs() >= skip_db)

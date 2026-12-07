@@ -85,6 +85,45 @@ fn dynamics_no_allocation_after_new() {
             p.set_dynamics(i, (round % 10 != 9).then_some(d));
             p.set_dynamic_source(i, i % 4 == 0);
         }
+        // A regrouping Bell (15 dB/oct, Q 0.05, 3 dB above its regroup point, R −6) and a 30 Hz
+        // Bell (R −30): the boundary-first bisection and the bounded catch-up run.
+        for (i, band, range_db) in [
+            (
+                MAX_BANDS - 1,
+                BandParams {
+                    shape: Shape::Bell,
+                    slope: Slope::DbPerOct(15.0),
+                    freq_hz: 1_000.0,
+                    gain_db: 19.38,
+                    q: 0.05,
+                    enabled: true,
+                },
+                -6.0,
+            ),
+            (
+                MAX_BANDS - 2,
+                BandParams {
+                    shape: Shape::Bell,
+                    slope: Slope::DbPerOct(12.0),
+                    freq_hz: 30.0,
+                    gain_db: 0.0,
+                    q: 1.0,
+                    enabled: true,
+                },
+                -30.0,
+            ),
+        ] {
+            p.set_band(i, Some(band));
+            let d = Dynamics {
+                range_db,
+                threshold_db: -40.0,
+                free: Some((100.0, 8_000.0)),
+                auto: false,
+                attack_pct: 0.0,
+                ..Dynamics::DEFAULT
+            };
+            p.set_dynamics(i, (round % 10 != 9).then_some(d));
+        }
         p.set_dynamic_depth(0.5 + 0.05 * round as f64);
         l.copy_from_slice(&signal);
         r.copy_from_slice(&signal);
