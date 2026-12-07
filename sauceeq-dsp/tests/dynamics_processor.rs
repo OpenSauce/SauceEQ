@@ -579,3 +579,73 @@ fn key_channels_short_or_many_are_safe() {
     assert!(l.iter().chain(&r).all(|v| v.is_finite()));
     assert!(p.dynamic_state(0).is_some());
 }
+
+/// Review C1: a new attack setting reaches the smoother. Settled at rest (attack 50 %, tone
+/// below T), the attack goes to 100 %, then the tone steps: t90 is #46's 100 % 1 kHz cell,
+/// 89.8 ms ± 10 % (50 % would give 7.9 ms).
+#[test]
+fn c1_an_attack_change_recomputes_the_smoother_times() {
+    let input = a3_signal(FS, 0.8);
+    let mut p = processor(FS, 1, bell(1e3, 0.0), Some(dynamics(-40.0, -12.0)));
+    let step = secs(FS, 0.2);
+    let (_, rest) = run(&mut p, &input[..step], None, CHUNK, 1);
+    assert_eq!(last(&rest).move_db, 0.0, "at rest before the change");
+    p.set_dynamics(
+        1,
+        Some(Dynamics {
+            attack_pct: 100.0,
+            ..dynamics(-40.0, -12.0)
+        }),
+    );
+    let (_, reads) = run(&mut p, &input[step..], None, CHUNK, 1);
+    let k = reads
+        .iter()
+        .position(|r| r.is_some_and(|r| r.move_db <= -10.8))
+        .expect("reaches 90 %");
+    let t90_ms = (k * CHUNK) as f64 / FS * 1e3;
+    println!("c1: t90 at attack 100 % {t90_ms:.3} ms");
+    close(t90_ms, 89.8, 8.98, "attack 100 % t90 (ms)");
+}
+
+/// Review C2: Depth NaN reads as 1, ±∞ and out-of-range values clamp to 0 … 2; band indices
+/// past the last slot are ignored by every setter and read `None`.
+#[test]
+fn c2_depth_and_indices_out_of_range() {
+    let input = a3_signal(FS, 0.7);
+    let reads_at = |depth: f64| {
+        let mut p = processor(FS, 1, bell(1e3, 0.0), Some(dynamics(-40.0, -6.0)));
+        p.set_dynamic_depth(depth);
+        run(&mut p, &input, None, 16, 1)
+    };
+    let (y1, r1) = reads_at(1.0);
+    let (y2, r2) = reads_at(2.0);
+    let (y0, r0) = reads_at(0.0);
+    close(last(&r2).move_db, -12.0, 0.05, "Depth 2");
+    close(last(&r1).move_db, -6.0, 0.05, "Depth 1");
+    assert!(r0.iter().all(|r| r.is_some_and(|r| r.move_db == 0.0)));
+    for (depth, (y, r)) in [
+        (f64::NAN, (&y1, &r1)),
+        (5.0, (&y2, &r2)),
+        (f64::INFINITY, (&y2, &r2)),
+        (-1.0, (&y0, &r0)),
+        (f64::NEG_INFINITY, (&y0, &r0)),
+    ] {
+        let (yd, rd) = reads_at(depth);
+        assert_eq!(&rd, r, "Depth {depth}");
+        assert_eq!(bits(&yd), bits(y), "Depth {depth}");
+    }
+    // Out-of-range indices: no-ops, the output is the untouched twin's.
+    let mut p = processor(FS, 1, bell(1e3, 0.0), Some(dynamics(-40.0, -12.0)));
+    let mut twin = processor(FS, 1, bell(1e3, 0.0), Some(dynamics(-40.0, -12.0)));
+    p.set_dynamics(24, Some(dynamics(-80.0, 30.0)));
+    p.set_dynamics(usize::MAX, None);
+    p.set_dynamic_source(24, true);
+    p.set_dynamic_source(usize::MAX, true);
+    let (y, r) = run(&mut p, &input, None, 16, 1);
+    let (yt, rt) = run(&mut twin, &input, None, 16, 1);
+    assert_eq!(bits(&y), bits(&yt));
+    assert_eq!(r, rt);
+    assert_eq!(p.dynamic_state(24), None);
+    assert_eq!(p.dynamic_state(usize::MAX), None);
+    assert!((2..24).chain([0]).all(|i| p.dynamic_state(i).is_none()));
+}
