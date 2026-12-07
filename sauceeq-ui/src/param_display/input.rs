@@ -14,8 +14,8 @@
 //! - A press that began elsewhere (a dot drag, a lasso, a right press on the display) is held:
 //!   the box takes nothing until its release, so the display keeps getting its moves.
 //! - ⏻ and ✕: a left press and a left release on the same cell is a click (a release elsewhere
-//!   does nothing). 🎧: the left press solos, its release anywhere ends the solo, and so does the
-//!   pointer leaving the window. Moves while a press of the box is held go nowhere, and so does a
+//!   does nothing). 🎧: the left press solos, its release anywhere ends the solo (one let go
+//!   outside the window too), and so does the next left press if that release was lost. Moves while a press of the box is held go nowhere, and so does a
 //!   press of another button (as the display ignores a right press while its own left press is
 //!   held).
 //! - Once the box has taken the pointer the display has not seen where it is: on a redraw with
@@ -530,15 +530,14 @@ impl Pointer {
             // end there, as on the display, those the box took too (their release may never come,
             // and a press still owed would swallow every move and notch):
             // a release that comes later is not taken and goes on, and the display, which
-            // never saw that press, drops it. A value drag and ⌄ go on, as a dot drag (their later
-            // moves and release still come); 🎧 ends here.
+            // never saw that press, drops it. A value drag, ⌄ and 🎧 go on, as a dot drag (their
+            // later moves and release still come: the shell delivers a release let go outside
+            // the window when the pointer comes back, issue #32); a release lost all the same
+            // ends them at the next left press.
             E::CursorLeft => {
                 let left = bit(mouse::Button::Left);
                 (self.taken, self.passed) = (self.taken & left, self.passed & left);
-                (
-                    false,
-                    std::mem::take(&mut self.solo).then_some(Event::SoloRelease),
-                )
+                (false, None)
             }
             E::CursorEntered => (false, None),
         }
@@ -744,8 +743,8 @@ mod tests {
         }
     }
 
-    /// 🎧 solos on its press; the release anywhere, the pointer leaving the window or a
-    /// new left press (the release lost) ends it.
+    /// 🎧 solos on its press; the release anywhere (after the pointer left the window too) or a
+    /// new left press (the release lost) ends it; the pointer leaving the window does not.
     #[test]
     fn solo_while_held() {
         let mut p = Pointer::default();
@@ -757,8 +756,13 @@ mod tests {
         assert_eq!(p.r(&release(LEFT), None), (true, ended), "released off");
         p.r(&press(LEFT), solo);
         let left = p.r(&mouse::Event::CursorLeft, None);
-        assert_eq!(left, (false, ended), "left the window");
-        assert_eq!(p.r(&release(LEFT), None), (true, None), "owed, ended");
+        assert_eq!(left, (false, None), "left the window: still held");
+        assert_eq!(p.r(&release(LEFT), None), (true, ended), "released outside");
+        p.r(&press(LEFT), solo);
+        p.r(&mouse::Event::CursorLeft, None);
+        let next = p.r(&press(LEFT), None);
+        assert_eq!(next, (false, ended), "lost outside: the next press");
+        p.r(&release(LEFT), None);
         p.r(&press(LEFT), solo);
         assert_eq!(p.r(&press(LEFT), None), (false, ended), "lost release");
         p.r(&press(LEFT), solo);
