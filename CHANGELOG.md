@@ -6,6 +6,40 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-07
+
+Hands, part 2: lost mouse releases, overlapping presses, typed-entry odd cases, a value tooltip on
+the output controls and the solo sweep.
+
+### Added
+
+- **Sweep a band while holding its solo:** with the solo button in the box at a band's dot held,
+  dragging sideways moves that band's frequency, so its range can be swept by ear; with Ctrl (Cmd
+  on macOS) a vertical drag changes its Q. Only the soloed band moves and the selection is
+  untouched. The sweep is one undo step and one change for the host.
+- **A value tooltip on the output gain and Depth:** with the output panel open, resting the pointer
+  on the output gain knob or the Depth slider shows its name and value after a moment; it goes as
+  soon as the pointer leaves, a release lands elsewhere, or a menu or typed field opens.
+
+### Fixed
+
+- **A lost mouse release no longer leaves a drag stuck:** when the button is let go outside the
+  window, or the release never arrives, the next event that shows the button up ends the drag where
+  the pointer last was, with the host change closed and one undo step. A press on a band's delete
+  button that is released elsewhere no longer deletes the band. A held solo now lasts until its
+  release, even outside the window.
+- **A second input during a held press stays with that press:** a second mouse button, a shortcut
+  or the wheel during a drag no longer starts a second action. Select All does nothing while a press
+  is held; Copy during a held press copies the values from before it. A Ctrl+wheel notch during a
+  Q drag scales Q and adds no gain. A band's box held by its value drag stays shown outside the
+  window and fades after the release.
+- **Typed entry's odd cases:** any entry that reads as a number or a note is accepted and clamped
+  to the range, however long. While a field is open the wheel no longer changes its value behind
+  it; a right press applies the typed value and then acts where it lands; a third quick press after
+  a field closes is not taken for a double-click.
+- **A control shown while Shift or Ctrl is already held** starts in fine or reset mode, as if the
+  key had been pressed over it.
+
 ## [0.5.0] - 2026-12-07
 
 Hands: arrow keys, double-click to reset or type, help hints, touchpads and non-US keyboards.

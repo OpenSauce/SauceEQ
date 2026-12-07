@@ -493,11 +493,17 @@ struct State {
 
 impl State {
     fn new(normalised: f64) -> Self {
+        // A knob made while a key is held (a band's knobs at a Shift click on its dot) knows it
+        // from its first event (issue #38).
+        let held = crate::keys::held_now();
         Self {
             knob: KnobState::new(normalised),
             clicks: Pairing::default(),
             value_clicks: Pairing::default(),
-            mods: Modifiers::NONE,
+            mods: Modifiers {
+                shift: held.shift(),
+                command: held.command(),
+            },
             last_drag_event: None,
             held: false,
         }

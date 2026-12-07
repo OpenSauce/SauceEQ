@@ -14,9 +14,11 @@
 //! - A press that began elsewhere (a dot drag, a lasso, a right press on the display) is held:
 //!   the box takes nothing until its release, so the display keeps getting its moves.
 //! - ⏻ and ✕: a left press and a left release on the same cell is a click (a release elsewhere
-//!   does nothing). 🎧: the left press solos, its release anywhere ends the solo, and so does the
-//!   pointer leaving the window. Moves while a press of the box is held go nowhere, and so does a
-//!   press of another button (as the display ignores a right press while its own left press is
+//!   does nothing). 🎧: the left press solos, its release anywhere ends the solo (one let go
+//!   outside the window too), and so does the next left press if that release was lost. While
+//!   🎧 is held every move, wherever the pointer is, is captured and published as
+//!   [`Event::SoloMove`] (the solo sweep, `super::sweep`). Moves while another press of the box
+//!   is held go nowhere, and so does a press of another button (as the display ignores a right press while its own left press is
 //!   held).
 //! - Once the box has taken the pointer the display has not seen where it is: on a redraw with
 //!   the pointer off the box (moved from under it, or gone with ✕) and no press of the box held,
@@ -88,6 +90,19 @@ pub enum Event {
     /// The held 🎧 press ended: released anywhere, the pointer left the window, or a new left
     /// press came (its release was lost).
     SoloRelease,
+    /// A move while `band`'s 🎧 is held, wherever the pointer is: the pointer at `at` (window
+    /// px) at `t_ms`, the 🎧 press at `from` at `from_ms` (each the event's
+    /// [`Context::t_ms`] in whole milliseconds, truncated), Shift (`fine`) and Ctrl / Cmd
+    /// (`ctrl`) held now. The app sweeps the band with it (`super::sweep`).
+    SoloMove {
+        band: BandId,
+        from: Point,
+        from_ms: u64,
+        at: Point,
+        t_ms: u64,
+        fine: bool,
+        ctrl: bool,
+    },
     /// A held press on `band`'s `field` value moved past the threshold: change it by `delta`
     /// (normalised, up positive, Shift's rate applied); `start` on the first step of the press.
     Drag {
@@ -141,6 +156,18 @@ pub struct Context {
     pub slope_at: Point,
     /// The canvas's size, the box placed in it: what [`Event::SlopeMenu`] carries.
     pub size: Size,
+}
+
+/// What only the solo sweep reads of a mouse event beyond [`Context`] ([`Pointer::route_with`]):
+/// the pointer's x from the cursor (window px; with [`Context::y`], where a press on 🎧 starts
+/// its sweep) and Ctrl (Cmd on macOS) held (the sweep changes Q instead of the frequency).
+/// Kept apart from [`Context`] so its other users build it as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SweepContext {
+    /// The pointer's x (window px).
+    pub x: f32,
+    /// Ctrl / Cmd held.
+    pub ctrl: bool,
 }
 
 /// Where the band menu ⌄ opens is anchored: the bottom-left corner of ⌄'s drawn cell in `items`
@@ -286,7 +313,7 @@ const fn bit(b: mouse::Button) -> u8 {
 }
 
 /// The buttons the box took (it owes their release) and those that went past it, the left press
-/// it took, whether that press holds 🎧, and whether the box took the last mouse event (so the
+/// it took, whether that press holds 🎧 (its band, point and time: the sweep's press), and whether the box took the last mouse event (so the
 /// display beneath has not seen where the pointer is). For a value press: its [`DragLogic`] and
 /// the value it belongs to (kept after the release, for a double-click on the same value), and
 /// the time of its last press or move.
@@ -295,7 +322,7 @@ pub struct Pointer {
     taken: u8,
     passed: u8,
     pressed: Option<(BandId, Target)>,
-    solo: bool,
+    solo: Option<(BandId, Point, u64)>,
     holds: bool,
     logic: DragLogic,
     logic_on: Option<(BandId, Field)>,
@@ -328,7 +355,7 @@ impl Pointer {
     /// The box layer holds the box where it was at that press until its release.
     #[must_use]
     pub fn keeps_place(&self) -> bool {
-        self.solo || self.logic.is_pressed()
+        self.solo.is_some() || self.logic.is_pressed()
     }
 
     /// The target of the box's held left press, if one is held (its
@@ -357,7 +384,18 @@ impl Pointer {
         on: Option<(BandId, Target)>,
         ctx: Context,
     ) -> (bool, Option<Event>) {
-        let routed = self.dispatch(event, on, ctx);
+        self.route_with(event, on, ctx, SweepContext::default())
+    }
+
+    /// [`Pointer::route`], with what the solo sweep reads (`sweep`): the box layer's routing.
+    pub fn route_with(
+        &mut self,
+        event: &mouse::Event,
+        on: Option<(BandId, Target)>,
+        ctx: Context,
+        sweep: SweepContext,
+    ) -> (bool, Option<Event>) {
+        let routed = self.dispatch(event, on, ctx, sweep);
         // An event the box does not capture goes on to the display, which then knows the pointer.
         self.holds = routed.0;
         routed
@@ -369,6 +407,7 @@ impl Pointer {
         event: &mouse::Event,
         on: Option<(BandId, Target)>,
         ctx: Context,
+        sweep: SweepContext,
     ) -> (bool, Option<Event>) {
         use mouse::Event as E;
         match *event {
@@ -383,7 +422,7 @@ impl Pointer {
                     return (true, None);
                 }
                 let left = b == mouse::Button::Left;
-                let lost_solo = left && std::mem::take(&mut self.solo);
+                let lost_solo = left && self.solo.take().is_some();
                 // INFERRED (an open check): a value drag whose release was lost ends at
                 // the next left press, before that press acts (as a lost 🎧 release).
                 let lost_drag = left && self.end_value_press();
@@ -420,10 +459,11 @@ impl Pointer {
                     }
                 };
                 let event = match (target, lost) {
-                    // Solo while held (its drags: later). A
+                    // Solo while held; its moves sweep the band (`Event::SoloMove`). A
                     // value drag still held is closed by the app (any box event but a drag step).
                     (Target::Solo, _) => {
-                        self.solo = true;
+                        let at = Point::new(sweep.x, ctx.y);
+                        self.solo = Some((band, at, whole_ms(ctx.t_ms)));
                         Event::SoloPress(band)
                     }
                     // ⌄ opens the band menu; INFERRED (press,
@@ -454,7 +494,7 @@ impl Pointer {
                     return (taken, None);
                 }
                 let pressed = self.pressed.take();
-                if std::mem::take(&mut self.solo) {
+                if self.solo.take().is_some() {
                     return (taken, Some(Event::SoloRelease));
                 }
                 // A click: released on the place it was pressed on.
@@ -505,9 +545,30 @@ impl Pointer {
             E::CursorMoved { position } if self.logic.is_pressed() => {
                 (true, self.move_value(position.y, ctx))
             }
+            // Issue #37: while 🎧 is held, every move (on the box, off it, outside the window) is
+            // the solo sweep's, captured, its position the event's.
+            E::CursorMoved { position } if let Some((band, from, from_ms)) = self.solo => {
+                let event = Event::SoloMove {
+                    band,
+                    from,
+                    from_ms,
+                    at: position,
+                    t_ms: whole_ms(ctx.t_ms),
+                    fine: ctx.fine,
+                    ctrl: sweep.ctrl,
+                };
+                (true, Some(event))
+            }
             // The wheel during a held press does nothing; on a value drag INFERRED
-            // (an open check), as the knob (the drag owns the gesture).
-            E::CursorMoved { .. } | E::WheelScrolled { .. } if self.taken != 0 => (true, None),
+            // (an open check), as the knob (the drag owns the gesture). A left press that went
+            // past the box while it holds another button (a right press on it, then a dot drag:
+            // issue #34) owns its own moves and wheel: they go on to the display; the box still
+            // owes only that button's release.
+            E::CursorMoved { .. } | E::WheelScrolled { .. }
+                if self.taken != 0 && self.passed & bit(mouse::Button::Left) == 0 =>
+            {
+                (true, None)
+            }
             E::WheelScrolled { delta } => match on {
                 Some((band, Target::Value(field))) if self.passed == 0 => {
                     (true, Some(self.wheel_value(band, field, delta, ctx)))
@@ -530,15 +591,14 @@ impl Pointer {
             // end there, as on the display, those the box took too (their release may never come,
             // and a press still owed would swallow every move and notch):
             // a release that comes later is not taken and goes on, and the display, which
-            // never saw that press, drops it. A value drag and ⌄ go on, as a dot drag (their later
-            // moves and release still come); 🎧 ends here.
+            // never saw that press, drops it. A value drag, ⌄ and 🎧 go on, as a dot drag (their
+            // later moves and release still come: the shell delivers a release let go outside
+            // the window when the pointer comes back, issue #32); a release lost all the same
+            // ends them at the next left press.
             E::CursorLeft => {
                 let left = bit(mouse::Button::Left);
                 (self.taken, self.passed) = (self.taken & left, self.passed & left);
-                (
-                    false,
-                    std::mem::take(&mut self.solo).then_some(Event::SoloRelease),
-                )
+                (false, None)
             }
             E::CursorEntered => (false, None),
         }
@@ -628,6 +688,12 @@ impl Pointer {
             t_ms,
         }
     }
+}
+
+/// A [`Context::t_ms`] in whole milliseconds: truncated, as the display's `t_ms` (a negative or
+/// NaN time saturates to 0).
+fn whole_ms(t_ms: f64) -> u64 {
+    t_ms as u64
 }
 
 /// A click on ⏻ of `band`: its `Enabled` toggled, one gesture; that band only, also inside a
@@ -720,6 +786,34 @@ mod tests {
         assert_eq!(p.r(&MOVED, on), (false, None));
     }
 
+    /// Issue #34 case 1: a right press held on the box, then a left press off it (a dot drag):
+    /// the box takes the right press's moves until the left press, then lets that drag's moves
+    /// and wheel through (wherever the pointer is, on the box too); the right release is still
+    /// owed. After the left release a move on the box is captured again (the right press held).
+    #[test]
+    fn row_34_1_a_left_drag_past_a_held_right_press_gets_its_moves() {
+        let mut p = Pointer::default();
+        let on = Some((b(1), Target::Value(Field::Freq)));
+        assert_eq!(p.r(&press(RIGHT), on), (true, Some(Event::Over(b(1)))));
+        assert_eq!(p.r(&MOVED, None), (true, None), "the right press: held");
+        assert_eq!(p.r(&press(LEFT), None), (false, None), "the dot's press");
+        for at in [None, on] {
+            for e in [MOVED, WHEEL] {
+                assert_eq!(p.r(&e, at), (false, None), "the drag's {e:?} at {at:?}");
+            }
+        }
+        assert_eq!(p.r(&release(RIGHT), None), (true, None), "owed");
+        assert_eq!(p.r(&MOVED, None), (false, None), "the drag goes on");
+        assert_eq!(p.r(&release(LEFT), None), (false, None), "not the box's");
+        // Held the other way round: the right press last, the left one ended.
+        p.r(&press(RIGHT), on);
+        p.r(&press(LEFT), None);
+        p.r(&release(LEFT), None);
+        assert_eq!(p.r(&MOVED, None), (true, None), "the right press alone");
+        p.r(&release(RIGHT), None);
+        assert_eq!(p.r(&MOVED, on), (true, Some(Event::Over(b(1)))), "free");
+    }
+
     /// ⏻ / ✕ click on their release on the same cell; a release off it, or on the
     /// other button, does nothing; moves while held go nowhere.
     #[test]
@@ -744,8 +838,9 @@ mod tests {
         }
     }
 
-    /// 🎧 solos on its press; the release anywhere, the pointer leaving the window or a
-    /// new left press (the release lost) ends it.
+    /// 🎧 solos on its press; the release anywhere (after the pointer left the window too) or a
+    /// new left press (the release lost) ends it; the pointer leaving the window does not. A
+    /// move while held is captured and is the sweep's (issue #37: [`Event::SoloMove`]).
     #[test]
     fn solo_while_held() {
         let mut p = Pointer::default();
@@ -753,16 +848,77 @@ mod tests {
         let pressed = (true, Some(Event::SoloPress(b(3))));
         let ended = Some(Event::SoloRelease);
         assert_eq!(p.r(&press(LEFT), solo), pressed);
-        assert_eq!(p.r(&MOVED, None), (true, None), "moves change nothing");
+        let swept = matches!(p.r(&MOVED, None), (true, Some(Event::SoloMove { .. })));
+        assert!(swept, "a move is the sweep's");
         assert_eq!(p.r(&release(LEFT), None), (true, ended), "released off");
         p.r(&press(LEFT), solo);
         let left = p.r(&mouse::Event::CursorLeft, None);
-        assert_eq!(left, (false, ended), "left the window");
-        assert_eq!(p.r(&release(LEFT), None), (true, None), "owed, ended");
+        assert_eq!(left, (false, None), "left the window: still held");
+        assert_eq!(p.r(&release(LEFT), None), (true, ended), "released outside");
+        p.r(&press(LEFT), solo);
+        p.r(&mouse::Event::CursorLeft, None);
+        let next = p.r(&press(LEFT), None);
+        assert_eq!(next, (false, ended), "lost outside: the next press");
+        p.r(&release(LEFT), None);
         p.r(&press(LEFT), solo);
         assert_eq!(p.r(&press(LEFT), None), (false, ended), "lost release");
         p.r(&press(LEFT), solo);
         assert_eq!(p.r(&press(LEFT), solo), pressed, "again on 🎧");
+    }
+
+    /// Issue #37: while 🎧 is held every move — on the box, off it, after the pointer left the
+    /// window — is captured and published as [`Event::SoloMove`] with the press's point (the
+    /// sweep context's x, the context's y) and time, the move's position and time (whole ms),
+    /// Shift and Ctrl as held at that move; after the release (or a lost one ended by the next
+    /// press) a move is routed as before: `Over` on the box, not captured off it.
+    #[test]
+    fn a_move_while_solo_is_held_is_the_sweeps() {
+        let mut p = Pointer::default();
+        let solo = Some((b(3), Target::Solo));
+        let at = |t_ms: f64, fine: bool| Context {
+            y: 70.0,
+            t_ms,
+            fine,
+            ..Context::default()
+        };
+        let x = |ctrl: bool| SweepContext { x: 103.0, ctrl };
+        let to = |x: f32, y: f32| mouse::Event::CursorMoved {
+            position: Point::new(x, y),
+        };
+        let pressed = p.route_with(&press(LEFT), solo, at(1000.7, false), x(false));
+        assert_eq!(pressed, (true, Some(Event::SoloPress(b(3)))));
+        let swept = |at: Point, t_ms: u64, fine: bool, ctrl: bool| {
+            let from = Point::new(103.0, 70.0);
+            let band = b(3);
+            let from_ms = 1000;
+            let event = Event::SoloMove {
+                band,
+                from,
+                from_ms,
+                at,
+                t_ms,
+                fine,
+                ctrl,
+            };
+            (true, Some(event))
+        };
+        let moved = p.route_with(&to(106.0, 70.0), solo, at(1010.2, false), x(false));
+        assert_eq!(moved, swept(Point::new(106.0, 70.0), 1010, false, false));
+        let off = p.route_with(&to(400.0, 20.0), None, at(1020.0, true), x(true));
+        assert_eq!(off, swept(Point::new(400.0, 20.0), 1020, true, true), "off");
+        p.route(&mouse::Event::CursorLeft, None, at(1030.0, false));
+        let out = p.route_with(&to(-50.0, 20.0), None, at(1040.0, false), x(true));
+        let want = swept(Point::new(-50.0, 20.0), 1040, false, true);
+        assert_eq!(out, want, "outside");
+        assert!(p.keeps_place(), "the box stays where it was");
+        assert_eq!(p.r(&release(LEFT), None), (true, Some(Event::SoloRelease)));
+        assert!(!p.keeps_place());
+        assert_eq!(p.r(&to(106.0, 70.0), solo), (true, Some(Event::Over(b(3)))));
+        assert_eq!(p.r(&to(400.0, 20.0), None), (false, None), "released");
+        // A lost release: the next press ends the solo, and later moves are routed as before.
+        p.route_with(&press(LEFT), solo, at(2000.0, false), x(false));
+        assert_eq!(p.r(&press(LEFT), None), (false, Some(Event::SoloRelease)));
+        assert_eq!(p.r(&to(400.0, 20.0), None), (false, None), "lost");
     }
 
     /// While 🎧 or ⏻ is held, a right press off the box (or
@@ -1041,11 +1197,10 @@ mod tests {
         let solo = Some((B0, Target::Solo));
         let pressed = (true, Some(Event::SoloPress(B0)));
         assert_eq!(p.route(&press(LEFT), solo, ctx_at(103.0, 70.0)), pressed);
-        assert_eq!(
-            p.route(&to(80.0), None, ctx_at(0.0, 80.0)),
-            (true, None),
-            "no drag"
-        );
+        // No value drag: the move is the held 🎧's sweep (issue #37), not a `Drag`.
+        let moved = p.route(&to(80.0), None, ctx_at(0.0, 80.0));
+        let swept = matches!(moved, (true, Some(Event::SoloMove { .. })));
+        assert!(swept, "no drag: {moved:?}");
     }
 
     /// A wheel notch on a value → `Wheel` on that value (Shift: fine), captured; 20 px

@@ -428,9 +428,12 @@ fn q_factor(turn: &mut Turn<'_>, notches: f64) -> f64 {
 /// values, so it survives the following moves and multiplies with what the drag does to Q
 /// ([`drag::on_wheel`]). Inside the drag's one host gesture: a band's Q the gesture has not begun
 /// (not in `begun`, every parameter it began) is added to it at the first notch
-/// ([`Action::ExtendGesture`], then listed in `begun`, which the drag's `EndGesture` ends). Ctrl,
-/// a turn of no notch, and a turn while a lone brickwall cut is dragged (it has no Q,
-/// [`drag::q_fixed`]), do nothing.
+/// ([`Action::ExtendGesture`], then listed in `begun`, which the drag's `EndGesture` ends). A
+/// turn of no notch, and a turn while a lone brickwall cut is dragged (it has no Q,
+/// [`drag::q_fixed`]), do nothing. Ctrl held for the drag (its vertical Q law) does not change
+/// the wheel's meaning during it, as Alt held for the drag's constraint does not: a Ctrl notch
+/// scales Q as a plain one, ×1.029951 per notch up, and is not accelerated (a notch with a
+/// modifier, [`accel`]; issue #34).
 // VERIFIED: during a held dot drag each isolated
 // wheel-up notch raises the Q host value by 0.004 (×1.029951) and each wheel-down notch lowers
 // it: three up 1.0 s apart Q 1.029951 / 1.060799 / 1.092571, three down back to 1.000000; the
@@ -438,8 +441,10 @@ fn q_factor(turn: &mut Turn<'_>, notches: f64) -> f64 {
 // INFERRED: Shift keeps its × 1600^−0.0004 magnitude with the same reversed direction, and
 // the plain and Shift notches accelerate as over a band ([`accel`]; notches closer than 1.0 s
 // during a drag unmeasured); Alt held for the drag's own constraint lets the notch through, as a notch with a
-// modifier (not accelerated, not the previous notch). What would measure them: harness notches
-// with Shift, with Alt, and 50–400 ms apart during a held drag.
+// modifier (not accelerated, not the previous notch), and so does Ctrl (SauceEQ's own rule,
+// issue #34: the alternative, Ctrl+wheel's gain at rest, would fight the Ctrl drag's own
+// vertical law). What would measure them: harness notches with Shift, with Alt, with Ctrl, and
+// 50–400 ms apart during a held drag.
 pub fn on_drag(
     d: &mut Drag,
     begun: &mut Vec<ParamId>,
@@ -448,9 +453,9 @@ pub fn on_drag(
 ) -> Vec<Action> {
     // Another target than a cut's dot: the slope remainder goes.
     turn.last.slope.clear();
-    // UNVERIFIED: Ctrl + wheel during a drag (the manual describes only the
-    // plain wheel's Q); it does nothing.
-    if turn.mods.ctrl || turn.notches == 0.0 || drag::q_fixed(d) {
+    // Ctrl + wheel during a drag scales Q as the plain wheel does (SauceEQ's own rule, issue
+    // #34; the manual describes only the plain wheel's Q).
+    if turn.notches == 0.0 || drag::q_fixed(d) {
         return Vec::new();
     }
     let new: Vec<ParamId> = (d.start.iter())

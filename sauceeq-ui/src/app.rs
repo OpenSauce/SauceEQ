@@ -1344,6 +1344,8 @@ pub struct SauceApp {
     param_display: param_display::Visibility,
     /// The band its 🎧 solos while held.
     solo: Option<BandId>,
+    /// The held 🎧's sweep (issue #37, `param_display::sweep`): ended with the solo.
+    solo_sweep: Option<param_display::sweep::Sweep>,
     /// The parameter box's open value drag.
     box_edit: param_display::edit::Edit,
     /// The open typed-entry field.
@@ -1548,6 +1550,7 @@ impl SauceApp {
             clipboard: crate::clipboard::BandClipboard::private(),
             param_display: param_display::Visibility::default(),
             solo: None,
+            solo_sweep: None,
             box_edit: param_display::edit::Edit::default(),
             entry: None,
             output_entry: None,
@@ -2416,7 +2419,11 @@ impl SauceApp {
         // A typed field open on a box holds that box (`entry::Place::Box`).
         let held = (self.entry.as_ref()).filter(|o| o.place() == entry::Place::Box);
         self.param_display.pin(held.map(entry::Open::band));
-        self.param_display.observe(hovered, used);
+        // A press held on the box, its value drag or 🎧, keeps its band hovered for the box,
+        // also outside the window, so the hold and the fade start at the release (issue #34);
+        // unlike the field's pin it does not outlast the parameter box switched off.
+        let pressed = self.box_edit.band().or(self.solo).filter(|&b| used(b));
+        self.param_display.observe(pressed.or(hovered), used);
         self.refresh_drawn_range();
         // Any message may have changed the analyzer range or resolution.
         self.sync_analyzer_settings();
@@ -2906,12 +2913,29 @@ impl SauceApp {
             || self.analyzer_list.setting().is_some()
     }
 
+    /// Whether a mouse press is held on a control (issue #34): the display's machine not idle
+    /// (a dot or curve drag, a lasso, a held press), the box's value drag, a panel knob turn, a
+    /// held ⏻, Freeze or 🎧, or any gesture open in the undo gate (the bars' output drags, the
+    /// drawer's knobs, the menu's row drag). An arrow hold is ended before a shortcut reads it.
+    #[must_use]
+    fn press_held(&self) -> bool {
+        self.interaction.mode != graph::interaction::Mode::Idle
+            || self.box_edit.is_open()
+            || self.panel != panel::Gesture::default()
+            || self.bypass.is_held()
+            || self.freeze != analyzer_panel::FreezeHold::default()
+            || self.solo.is_some()
+            || !self.undo.open.is_empty()
+    }
+
     /// A shortcut, each the button it mirrors: Undo / Redo the
     /// arrows (nothing where the arrow is dim); Delete the panel's ✕, one undo state, after the
     /// presses left open end (nothing with nothing selected); Select All the lasso's selection
     /// of every band in band order, no parameter and no undo state (nothing with no band, or
-    /// while a press is held on the display: a drag keeps its selection); Copy and Paste the
-    /// right-click menus', Copy on the selected bands.
+    /// while a press is held anywhere, [`Self::press_held`]: a drag keeps its selection); Copy
+    /// and Paste the right-click menus', Copy on the selected bands — during a held press that
+    /// has changed values, those from before the press (the settled values, issue #34; a band
+    /// the press created is not there yet), the press left as it is.
     fn on_key(&mut self, command: crate::keys::KeyCommand) {
         use crate::keys::KeyCommand;
         if self.keyboard_taken() {
@@ -2938,16 +2962,24 @@ impl SauceApp {
             }
             KeyCommand::SelectAll => {
                 let bands = self.state.used_bands();
-                let idle = self.interaction.mode == graph::interaction::Mode::Idle;
-                if bands.is_empty() || !idle {
+                if bands.is_empty() || self.press_held() {
                     return;
                 }
                 vec![Action::SetSelection(bands)]
             }
             // The menus' Copy on the selected bands: no parameter, no undo state;
-            // with nothing selected the clipboard is kept.
+            // with nothing selected the clipboard is kept. An open gesture that pushed its undo
+            // state (the newest) is read with that state undone, on a copy of the state.
             KeyCommand::Copy => {
-                let bands = context::actions::selected(&self.state);
+                let settled = (!self.undo.open.is_empty() && self.undo.pushed)
+                    .then(|| self.state.undo.past.last())
+                    .flatten()
+                    .map(|entry| {
+                        let mut eq = self.state.clone();
+                        entry.restore(&mut eq.snapshot, false);
+                        eq
+                    });
+                let bands = context::actions::selected(settled.as_ref().unwrap_or(&self.state));
                 if !bands.is_empty() {
                     self.clipboard.set(bands);
                 }
@@ -3146,7 +3178,11 @@ impl SauceApp {
     /// box, closing any other menu first, and changing nothing.
     /// Every box event but a drag step ends a value drag still open (its release lost), and so
     /// does a step for a band no longer used; a double-click on a value (typed entry)
-    /// opens that value's typed field on the box (`entry::Place::Box`).
+    /// opens that value's typed field on the box (`entry::Place::Box`). A move while 🎧 is held
+    /// sweeps the soloed band (`param_display::sweep`, issue #37): one gesture through the gate
+    /// ([`Owner::ParamDisplay`]), begun at its first change, one undo state, ended with the solo
+    /// ([`Self::set_solo`]); a move for a solo no longer held does nothing, one for a band no
+    /// longer used ends the solo.
     fn on_param_display(&mut self, event: param_display::Event) {
         use param_display::Event as E;
         if !matches!(event, E::Drag { .. }) {
@@ -3157,12 +3193,21 @@ impl SauceApp {
             E::DragEnd => return,
             E::Over(b) | E::Bypass(b) | E::Delete(b) | E::SoloPress(b) => b,
             E::Drag { band, .. } | E::Wheel { band, .. } | E::Entry { band, .. } => band,
+            E::SoloMove { band, .. } => band,
             E::Menu { band, .. } | E::SlopeMenu { band, .. } | E::Picker { band, .. } => band,
         };
         if !self.state.is_used(band) {
+            if matches!(event, E::SoloMove { .. }) {
+                self.set_solo(None);
+            }
             return self.close_box_edit();
         }
-        if !self.range_menu.is_open() {
+        // A drag step leaves the hover as it is: its press set it, and the held press keeps the
+        // box (`box_edit`, `refresh`), so a step that comes after a leave, outside the window,
+        // does not bring the hover back and the box fades after the release (issue #34). So
+        // does a solo sweep's move.
+        let step = matches!(event, E::Drag { .. } | E::SoloMove { .. });
+        if !self.range_menu.is_open() && !step {
             self.state.hover = Some(crate::model::Hover::band(band));
         }
         let params = self.state.snapshot.band(band).params;
@@ -3275,6 +3320,39 @@ impl SauceApp {
                 };
                 return self.open_entry(entry::Place::Box, band, field);
             }
+            // The held 🎧's sweep; a move after Undo, Delete or a menu ended the solo does
+            // nothing until the next press.
+            E::SoloMove {
+                from,
+                from_ms,
+                at,
+                t_ms,
+                fine,
+                ctrl,
+                ..
+            } => {
+                use param_display::sweep::{Move, Sweep};
+                if self.solo != Some(band) {
+                    return;
+                }
+                let pt = |p: iced::Point| graph::geometry::Point::new(p.x.into(), p.y.into());
+                let press = (pt(from), from_ms);
+                let sweep = match &mut self.solo_sweep {
+                    Some(s) if s.band() == band && s.press() == press => s,
+                    slot => slot.insert(Sweep::new(band, press)),
+                };
+                let at = pt(at);
+                let m = Move {
+                    at,
+                    t_ms,
+                    fine,
+                    ctrl,
+                };
+                (
+                    Owner::ParamDisplay,
+                    sweep.on_move(&self.state, &layout(), m),
+                )
+            }
             E::Over(_) | E::SoloRelease | E::DragEnd => return,
         };
         let backend = self.backend.as_ref();
@@ -3290,11 +3368,16 @@ impl SauceApp {
             .apply(Owner::ParamDisplay, &end, &mut self.state, backend);
     }
 
-    /// 🎧 held: a solo still held ends first (`Solo` back to false, its host gesture
-    /// ended), then `band`'s `Solo` is set true inside a host gesture opened on it, which its end
+    /// 🎧 held: a solo still held ends first — its sweep's gesture ended through the gate first
+    /// (issue #37: one undo state if it changed anything), then `Solo` back to false, its host
+    /// gesture ended — then `band`'s `Solo` is set true inside a host gesture opened on it, which its end
     /// closes. Neither records an undo state, and the undo gate never sees them.
     // Momentary solo while held: a momentary audition is not an edit, so no undo state.
     fn set_solo(&mut self, band: Option<BandId>) {
+        if let Some(sweep) = self.solo_sweep.take() {
+            let (end, backend) = (sweep.end(), self.backend.as_ref());
+            (self.undo).apply(Owner::ParamDisplay, &end, &mut self.state, backend);
+        }
         let id = |b| ParamId::Band(b, BandParam::Solo);
         let backend = self.backend.as_ref();
         if let Some(b) = self.solo.take() {
@@ -3423,12 +3506,13 @@ impl SauceApp {
             crate::about::view(self.about, &self.state, regions, shown_box, self.scale);
         // The help hint (L21): above the typed field, under the about view; it takes nothing.
         let hint = hints::view(self);
+        // The value tooltip (L20): above the typed field, under the hint; it takes nothing.
+        let value_tip = value_tip::view(self);
         let about_shield = menus::help::about_shield(&self.state, regions, shown_box, about_passed);
         // The draw order, bottom first: … the bars, the open panel (the
         // drawers), the lists and menus (L19), the delete confirm (L19, above them: it takes
-        // every input while it shows), the failure message (L19b), the typed field, the help
-        // hint (L21), then the about view (L22). The value tooltip (L20) is not in this stack
-        // yet; it goes above the failure message and under the hint.
+        // every input while it shows), the failure message (L19b), the typed field, the
+        // value tooltip (L20), the help hint (L21), then the about view (L22).
         let mut layers = vec![
             graph,
             shield,
@@ -3443,6 +3527,7 @@ impl SauceApp {
             confirm,
             message,
             entry,
+            value_tip,
             hint,
             about,
         ];
@@ -3457,10 +3542,12 @@ impl SauceApp {
         };
         layers.insert(shields_end, about_shield);
         layers.insert(shields_end, analyzer_shield);
-        Stack::with_children(layers)
+        // The root keeps the modifiers the shell last reported, for widgets created while a key
+        // is held (issue #38): it sees each event before any layer.
+        let layers = Stack::with_children(layers)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        crate::keys::HeldWatch::new(layers).into()
     }
 
     /// The failure message's layer (`bar::message`, L19b): the save field's message while it is
@@ -4589,9 +4676,12 @@ mod tests {
 mod analyzer_panel;
 mod hints;
 mod output_panel;
+mod value_tip;
 
 #[cfg(test)]
 mod hint_tests;
+#[cfg(test)]
+mod value_tip_tests;
 
 #[cfg(test)]
 mod analyzer_colours_tests;

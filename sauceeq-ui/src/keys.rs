@@ -13,15 +13,22 @@
 //! ([`Repeats`]). The display canvas (`graph`) delivers the presses; `app` decides whether a
 //! layer owns the keyboard and carries the command out.
 //!
-//! Also the one rule every widget that keeps the held modifiers follows ([`held_after`]), and
+//! Also the one rule every widget that keeps the held modifiers follows ([`held_after`]), the
+//! modifiers the shell last reported, which a new widget starts from ([`held_now`], kept by the
+//! window's root [`HeldWatch`]), and
 //! the arrow keys (issue #29): what an arrow press nudges ([`nudge`], [`Nudge::step`]) and how a
 //! held arrow's presses make one hold ([`ArrowHold`]). Keys reach the plug-in only after a click in
 //! its window: the host keeps the keyboard otherwise, and SauceEQ never takes it.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Modifiers};
+use iced::{Element, Length, Rectangle, Renderer, Size, Theme, Vector};
 use sauceeq_dsp::band::{BandId, BandParams};
 use sauceeq_dsp::units::{freq, gain};
 
@@ -62,6 +69,193 @@ pub fn held_after(event: &iced::Event) -> Option<Modifiers> {
             Some(Modifiers::empty())
         }
         _ => None,
+    }
+}
+
+thread_local! {
+    /// The modifiers the shell last reported on this thread's window ([`held_now`]).
+    static HELD: Cell<Modifiers> = const { Cell::new(Modifiers::empty()) };
+}
+
+/// The modifiers the shell last reported, by [`held_after`]'s rule (issue #38): what a widget
+/// that keeps the held modifiers starts from when it is created, so a control that appears while
+/// Shift or Ctrl is held (a band's knobs at a click on its dot) knows it from its first event.
+/// [`HeldWatch`], the root of the window's widgets, writes it at every event before any layer
+/// sees the event; a new window's widgets start from nothing held, as the shell's copy does. One
+/// window's dispatch never interleaves with another's on a thread (`menus::range`'s precedent);
+/// a host that runs several editor windows on one thread shares the value, and the focus moving
+/// between them clears it, as it clears each widget's copy.
+#[must_use]
+pub fn held_now() -> Modifiers {
+    HELD.with(Cell::get)
+}
+
+/// Updates [`held_now`] by [`held_after`]'s rule: `event` names the modifiers, clears them, or
+/// leaves them.
+fn watch(event: &iced::Event) {
+    if let Some(m) = held_after(event) {
+        HELD.with(|h| h.set(m));
+    }
+}
+
+/// The window's root (issue #38): `content`, unchanged — the same tree, layout, drawing, pointer
+/// look and overlays — and, before `content` sees an event, [`held_now`] updated from it. At the
+/// root it sees every event a layer of the window sees, whichever layer captures it (the typed
+/// field waiting for its owner takes every key event, `ModifiersChanged` included). Its tree
+/// holds `content`'s as its one child; creating it (the window's first frame) clears
+/// [`held_now`] before any widget in `content` is created, so a new window's widgets start from
+/// nothing held.
+pub struct HeldWatch<'a, Message> {
+    content: Element<'a, Message>,
+}
+
+/// [`HeldWatch`]'s tree state: none of its own, a tag apart from every stateless widget's (an
+/// empty tree's), so the window's first frame creates it.
+struct Watched;
+
+impl<'a, Message> HeldWatch<'a, Message> {
+    /// The root over `content`.
+    pub fn new(content: impl Into<Element<'a, Message>>) -> Self {
+        Self {
+            content: content.into(),
+        }
+    }
+}
+
+impl<'a, Message: 'a> From<HeldWatch<'a, Message>> for Element<'a, Message> {
+    fn from(watch: HeldWatch<'a, Message>) -> Self {
+        Element::new(watch)
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for HeldWatch<'_, Message> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Watched>()
+    }
+
+    fn state(&self) -> tree::State {
+        // `Tree::new` asks for the state before it builds the children: the store is clear
+        // before any widget of the new window reads it.
+        HELD.with(|h| h.set(Modifiers::empty()));
+        tree::State::new(Watched)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        watch(event);
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
     }
 }
 
@@ -508,6 +702,37 @@ mod tests {
         for m in [mouse::Event::CursorLeft, mouse::Event::CursorEntered, moved] {
             assert_eq!(held_after(&Event::Mouse(m)), None, "{m:?}");
         }
+    }
+
+    /// `held_now` (issue #38), through the root's update (`watch`): a `ModifiersChanged` names
+    /// the modifiers, either focus change clears them, the cursor leaving or entering and a
+    /// pointer move leave them.
+    #[test]
+    fn held_now_follows_the_shell_and_clears_on_focus() {
+        use iced::{Event, Point, keyboard, mouse, window};
+        let changed = |m| Event::Keyboard(keyboard::Event::ModifiersChanged(m));
+        let moved = mouse::Event::CursorMoved {
+            position: Point::ORIGIN,
+        };
+        assert_eq!(held_now(), Modifiers::empty(), "a new thread: nothing held");
+        for focus in [window::Event::Focused, window::Event::Unfocused] {
+            watch(&changed(Modifiers::SHIFT | Modifiers::COMMAND));
+            assert_eq!(held_now(), Modifiers::SHIFT | Modifiers::COMMAND);
+            for m in [mouse::Event::CursorLeft, mouse::Event::CursorEntered, moved] {
+                watch(&Event::Mouse(m));
+                let what = format!("{m:?} after Shift+Ctrl");
+                assert_eq!(held_now(), Modifiers::SHIFT | Modifiers::COMMAND, "{what}");
+            }
+            watch(&Event::Window(focus.clone()));
+            assert_eq!(held_now(), Modifiers::empty(), "{focus:?}");
+            for m in [mouse::Event::CursorLeft, mouse::Event::CursorEntered, moved] {
+                watch(&Event::Mouse(m));
+                assert_eq!(held_now(), Modifiers::empty(), "{m:?} after {focus:?}");
+            }
+        }
+        watch(&changed(Modifiers::SHIFT));
+        watch(&changed(Modifiers::empty()));
+        assert_eq!(held_now(), Modifiers::empty(), "Shift released");
     }
     use KeyCommand::{Copy, Delete, Paste, Redo, SelectAll, Undo};
 

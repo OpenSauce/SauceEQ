@@ -399,7 +399,11 @@ impl<'a, K: Copy + 'a, Message: 'a> Widget<Message, Theme, Renderer> for DragVal
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        // Made while a key is held, it knows it from its first event (issue #38).
+        tree::State::new(State {
+            modifiers: crate::keys::held_now(),
+            ..State::default()
+        })
     }
 
     fn children(&self) -> Vec<Tree> {

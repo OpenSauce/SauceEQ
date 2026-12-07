@@ -72,6 +72,12 @@ impl Edit {
     pub fn is_open(&self) -> bool {
         self.0.is_some()
     }
+
+    /// The band whose box value is dragged (the drag's anchor), if a value drag is open.
+    #[must_use]
+    pub fn band(&self) -> Option<BandId> {
+        self.0.as_ref().map(|o| o.drag.anchor)
+    }
 }
 
 /// The bands a change on `band`'s box applies to: `band` first, then, if it is selected, the

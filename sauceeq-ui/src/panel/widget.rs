@@ -943,9 +943,15 @@ impl Widget<Message, Theme, Renderer> for Panel {
             }
         };
         // The held modifiers reach a locked knob too, so it keeps no key released while it was
-        // locked. (With no room for the panel the knobs are laid out nowhere and get nothing; with
+        // locked; so does a left release, so a turn the host locked mid-drag still ends (its
+        // `EndEdit`) at the release. Presses, moves and the wheel skip it, so a locked knob never
+        // writes. (With no room for the panel the knobs are laid out nowhere and get nothing; with
         // no band selected there are no knobs, and a new one starts with none held.)
-        let mods = held.is_some();
+        let reaches_locked = held.is_some()
+            || matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            );
         if route.knobs && centre.is_some() {
             let mut messages = Vec::new();
             let mut local = Shell::new(&mut messages);
@@ -955,7 +961,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
                 .zip(&mut tree.children)
                 .zip(KnobId::ALL);
             for (((knob, tree), id), layout) in knobs.zip(layout.children()) {
-                if !mods && self.model.is_some_and(|m| m.locked(id)) {
+                if !reaches_locked && self.model.is_some_and(|m| m.locked(id)) {
                     continue;
                 }
                 let w = knob.as_widget_mut();
@@ -1086,7 +1092,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
         let knobs = self.knobs.iter().zip(&tree.children);
         for ((knob, tree), layout) in knobs.zip(layout.children()) {
             // A dimmed knob lights under the pointer whatever its gestures do;
-            // a locked knob gets no events (`update` skips it), so no pressed look.
+            // a locked knob gets no press (`update` skips it), so no pressed look.
             let w = knob.as_widget();
             w.draw(tree, renderer, theme, style, layout, cursor, viewport);
         }

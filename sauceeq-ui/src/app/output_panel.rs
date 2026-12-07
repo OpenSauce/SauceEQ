@@ -286,6 +286,16 @@ impl SauceApp {
         self.output_panel.depth.is_some() || self.output_panel.knob.dragging.is_some()
     }
 
+    /// The drawer control whose press is held, if any: the knob while its turn is held, Depth
+    /// while its press is (the value tooltip stays on it, issue #36).
+    pub(super) fn drawer_held_control(&self) -> Option<Control> {
+        if self.output_panel.knob.dragging.is_some() {
+            Some(Control::OutputKnob)
+        } else {
+            self.output_panel.depth.is_some().then_some(Control::Depth)
+        }
+    }
+
     /// A left press on the slider at `pos` at `at`: a knob turn and any Depth gesture still open
     /// are ended (their release lost; C2, C19); Ctrl or a double-click's second press resets to
     /// 100 %, otherwise the press may become a drag.

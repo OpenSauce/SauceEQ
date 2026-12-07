@@ -667,8 +667,12 @@ fn a_lost_release_of_a_closing_press_does_not_hold_the_next_drag() {
     shell.move_to(at);
     shell.press(mouse::Button::Left);
     assert!(shell.app.about().is_none(), "the press inside closes");
-    // Its release never comes. The dot is dragged up 40 px and released.
+    // Its release never comes. The dot is dragged up 40 px and released. It passes the drag
+    // threshold at 6 px first: a move that passes it later than the full-travel time after the
+    // press loses the travel up to it (`drag::travel_from`), so a slow test thread costs at
+    // most those 6 px, never the whole 40.
     shell.press(mouse::Button::Left);
+    shell.move_to(Point::new(at.x, at.y - 6.0));
     shell.move_to(Point::new(at.x, at.y - 40.0));
     let dragged = gain(&shell);
     assert!(dragged > -3.0 + 1.0, "the drag moves the dot: {dragged}");

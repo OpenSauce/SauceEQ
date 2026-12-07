@@ -16,19 +16,23 @@
 //!   past the knob end. Clamping belongs to the caller (the band model,
 //!   [`crate::band::BandParams::clamp`]), so such entries end at the range
 //!   limit. Where the value itself is not representable it saturates to the
-//!   range end it heads for: a log-skewed percent that overflows to +inf or
-//!   underflows to 0 (`"100000%"` / `"-100000%"` on frequency or Q), the
-//!   ratio `"0x"` (−inf dB) on gain, and in frequency only the words `inf`
-//!   (30 kHz) and `nan` (10 Hz).
+//!   range end it heads for: a number too large for an f64 (a 400-digit
+//!   string, `"1e400"`, `"1" + 306 zeros + "k"`, a 400-digit ratio or percent;
+//!   frequency 30000 / 10 Hz, gain ±30 dB, Q 40 / 0.025, slope 96 / 0 dB/oct,
+//!   output gain `f64::MAX` / −inf, Depth ±`f64::MAX`), a log-skewed percent
+//!   that overflows to +inf or underflows to 0 (`"100000%"` / `"-100000%"` on
+//!   frequency or Q), the ratio `"0x"` (−inf dB) on gain, a note whose octave
+//!   lies outside [`note::OCTAVE_MIN`]..=[`note::OCTAVE_MAX`] or whose cents
+//!   overflow (`"A13"` 30 kHz, `"C-3"` 10 Hz), and in frequency only the words
+//!   `inf` (30 kHz) and `nan` (10 Hz). Every parser returns a finite value or
+//!   `None`; only the output gain's floor is −inf.
 //! - Numbers take an exponent (`"1e3"` = 1000, `"1e1"` dB = 10 dB) in every
 //!   field and with every suffix (see `number`).
 //! - A token that cannot denote a value is `None`: garbage, `inf`/`nan` outside
 //!   frequency and in any other spelling (`"-inf"`, `"infinity"`, `"inf Hz"`),
 //!   a malformed exponent (`"1e"`, `"1e3.5"`), a negative ratio, a note in gain
-//!   or Q, a ratio in frequency or Q, a note octave outside
-//!   [`note::OCTAVE_MIN`]..=[`note::OCTAVE_MAX`] (absurd octaves are cut off
-//!   before any arithmetic), and a number too large for an f64 (a 400-digit
-//!   string, `"1e400"`).
+//!   or Q, a ratio in frequency or Q, and a malformed note (`"A-"`, `"A #4"`,
+//!   `"H4"`, `"A13 foo"`).
 //!
 //! The note grammar is `parse_note`'s: a space may stand before the octave
 //! (`"A 4"`), and a sign followed by a space drops the number after it
@@ -39,7 +43,7 @@
 //! log, gain linear).
 
 use super::{freq, gain, note, q};
-use crate::band::Slope;
+use crate::band::{SLOPE_MAX, Slope};
 
 /// Normalises a decimal comma to a point (only when the string has exactly
 /// one comma and no point), and trims.
@@ -57,8 +61,9 @@ fn normalise(s: &str) -> String {
 /// least one digit, then optionally an exponent: `e` or `E`, an optional sign
 /// and at least one digit (`"1e3"`, `"1E3"`, `"1e+3"`, `"1.5e3"`, `"2e-1"`).
 /// No `inf`/`nan` (which `f64::from_str` would accept; [`parse_frequency`]
-/// reads those two words itself), and only finite results (a 400-digit string
-/// or `"1e400"` is `None`, not `inf`).
+/// reads those two words itself). A well-formed number too large for an f64
+/// (a 400-digit string, `"1e400"`) is ±inf, never NaN: each parser saturates
+/// it to the range end it heads for (see `saturate`).
 // FREQ "1e3" → 999.999853 Hz, GAIN "1e1" →
 // +10.000000 dB. The other spellings ("1E3", "1e+3", "1.5e3", "2e-1") and,
 // since every parser shares this function, the exponent with a suffix and in the other fields
@@ -88,7 +93,22 @@ fn number(s: &str) -> Option<f64> {
             return None;
         }
     }
-    s.parse().ok().filter(|v: &f64| v.is_finite())
+    s.parse().ok()
+}
+
+/// A value f64 cannot hold, saturated to the range end it heads for: +inf → `max`, −inf → `min`;
+/// NaN is `None`; anything else as is (the caller clamps it).
+// Issue #35: "1e400" → the top of the range, "-1e400" → the bottom.
+fn saturate(v: f64, min: f64, max: f64) -> Option<f64> {
+    if v.is_nan() {
+        None
+    } else if v == f64::INFINITY {
+        Some(max)
+    } else if v == f64::NEG_INFINITY {
+        Some(min)
+    } else {
+        Some(v)
+    }
 }
 
 /// Strips an ASCII suffix case-insensitively, returning the trimmed rest.
@@ -114,12 +134,13 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// `"50%"` → `0.5` (a knob position, 0..=1 for 0–100 %). The `%` is required;
-/// a space before it is allowed. Values outside 0–100 % are returned as parsed.
+/// a space before it is allowed. Values outside 0–100 % are returned as parsed; a percent too
+/// large for an f64 saturates to ±`f64::MAX`.
 // "50%" puts a knob exactly in the middle position.
 pub fn parse_percent(s: &str) -> Option<f64> {
     let t = normalise(s);
     let rest = t.strip_suffix('%')?;
-    number(rest).map(|p| p / 100.0)
+    number(rest).and_then(|p| saturate(p / 100.0, -f64::MAX, f64::MAX))
 }
 
 /// Note name with optional cents: letter `A`–`G` (either case, no `H`),
@@ -136,9 +157,13 @@ pub fn parse_percent(s: &str) -> Option<f64> {
 ///   number (`"A4 13"`), text (`"A4 foo"`, `"C#3x"`). So is a space between the
 ///   letter and the accidental (`"A #4"`).
 ///
-/// Octaves outside [`note::OCTAVE_MIN`]..=[`note::OCTAVE_MAX`] are `None`;
-/// inside, a note beyond the band range is returned as is and clamped by the
-/// caller (`"C11"` = 33488 Hz, `"C12"` = 66976 Hz → 30000 Hz).
+/// A well-formed note whose octave lies outside
+/// [`note::OCTAVE_MIN`]..=[`note::OCTAVE_MAX`] (or does not fit an i32) saturates
+/// to the band range end it heads for without any arithmetic (`"A13"`,
+/// `"A99999999999999999999"` → 30000 Hz; `"C-3"`, `"C-2147483648"` → 10 Hz),
+/// and so do cents too large for the arithmetic (`"A4+" + 400 nines` →
+/// 30000 Hz). Inside, a note beyond the band range is returned as is and
+/// clamped by the caller (`"C11"` = 33488 Hz, `"C12"` = 66976 Hz → 30000 Hz).
 // "A4" = 440 Hz, "C#3+13"; flats, sharps,
 // enharmonics ("B#3" = C4, "Cb4" = B3), either case, octaves −1 and 11 clamped, cents glued
 // ("C#3+13") and after a space ("D#5 +13").
@@ -186,12 +211,16 @@ fn parse_note(s: &str) -> Option<f64> {
     if octave_len == digits_from {
         return None;
     }
-    // Absurd octaves ("A999999999", "C-2147483648") are rejected before any
-    // arithmetic, so nothing can overflow.
-    let octave: i32 = rest[..octave_len].parse().ok()?;
-    if !(note::OCTAVE_MIN..=note::OCTAVE_MAX).contains(&octave) {
-        return None;
-    }
+    // An octave outside the range ("A13", "C-3", "A999999999", "C-2147483648") saturates to
+    // the band range end it heads for, before any arithmetic, so nothing can overflow. The
+    // octave is a sign and ASCII digits, so a failed i32 parse is an overflow on its sign's side.
+    let octave = match rest[..octave_len].parse::<i32>() {
+        Ok(o) if o < note::OCTAVE_MIN => Err(freq::FREQ_MIN),
+        Ok(o) if o > note::OCTAVE_MAX => Err(freq::FREQ_MAX),
+        Ok(o) => Ok(o),
+        Err(_) if digits_from == 1 => Err(freq::FREQ_MIN),
+        Err(_) => Err(freq::FREQ_MAX),
+    };
     let tail = rest[octave_len..].trim_start();
     let cents = match tail.strip_prefix(['+', '-']) {
         None if tail.is_empty() => 0.0,
@@ -209,8 +238,18 @@ fn parse_note(s: &str) -> Option<f64> {
         // The sign directly followed by the number: cents ("A4+100", "D#5 +13").
         Some(_) => number(tail)?,
     };
+    // The tail is checked first: "A13 foo" stays `None`.
+    let octave = match octave {
+        Ok(octave) => octave,
+        Err(end) => return Some(end),
+    };
     let midi = note::midi_number(note::NoteName::C, octave) + semitone;
-    Some(note::midi_to_hz(midi as f64 + cents / 100.0)).filter(|hz| hz.is_finite())
+    // Cents past what f64 holds give +inf Hz or 0 Hz: the range ends.
+    saturate_skew(
+        note::midi_to_hz(midi as f64 + cents / 100.0),
+        freq::FREQ_MIN,
+        freq::FREQ_MAX,
+    )
 }
 
 /// A log-skewed percent's value that f64 cannot hold, saturated to the range end it heads for:
@@ -238,7 +277,7 @@ fn saturate_skew(v: f64, min: f64, max: f64) -> Option<f64> {
 /// (`50%` → 547.72 Hz via the log skew) and the words `inf` (→ 30 kHz) and
 /// `nan` (→ 10 Hz). A leading letter other than those two words makes the
 /// text a note: `"E3"` is E3 = 164.81 Hz, not a number. Not clamped; a
-/// percent past what f64 holds saturates to 10 Hz / 30 kHz.
+/// number, note or percent past what f64 holds saturates to 10 Hz / 30 kHz.
 pub fn parse_frequency(s: &str) -> Option<f64> {
     let t = normalise(s);
     if t.ends_with('%') {
@@ -262,10 +301,11 @@ pub fn parse_frequency(s: &str) -> Option<f64> {
     // "1.5kHz" (capital H), "Hz" alone and "khz".
     let t = strip_suffix_ci(&t, "hz").unwrap_or(&t);
     // "1k" gives 1000 Hz.
-    match strip_suffix_ci(t, "k") {
-        Some(rest) => number(rest).map(|v| v * 1000.0).filter(|v| v.is_finite()),
-        None => number(t),
-    }
+    let hz = match strip_suffix_ci(t, "k") {
+        Some(rest) => number(rest)? * 1000.0,
+        None => number(t)?,
+    };
+    saturate(hz, freq::FREQ_MIN, freq::FREQ_MAX)
 }
 
 /// Gain in dB from typed text.
@@ -273,14 +313,14 @@ pub fn parse_frequency(s: &str) -> Option<f64> {
 /// Accepts `-3`, `+2.5`, `3dB`, `3 dB`, amplitude ratios `2x` →
 /// 20·log10(2) = 6.0206 dB, and percentages (`50%` → 0 dB, linear). The
 /// ratio `0x` (−inf dB) saturates to the lower gain end, −30 dB; a negative
-/// ratio is `None`. Not clamped.
+/// ratio is `None`. Not clamped; a number, ratio or percent past what f64 holds
+/// saturates to ±30 dB.
 // "2x" gives +6 dB; percent is linear in gain.
 pub fn parse_gain(s: &str) -> Option<f64> {
     let t = normalise(s);
     if t.ends_with('%') {
         return parse_percent(&t)
-            .map(gain::normalized_to_db)
-            .filter(|db| db.is_finite());
+            .and_then(|p| saturate(gain::normalized_to_db(p), gain::GAIN_MIN, gain::GAIN_MAX));
     }
     // "2x" → "+6.02 dB" (not rounded to 6.0), "0x" →
     // −30.00 dB. A negative ratio is not in the table.
@@ -289,19 +329,21 @@ pub fn parse_gain(s: &str) -> Option<f64> {
         // 20·log10(0) = −inf: saturate to the lower gain end (−0 included).
         return if ratio == 0.0 {
             Some(gain::GAIN_MIN)
+        } else if ratio > 0.0 {
+            saturate(20.0 * ratio.log10(), gain::GAIN_MIN, gain::GAIN_MAX)
         } else {
-            (ratio > 0.0).then(|| 20.0 * ratio.log10())
+            None
         };
     }
     // "3dB", the spaced and lower-case forms.
     let t = strip_suffix_ci(&t, "db").unwrap_or(&t);
-    number(t)
+    saturate(number(t)?, gain::GAIN_MIN, gain::GAIN_MAX)
 }
 
 /// Q from typed text: `1`, `0.707`, optional `Q` / `Q:` prefix (so the
 /// displayed `Q: 1.000` round-trips), percentages via the log skew over
-/// 0.025 … 40 (`50%` → 1.000). Not clamped; a percent past what f64 holds
-/// saturates to 0.025 / 40.
+/// 0.025 … 40 (`50%` → 1.000). Not clamped; a number or percent past what f64
+/// holds saturates to 0.025 / 40.
 // Percent works for every value; the range is 0.025 … 40 and
 // the 50 % midpoint 1.000, log-shaped between them.
 pub fn parse_q(s: &str) -> Option<f64> {
@@ -318,12 +360,14 @@ pub fn parse_q(s: &str) -> Option<f64> {
             )
         });
     }
-    number(t)
+    saturate(number(t)?, q::Q_MIN_PROVISIONAL, q::Q_MAX_PROVISIONAL)
 }
 
 /// Slope from typed text: `12`, `7.7`, `96 dB/oct`, `12dB/octave`, `12 dB`,
 /// `Brickwall` (any case). Not clamped (and Brickwall is returned even though
-/// only cuts allow it; [`crate::band::Shape::clamp_slope`] decides).
+/// only cuts allow it; [`crate::band::Shape::clamp_slope`] decides). A number
+/// past what f32 holds saturates: above → [`SLOPE_MAX`], below → 0 dB/oct (the
+/// caller raises that to the shape's minimum).
 ///
 /// Percentages are **not** accepted: the slope's percent mapping (linear?
 /// from which minimum?) is unknown.
@@ -337,11 +381,15 @@ pub fn parse_slope(s: &str) -> Option<Slope> {
         .or_else(|| strip_suffix_ci(&t, "db/oct"))
         .or_else(|| strip_suffix_ci(&t, "db"))
         .unwrap_or(&t);
-    // An f64 above f32::MAX casts to inf; reject it like any non-finite number.
-    number(t)
-        .map(|v| v as f32)
-        .filter(|v| v.is_finite())
-        .map(Slope::DbPerOct)
+    // An f64 above f32::MAX (or an f64 overflow) casts to ±inf: the range ends.
+    let v = number(t)? as f32;
+    Some(Slope::DbPerOct(if v == f32::INFINITY {
+        SLOPE_MAX
+    } else if v == f32::NEG_INFINITY {
+        0.0
+    } else {
+        v
+    }))
 }
 
 /// The minus signs a typed value may start with: ASCII `-` and the minus sign `−` (U+2212), as
@@ -362,7 +410,8 @@ fn minus(t: &str) -> Option<(bool, &str)> {
 /// `-3dB`, a leading minus sign `−` (U+2212) as `-`, and the floor written `-inf`, `−inf`, `-∞`
 /// or `−∞` (any case, with or without `dB`) → `f64::NEG_INFINITY`. `inf` or `∞` without a minus
 /// is `None` (no gain is +∞), and so is every other word. Not clamped: the caller clamps to the
-/// output gain's range (above the top → the top, at or below the floor → −∞).
+/// output gain's range (above the top → the top, at or below the floor → −∞). A number past
+/// what f64 holds saturates: up → `f64::MAX`, down → −inf (the floor).
 // Our own rule: "-inf" / "−∞" / "-∞" are the range's floor.
 pub fn parse_output_gain(s: &str) -> Option<f64> {
     let t = normalise(s);
@@ -371,19 +420,21 @@ pub fn parse_output_gain(s: &str) -> Option<f64> {
     if body.eq_ignore_ascii_case("inf") || body == "\u{221E}" {
         return negative.then_some(f64::NEG_INFINITY);
     }
-    number(body).map(|v| if negative { -v } else { v })
+    let v = number(body)?;
+    saturate(if negative { -v } else { v }, f64::NEG_INFINITY, f64::MAX)
 }
 
 /// The Depth (the band-gain factor, 1.0 = 100 %) from typed text (its typed field): a
 /// percent, with or without the `%` — `"50"` and `"50%"` are both 0.5 — and a leading `−`
-/// (U+2212) as `-`. Not clamped: the caller clamps to Depth's range.
+/// (U+2212) as `-`. Not clamped: the caller clamps to Depth's range. A number past what f64
+/// holds saturates to ±`f64::MAX`.
 // Our own rule: a bare number is percent.
 pub fn parse_depth(s: &str) -> Option<f64> {
     let t = normalise(s);
     let t = t.strip_suffix('%').map_or(t.as_str(), str::trim_end);
     let (negative, body) = minus(t)?;
     let v = number(body)?;
-    Some(if negative { -v } else { v } / 100.0)
+    saturate(if negative { -v } else { v } / 100.0, -f64::MAX, f64::MAX)
 }
 
 #[cfg(test)]
@@ -719,8 +770,10 @@ mod tests {
         ] {
             assert_eq!(number(typed), None, "{typed:?}");
         }
-        // Still finite results only.
-        assert_eq!(number("1e400"), None);
+        // A well-formed overflow is ±inf here (never NaN, never `None`); each parser
+        // saturates it (`overflow_saturates_to_the_range_ends`).
+        assert_eq!(number("1e400"), Some(f64::INFINITY));
+        assert_eq!(number("-1e400"), Some(f64::NEG_INFINITY));
     }
 
     // The forms this grammar keeps rejecting.
@@ -733,15 +786,18 @@ mod tests {
             // UNVERIFIED: a signed number after the spaced sign — only "+ 13" was
             // measured.
             "A4 + -13", // a sign with nothing after it; any other tail after the octave.
-            "A4 13", "A4 foo",
-            // Octave 13 and above ("C12" is accepted).
-            "C13", // signed and long forms of inf / nan.
-            "-inf", "+inf", "-nan", "infinity", "inf Hz",
-            // An exponent that overflows f64, and malformed exponents.
-            "1e400", "1e", "1e3.5",
+            "A4 13", "A4 foo", // signed and long forms of inf / nan.
+            "-inf", "+inf", "-nan", "infinity", "inf Hz", // malformed exponents.
+            "1e", "1e3.5",
         ] {
             assert_eq!(parse_frequency(typed), None, "frequency {typed:?}");
         }
+        // The tail rule holds past the octave range too.
+        assert_eq!(parse_frequency("A13 foo"), None);
+        // Issue #35 moved two out of this list: octave 13 and above saturates to the top
+        // ("C12" is returned as is), and an exponent that overflows f64 saturates too.
+        assert_eq!(parse_frequency("C13"), Some(30_000.0));
+        assert_eq!(parse_frequency("1e400"), Some(30_000.0));
         // "e3" is no number (no mantissa digit). In FREQ the leading letter makes it the note E3
         // (see exponent_form); in GAIN it is rejected.
         assert_eq!(number("e3"), None);
@@ -852,11 +908,11 @@ mod tests {
         }
     }
 
-    // Hostile input. Every parser returns None (and never panics)
-    // for absurd octaves, overlong numbers, NaN/inf spellings, empty input and
-    // non-ASCII text. "A12", "NaN", "nan", "inf" and "1e3" left the all-reject list
-    // (frequency accepts them); what each now gives per parser is
-    // asserted after it.
+    // Hostile input. Every parser returns None (and never panics) for malformed
+    // notes, NaN/inf spellings, empty input and non-ASCII text. "A12", "NaN", "nan",
+    // "inf" and "1e3" left the all-reject list (frequency accepts them), and so did the
+    // absurd octaves and the f64 overflows (issue #35: they saturate); what each now
+    // gives per parser is asserted after it.
     #[test]
     fn hostile_input_is_rejected_without_panic() {
         let long_digits = "9".repeat(400);
@@ -866,26 +922,12 @@ mod tests {
         let long_cents = format!("A4+{long_digits}");
         let k_overflow = format!("1{}k", "0".repeat(306)); // 1e306 · 1000 = inf
         let hostile: Vec<&str> = vec![
-            "A999999999",
-            "A2147483647",
-            "C-2147483648",
-            "B2147483647",
-            "A99999999999999999999",
-            "A13",
-            "C-3",
             "A-",
-            &long_digits,
-            &long_k,
-            &long_x,
-            &long_pct,
-            &long_cents,
-            &k_overflow,
             "-nan",
             "-inf",
             "+inf",
             "infinity",
             "Infinity Hz",
-            "1e400",
             "",
             " ",
             "\t\n",
@@ -922,6 +964,56 @@ mod tests {
             assert_eq!(parse_slope(input), None, "slope {input:?}");
             assert_eq!(parse_percent(input), None, "percent {input:?}");
         }
+        // Issue #35 moved the absurd octaves and the f64 overflows out of the list: each
+        // saturates to the range end it heads for, per parser (gain, Q, slope, percent below;
+        // `None` where the form is not that field's).
+        let none = None::<f64>;
+        for (input, hz, gain, q, slope, pct) in [
+            ("A999999999", 30_000.0, none, none, None, none),
+            ("A2147483647", 30_000.0, none, none, None, none),
+            ("B2147483647", 30_000.0, none, none, None, none),
+            ("A99999999999999999999", 30_000.0, none, none, None, none),
+            ("A13", 30_000.0, none, none, None, none),
+            ("C-2147483648", 10.0, none, none, None, none),
+            ("C-3", 10.0, none, none, None, none),
+            ("B-3", 10.0, none, none, None, none),
+            (
+                long_digits.as_str(),
+                30_000.0,
+                Some(30.0),
+                Some(40.0),
+                Some(Slope::DbPerOct(96.0)),
+                none,
+            ),
+            (long_k.as_str(), 30_000.0, none, none, None, none),
+            (long_x.as_str(), f64::NAN, Some(30.0), none, None, none),
+            (
+                long_pct.as_str(),
+                30_000.0,
+                Some(30.0),
+                Some(40.0),
+                None,
+                Some(f64::MAX),
+            ),
+            (long_cents.as_str(), 30_000.0, none, none, None, none),
+            (k_overflow.as_str(), 30_000.0, none, none, None, none),
+            (
+                "1e400",
+                30_000.0,
+                Some(30.0),
+                Some(40.0),
+                Some(Slope::DbPerOct(96.0)),
+                none,
+            ),
+        ] {
+            // NaN marks "no frequency": a ratio is not a frequency form.
+            let hz = (!hz.is_nan()).then_some(hz);
+            assert_eq!(parse_frequency(input), hz, "frequency {input:?}");
+            assert_eq!(parse_gain(input), gain, "gain {input:?}");
+            assert_eq!(parse_q(input), q, "q {input:?}");
+            assert_eq!(parse_slope(input), slope, "slope {input:?}");
+            assert_eq!(parse_percent(input), pct, "percent {input:?}");
+        }
         // "1e3" is a number in every field (INFERRED outside FREQ); returned as parsed, clamped
         // later. Without a "%" it is no percent.
         assert_eq!(parse_frequency("1e3"), Some(1000.0));
@@ -939,8 +1031,9 @@ mod tests {
         assert!(close(parse_frequency("C12"), 66_976.145, 0.001));
         assert!(close(parse_frequency("B12"), 126_434.125, 0.001));
         assert!(parse_frequency("C-1").is_some() && parse_frequency("C11").is_some());
-        assert_eq!(parse_frequency("B-3"), None);
-        assert_eq!(parse_frequency("C13"), None);
+        // One octave past each edge saturates (issue #35; was `None`).
+        assert_eq!(parse_frequency("B-3"), Some(10.0));
+        assert_eq!(parse_frequency("C13"), Some(30_000.0));
         // Notes stay frequency-only in range too.
         for input in ["C11", "C-2"] {
             assert_eq!(parse_gain(input), None, "gain {input:?}");
@@ -962,10 +1055,11 @@ mod tests {
         // clamped by the caller), 8900 % overflows and saturates: both end at 30000 Hz.
         assert!(parse_frequency("8800%").is_some_and(|hz| hz.is_finite() && hz > 1e306));
         assert_eq!(parse_frequency("8900%"), Some(30_000.0));
-        // f64 1e300 is finite but casts to f32 inf.
+        // f64 1e300 is finite but casts to f32 ±inf: the slope's range ends (issue #35; was
+        // `None`). 96 = SLOPE_MAX; 0 is raised to the shape's minimum by `clamp_slope`.
         let huge = format!("1{}", "0".repeat(300));
-        assert_eq!(parse_slope(&huge), None);
-        assert_eq!(parse_slope(&format!("-{huge}")), None);
+        assert_eq!(parse_slope(&huge), Some(Slope::DbPerOct(96.0)));
+        assert_eq!(parse_slope(&format!("-{huge}")), Some(Slope::DbPerOct(0.0)));
         // Gain is linear: huge percentages stay finite and are returned as
         // parsed (numbers clamp). The finite filter is defensive: the largest
         // finite percent (~1.8e308 %) maps to ~1e308 dB, still finite.
@@ -980,22 +1074,149 @@ mod tests {
         ));
         assert!(parse_frequency("-50%").is_some_and(|hz| hz > 0.0 && hz < 10.0));
         assert!(parse_q("200%").is_some_and(f64::is_finite));
-        for input in [
+        // Every parser's output is finite, the f64 overflows of issue #35 included; the output
+        // gain may only be −inf (its floor).
+        let nines = "9".repeat(400);
+        let overflows = [
+            nines.clone(),
+            format!("-{nines}"),
+            format!("{nines}k"),
+            format!("{nines}x"),
+            format!("{nines}%"),
+            format!("-{nines}%"),
+            format!("A4+{nines}"),
+            format!("A4-{nines}"),
+            format!("1{}k", "0".repeat(306)),
+            "1e400".to_owned(),
+            "-1e400".to_owned(),
+            "-1e300".to_owned(),
+            "A99999999999999999999".to_owned(),
+            "C-2147483648".to_owned(),
+        ];
+        let inputs = [
             "100000%",
             "-100000%",
             "1e300",
             huge.as_str(),
             pct_overflow.as_str(),
-        ] {
-            for v in [parse_frequency(input), parse_gain(input), parse_q(input)]
-                .into_iter()
-                .flatten()
+        ]
+        .into_iter()
+        .chain(overflows.iter().map(String::as_str));
+        for input in inputs {
+            for v in [
+                parse_frequency(input),
+                parse_gain(input),
+                parse_q(input),
+                parse_percent(input),
+                parse_depth(input),
+            ]
+            .into_iter()
+            .flatten()
             {
                 assert!(v.is_finite(), "{input:?} → {v}");
             }
             if let Some(Slope::DbPerOct(v)) = parse_slope(input) {
                 assert!(v.is_finite(), "{input:?} → {v}");
             }
+            if let Some(v) = parse_output_gain(input) {
+                assert!(v.is_finite() || v == f64::NEG_INFINITY, "{input:?} → {v}");
+            }
+        }
+    }
+
+    // Issue #35: a well-formed number or note that f64 (or the octave range) cannot hold
+    // saturates to the range end it heads for, per parser, before the caller's clamp:
+    // frequency 30000 / 10 Hz, gain ±30 dB, Q 40 / 0.025, slope 96 / 0 dB/oct, output gain
+    // f64::MAX / −inf, Depth ≥ 200 % (f64::MAX) / −f64::MAX.
+    #[test]
+    fn overflow_saturates_to_the_range_ends() {
+        let nines = "9".repeat(400);
+        let neg = format!("-{nines}");
+        let k = format!("1{}k", "0".repeat(306));
+        // Plain digits, the exponent, the k suffix.
+        for (input, hz) in [
+            (nines.as_str(), 30_000.0),
+            (neg.as_str(), 10.0),
+            ("1e400", 30_000.0),
+            ("-1e400", 10.0),
+            (k.as_str(), 30_000.0),
+            (format!("{nines}k").as_str(), 30_000.0),
+            (format!("{nines} kHz").as_str(), 30_000.0),
+        ] {
+            assert_eq!(parse_frequency(input), Some(hz), "frequency {input:?}");
+        }
+        assert_eq!(parse_gain(&nines), Some(30.0));
+        assert_eq!(parse_gain(&neg), Some(-30.0));
+        assert_eq!(parse_gain("1e400 dB"), Some(30.0));
+        assert_eq!(parse_q(&nines), Some(40.0));
+        assert_eq!(parse_q(&neg), Some(0.025));
+        assert_eq!(parse_q("Q: 1e400"), Some(40.0));
+        // Ratios: 20·log10(inf) = +inf dB → +30; no ratio in frequency or Q.
+        let ratio = format!("{nines}x");
+        assert_eq!(parse_gain(&ratio), Some(30.0));
+        assert_eq!(parse_frequency(&ratio), None);
+        assert_eq!(parse_q(&ratio), None);
+        // Percents: frequency and Q through the log skew, gain linear.
+        let pct = format!("{nines}%");
+        let neg_pct = format!("-{nines}%");
+        assert_eq!(parse_frequency(&pct), Some(30_000.0));
+        assert_eq!(parse_frequency(&neg_pct), Some(10.0));
+        assert_eq!(parse_gain(&pct), Some(30.0));
+        assert_eq!(parse_gain(&neg_pct), Some(-30.0));
+        assert_eq!(parse_q(&pct), Some(40.0));
+        assert_eq!(parse_q(&neg_pct), Some(0.025));
+        assert_eq!(parse_percent(&pct), Some(f64::MAX));
+        assert_eq!(parse_percent(&neg_pct), Some(-f64::MAX));
+        // Slopes: above f32 (and above f64) → 96, below → 0.
+        assert_eq!(parse_slope("1e300"), Some(Slope::DbPerOct(96.0)));
+        assert_eq!(parse_slope("-1e300"), Some(Slope::DbPerOct(0.0)));
+        assert_eq!(parse_slope(&nines), Some(Slope::DbPerOct(96.0)));
+        assert_eq!(parse_slope("1e400 dB/oct"), Some(Slope::DbPerOct(96.0)));
+        // The output gain: up → f64::MAX (the caller clamps to the top), down → the floor.
+        assert_eq!(parse_output_gain(&nines), Some(f64::MAX));
+        assert_eq!(parse_output_gain(&neg), Some(f64::NEG_INFINITY));
+        assert_eq!(
+            parse_output_gain(&format!("\u{2212}{nines} dB")),
+            Some(f64::NEG_INFINITY)
+        );
+        // Depth: up → finite and at least 200 %, down → finite.
+        assert!(parse_depth(&nines).is_some_and(|d| d.is_finite() && d >= 2.0));
+        assert_eq!(parse_depth(&nines), Some(f64::MAX));
+        assert_eq!(parse_depth(&format!("{nines}%")), Some(f64::MAX));
+        assert_eq!(parse_depth(&neg), Some(-f64::MAX));
+        // Notes: huge cents, and octaves outside −2…12 or past an i32.
+        for (input, hz) in [
+            ("A4+99999999999999999999999999", 30_000.0),
+            (format!("A4+{nines}").as_str(), 30_000.0),
+            (format!("A4-{nines}").as_str(), 10.0),
+            ("A13", 30_000.0),
+            ("C13", 30_000.0),
+            ("A999999999", 30_000.0),
+            ("B2147483647", 30_000.0),
+            ("A99999999999999999999", 30_000.0),
+            ("A13+50", 30_000.0),
+            ("a 13", 30_000.0),
+            ("C-3", 10.0),
+            ("B-3", 10.0),
+            ("C-2147483648", 10.0),
+            ("C-99999999999999999999", 10.0),
+        ] {
+            assert_eq!(parse_frequency(input), Some(hz), "frequency {input:?}");
+            // Notes stay frequency-only.
+            assert_eq!(parse_gain(input), None, "gain {input:?}");
+            assert_eq!(parse_q(input), None, "q {input:?}");
+            assert_eq!(parse_slope(input), None, "slope {input:?}");
+        }
+        // The tail rules and malformed notes are unchanged.
+        for input in ["A13 foo", "C-3x", "A13 +", "A-", "A #4", "H4", "A4 +"] {
+            assert_eq!(parse_frequency(input), None, "frequency {input:?}");
+        }
+        // Words stay words.
+        assert_eq!(parse_frequency("inf"), Some(30_000.0));
+        assert_eq!(parse_frequency("nan"), Some(10.0));
+        for input in ["-inf", "+inf", "infinity", "\u{221E}"] {
+            assert_eq!(parse_frequency(input), None, "frequency {input:?}");
+            assert_eq!(parse_gain(input), None, "gain {input:?}");
         }
     }
 

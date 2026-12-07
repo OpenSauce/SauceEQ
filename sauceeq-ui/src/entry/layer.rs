@@ -3,14 +3,18 @@
 //!
 //! - every event goes to the field first (keys, window events, the pointer over it);
 //! - a press outside the field, any button, anywhere (the plot, the panel, the bars, another
-//!   layer), is the click-away ([`TextEntry::click_away`]): captured, and its release swallowed
-//!   too, so nothing beneath sees either — no band is created, the selection stays (VERIFIED on
-//!   the box's field: a click on the empty plot closes the field and is consumed). A press on
-//!   the field goes to it (caret, selection) and is captured the same way;
+//!   layer), is the click-away ([`TextEntry::click_away`]). A left, middle or other press is
+//!   captured, and its release swallowed too, so nothing beneath sees either — no band is
+//!   created, the selection stays (VERIFIED on the box's field: a click on the empty plot closes
+//!   the field and is consumed). A **right** press commits the same way and is then passed on
+//!   with its release (issue #35): what is beneath does what a right press does there (the band
+//!   menu on a dot, the background menu on the plot), after the commit. A press on the field,
+//!   any button, goes to it (caret, selection) and is captured;
 //! - a release whose press the layer did not capture (the opening double-click's second press,
-//!   a press from before the field opened) goes on, so the control that saw the press sees its
-//!   release and nothing stays held;
-//! - moves and the wheel go on to the layers beneath;
+//!   a press from before the field opened, the passed-on right press) goes on, so the control
+//!   that saw the press sees its release and nothing stays held;
+//! - moves go on to the layers beneath; the wheel is captured and dropped while a field is open
+//!   (issue #35: no value changes behind the field), and goes on while none is;
 //! - the window losing focus changes nothing: the field stays open with its text (VERIFIED: a
 //!   click outside the plug-in leaves the field open, value unchanged);
 //! - chords: the field drops Ctrl / Cmd / Alt / Super with a character unless `text_input` acts on it
@@ -317,17 +321,23 @@ impl<K: Copy + Eq + 'static> Widget<Message, Theme, Renderer> for Layer<'_, K> {
                 let Some((f, l)) = field else {
                     return;
                 };
-                state.owed |= bit(*b);
                 if cursor.is_over(l.bounds()) {
                     forward((f, l), shell);
-                } else if !f.click_away(shell)
-                    && let Some(away) = away
-                {
-                    shell.publish(away.clone());
+                } else {
+                    // The commit is published before anything beneath acts on the press.
+                    if !f.click_away(shell)
+                        && let Some(away) = away
+                    {
+                        shell.publish(away.clone());
+                    }
+                    // Issue #35: a right press outside closes the field and then does what a
+                    // right press does there (the band menu on a dot): passed on, its release
+                    // not owed. Middle and other buttons stay captured (orchestrator ruling).
+                    if *b == mouse::Button::Right {
+                        return;
+                    }
                 }
-                // INFERRED: a right or middle press outside acts as a left one (only
-                // a left click was measured); a right press on the plot with a field open
-                // would show it.
+                state.owed |= bit(*b);
                 shell.capture_event();
             }
             IcedEvent::Mouse(mouse::Event::ButtonReleased(b)) => {
@@ -340,10 +350,14 @@ impl<K: Copy + Eq + 'static> Widget<Message, Theme, Renderer> for Layer<'_, K> {
                     shell.capture_event();
                 }
             }
-            // INFERRED: the wheel with a field open is unmeasured; it goes on to what
-            // is under the pointer (a wheel notch over a knob with its field open would
-            // settle it).
-            IcedEvent::Mouse(mouse::Event::WheelScrolled { .. }) | IcedEvent::Touch(_) => {}
+            // Issue #35: with a field open the wheel changes nothing behind it, anywhere in
+            // the window: captured and dropped (orchestrator ruling; not "the field follows").
+            IcedEvent::Mouse(mouse::Event::WheelScrolled { .. }) => {
+                if field.is_some() {
+                    shell.capture_event();
+                }
+            }
+            IcedEvent::Touch(_) => {}
             _ => {
                 if let Some(field) = field {
                     forward(field, shell);

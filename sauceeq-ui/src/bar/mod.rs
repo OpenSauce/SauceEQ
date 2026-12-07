@@ -127,6 +127,9 @@ pub struct Held {
     /// The captured left press landed on "100%" or the output-gain text without Ctrl: its release
     /// on the output value with no drag started is the output value's click.
     pub(crate) output_press: bool,
+    /// The captured left press was a Ctrl press on an output text (its reset): held like a drag
+    /// until its left release, so its moves and wheel turns are captured (issue #34).
+    pub(crate) reset_press: bool,
     /// When the press being routed happened: set by [`Bars`] before each press (`None`: no time,
     /// so the press pairs with nothing).
     pub(crate) pressed_at: Option<Instant>,
@@ -225,7 +228,9 @@ pub fn route(
 /// while it is still held (its release lost) ends it first. With Ctrl held (Shift or not, the
 /// knobs' rule) that press is the text's [`Step::Reset`] instead and starts no drag, so its
 /// moves and release step nothing; the reset ends a drag still held itself (the app ends either
-/// parameter's open bar gesture first).
+/// parameter's open bar gesture first). That press is held as the drag would be until its left
+/// release (a new left press or the leave forget it): its moves and wheel turns are captured,
+/// so nothing beneath sees them (issue #34).
 pub fn on_mouse(
     held: &mut Held,
     event: &mouse::Event,
@@ -274,7 +279,7 @@ pub fn on_mouse(
             };
             false
         }
-        CursorMoved { .. } | WheelScrolled { .. } => held.drag.is_some(),
+        CursorMoved { .. } | WheelScrolled { .. } => held.drag.is_some() || held.reset_press,
         _ => false,
     };
     let mut help = false;
@@ -286,6 +291,7 @@ pub fn on_mouse(
             held.pressed = if capture { button_at(inside) } else { None };
             held.output_press = !held.command
                 && inside.is_some_and(|p| capture && layout::on_output_text(regions, window, p));
+            held.reset_press = false;
             // INFERRED: the Help menu opens on the press, as the range
             // drop-down's button does.
             help = capture && inside.is_some_and(|p| layout::on_help(regions, window, p));
@@ -329,6 +335,7 @@ pub fn on_mouse(
             match (text, field) {
                 (Some((dragged, ..)), _) if held.command => {
                     output = Some(dragged.event(Step::Reset));
+                    held.reset_press = true;
                 }
                 // The field opens; the press starts no drag and is no click of the output value
                 // (a lost drag's end, if any, goes first: one message per event).
@@ -341,6 +348,7 @@ pub fn on_mouse(
             None
         }
         ButtonReleased(button) if left(button) => {
+            held.reset_press = false;
             let drag = held.drag.take();
             output = ended(drag);
             output_click = std::mem::take(&mut held.output_press)
@@ -1014,5 +1022,72 @@ mod name_width_tests {
             widths.push(want);
         }
         assert!(widths[1] < widths[0], "cut at 85 against 179: {widths:?}");
+    }
+}
+
+#[cfg(test)]
+mod reset_press_tests {
+    use iced::mouse::Button::{Left, Right};
+    use iced::mouse::Event::{
+        ButtonPressed, ButtonReleased, CursorLeft, CursorMoved, WheelScrolled,
+    };
+
+    use super::*;
+
+    const WINDOW: Size = Size::new(1187.0, 712.0);
+    const WHEEL: mouse::Event = WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+    };
+
+    fn send(held: &mut Held, event: mouse::Event, at: Point) -> Routed {
+        let values = Output {
+            gain_db: 3.0,
+            ..Output::default()
+        };
+        on_mouse(held, &event, &Regions::PRODUCT, WINDOW, Some(at), values)
+    }
+
+    /// Issue #34 case 5: a Ctrl press on the output-gain text is its reset, then held as a drag
+    /// would be: its moves and wheel turns are captured, over the display too, and step nothing,
+    /// until its left release; after it (and after a leave, or a plain press elsewhere) the
+    /// display's moves are its own again.
+    #[test]
+    fn row_34_5_a_held_ctrl_press_on_the_output_gain_captures_its_moves() {
+        let gain = (Regions::PRODUCT.bar.items.iter())
+            .find(|i| i.content == layout::Content::Readout(layout::Readout::OutputGain))
+            .expect("the output-gain text")
+            .hit_rect(WINDOW)
+            .center();
+        let display = Point::new(600.0, 300.0);
+        let moved = CursorMoved { position: display };
+        let mut held = Held {
+            command: true,
+            ..Held::default()
+        };
+        let r = send(&mut held, ButtonPressed(Left), gain);
+        assert_eq!((r.capture, r.output), (true, Some(OutputEvent::Reset)));
+        for e in [moved, WHEEL] {
+            let r = send(&mut held, e, display);
+            assert_eq!((r.capture, r.output), (true, None), "held: {e:?}");
+        }
+        let r = send(&mut held, ButtonReleased(Left), display);
+        assert_eq!((r.capture, r.output), (true, None), "its release");
+        for e in [moved, WHEEL] {
+            assert!(!send(&mut held, e, display).capture, "released: {e:?}");
+        }
+        // Forgotten at a leave, and at a new left press (a Right one does not end it).
+        send(&mut held, ButtonPressed(Left), gain);
+        send(&mut held, CursorLeft, display);
+        assert!(!send(&mut held, moved, display).capture, "after the leave");
+        send(&mut held, ButtonPressed(Left), gain);
+        send(&mut held, ButtonPressed(Right), gain);
+        send(&mut held, ButtonReleased(Right), gain);
+        assert!(
+            send(&mut held, moved, display).capture,
+            "a Right press: still held"
+        );
+        held.command = false;
+        send(&mut held, ButtonPressed(Left), display);
+        assert!(!send(&mut held, moved, display).capture, "a new left press");
     }
 }
