@@ -408,8 +408,8 @@ fn g3_wheel_during_a_gain_drag_scales_the_reference() {
 
 /// A wheel notch inside a Q → gain drag (Ctrl let go, no move yet) adds no gain: Q × the notch,
 /// the gain bit for bit; the drag goes on from there.
-// SauceEQ's own rule (no trace; T-m would show it). With Ctrl held the wheel does nothing in a
-// drag (`wheel::on_drag`), so nothing couples there.
+// SauceEQ's own rule (no trace; T-m would show it). With Ctrl held a notch in a drag scales Q
+// as a plain one (`wheel::on_drag`, issue #34) and adds no gain either.
 #[test]
 fn g3_wheel_during_a_q_drag_adds_no_gain() {
     let mut r = Rig::new(&[bell(6.0, 1.0)], true);
@@ -426,11 +426,20 @@ fn g3_wheel_during_a_q_drag_adds_no_gain() {
         t_ms,
     };
     r.send(held(1.0, ctrl));
-    assert_eq!(r.p(0), reached, "Ctrl + wheel in a drag: nothing");
+    let p = r.p(0);
+    assert_eq!(
+        p.gain_db, reached.gain_db,
+        "Ctrl + wheel in a drag: no gain"
+    );
+    assert!(
+        (p.q / (reached.q * NOTCH_DOWN) - 1.0).abs() < 1e-12,
+        "Q × a notch"
+    );
     r.send(held(1.0, none));
     let p = r.p(0);
     assert_eq!(p.gain_db, reached.gain_db, "no gain from the notch");
-    assert!((p.q / (reached.q * NOTCH_DOWN) - 1.0).abs() < 1e-12);
+    let two = reached.q * NOTCH_DOWN * NOTCH_DOWN;
+    assert!((p.q / two - 1.0).abs() < 1e-12);
     r.to((0.0, -20.0), ctrl);
     assert_eq!(r.p(0).gain_db, reached.gain_db, "the next move keeps it");
     r.release(ctrl);

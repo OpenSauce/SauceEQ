@@ -56,6 +56,7 @@ mod menu_look;
 mod modifiers_focus;
 mod output_entry;
 mod output_panel;
+mod overlap;
 mod panel_look;
 mod panel_routing;
 mod plot_look;

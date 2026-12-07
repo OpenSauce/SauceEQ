@@ -506,8 +506,15 @@ impl Pointer {
                 (true, self.move_value(position.y, ctx))
             }
             // The wheel during a held press does nothing; on a value drag INFERRED
-            // (an open check), as the knob (the drag owns the gesture).
-            E::CursorMoved { .. } | E::WheelScrolled { .. } if self.taken != 0 => (true, None),
+            // (an open check), as the knob (the drag owns the gesture). A left press that went
+            // past the box while it holds another button (a right press on it, then a dot drag:
+            // issue #34) owns its own moves and wheel: they go on to the display; the box still
+            // owes only that button's release.
+            E::CursorMoved { .. } | E::WheelScrolled { .. }
+                if self.taken != 0 && self.passed & bit(mouse::Button::Left) == 0 =>
+            {
+                (true, None)
+            }
             E::WheelScrolled { delta } => match on {
                 Some((band, Target::Value(field))) if self.passed == 0 => {
                     (true, Some(self.wheel_value(band, field, delta, ctx)))
@@ -717,6 +724,34 @@ mod tests {
         p.r(&press(LEFT), None);
         p.r(&mouse::Event::CursorLeft, None);
         assert_eq!(p.r(&MOVED, on), (false, None));
+    }
+
+    /// Issue #34 case 1: a right press held on the box, then a left press off it (a dot drag):
+    /// the box takes the right press's moves until the left press, then lets that drag's moves
+    /// and wheel through (wherever the pointer is, on the box too); the right release is still
+    /// owed. After the left release a move on the box is captured again (the right press held).
+    #[test]
+    fn row_34_1_a_left_drag_past_a_held_right_press_gets_its_moves() {
+        let mut p = Pointer::default();
+        let on = Some((b(1), Target::Value(Field::Freq)));
+        assert_eq!(p.r(&press(RIGHT), on), (true, Some(Event::Over(b(1)))));
+        assert_eq!(p.r(&MOVED, None), (true, None), "the right press: held");
+        assert_eq!(p.r(&press(LEFT), None), (false, None), "the dot's press");
+        for at in [None, on] {
+            for e in [MOVED, WHEEL] {
+                assert_eq!(p.r(&e, at), (false, None), "the drag's {e:?} at {at:?}");
+            }
+        }
+        assert_eq!(p.r(&release(RIGHT), None), (true, None), "owed");
+        assert_eq!(p.r(&MOVED, None), (false, None), "the drag goes on");
+        assert_eq!(p.r(&release(LEFT), None), (false, None), "not the box's");
+        // Held the other way round: the right press last, the left one ended.
+        p.r(&press(RIGHT), on);
+        p.r(&press(LEFT), None);
+        p.r(&release(LEFT), None);
+        assert_eq!(p.r(&MOVED, None), (true, None), "the right press alone");
+        p.r(&release(RIGHT), None);
+        assert_eq!(p.r(&MOVED, on), (true, Some(Event::Over(b(1)))), "free");
     }
 
     /// ⏻ / ✕ click on their release on the same cell; a release off it, or on the
