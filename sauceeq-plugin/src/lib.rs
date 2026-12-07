@@ -28,6 +28,7 @@ use sauceeq_ui::preset::{BUILT_IN, Preset, Store};
 
 pub mod audio;
 mod backend;
+pub mod dynamics_live;
 pub mod editor;
 pub mod meter;
 #[cfg(test)]
@@ -41,9 +42,10 @@ pub mod window_editor;
 use window_editor::WindowModel;
 
 use audio::{AnalyzerTaps, SharedAnalyzerConsumers};
+use dynamics_live::{DynamicsSlots, DynamicsTap};
 use meter::MeterTap;
 pub use params::SauceEqParams;
-use sauceeq_dsp::band::{BandParams, MAX_BANDS, SLOPE_INDEX_MAX};
+use sauceeq_dsp::band::{BandParams, Dynamics, MAX_BANDS, SLOPE_INDEX_MAX};
 use sauceeq_dsp::process::{EqProcessor, MAX_CHANNELS};
 
 /// Global Bypass: a linear crossfade in amplitude between the processed path
@@ -134,12 +136,18 @@ pub struct SauceEq {
     /// The output meter's peak tap: its slots are made here once and never
     /// replaced, so an editor's clone survives `activate`; `reset` / `activate` leave them alone.
     meter: MeterTap,
+    /// The dynamic bands' live values (`dynamics_live`): slots made here once and never
+    /// replaced, as the meter's.
+    dynamics: DynamicsTap,
     /// The EQ. Rebuilt in `activate`; it smooths and fades band
     /// changes itself, so band params have no host smoother.
     processor: EqProcessor,
     /// Last value handed to `processor.set_band` per slot (`None` = unused).
     /// A new processor has every slot unused, so all-`None` matches it.
     sent: [Option<BandParams>; MAX_BANDS],
+    /// Last value handed to `processor.set_dynamics` per slot (`None` = static). A new
+    /// processor has every slot static, so all-`None` matches it.
+    sent_dyn: [Option<Dynamics>; MAX_BANDS],
     /// Last `SauceEqParams::solo` value handed to `processor.set_solo`
     /// (0 = none, as a new processor). The processor keeps the request and
     /// re-evaluates it when the band changes, so sending only changes is
@@ -173,6 +181,13 @@ impl SauceEq {
     #[must_use]
     pub fn solo(&self) -> &AtomicU8 {
         &self.params.solo
+    }
+
+    /// The slots each block publishes every band's live dynamics values in (the editor's
+    /// backend reads them; [`DynamicsSlots::read`]).
+    #[must_use]
+    pub fn dynamics_live(&self) -> Arc<DynamicsSlots> {
+        self.dynamics.shared()
     }
 }
 
@@ -215,11 +230,13 @@ impl SauceEq {
             params,
             window: editor::window_model(),
             meter: MeterTap::new(notifier.clone()),
+            dynamics: DynamicsTap::new(notifier.clone()),
             notifier,
             analyzer_taps: None,
             analyzer_consumers: SharedAnalyzerConsumers::default(),
             processor: EqProcessor::new(f64::from(DEFAULT_SAMPLE_RATE), MAX_CHANNELS),
             sent: [None; MAX_BANDS],
+            sent_dyn: [None; MAX_BANDS],
             sent_solo: 0,
             sent_drags: 0,
             wet: ramp_len(BYPASS_FADE_S, DEFAULT_SAMPLE_RATE),
@@ -639,6 +656,41 @@ impl SauceEq {
         }
     }
 
+    /// Hands every slot's dynamics that changed since the last call to the processor, and
+    /// Depth every block: a used slot's `SauceEqParams::dynamics` (`None` with Dynamic off), an
+    /// unused slot's `None` whatever its switch (it stays static), compared with `sent_dyn`;
+    /// `set_dynamic_depth` gets `gain_scale` with the static scale's fallback (1.0 if it were
+    /// ever non-finite). The detector reads the input (the processor's default). Call with
+    /// `sync_bands`. Allocation-free (atomic loads, compares and the processor's setters).
+    fn sync_dynamics(&mut self) {
+        let scale = f64::from(self.params.gain_scale.value());
+        let scale = if scale.is_finite() { scale } else { 1.0 };
+        self.processor.set_dynamic_depth(scale);
+        for (i, sent) in self.sent_dyn.iter_mut().enumerate() {
+            let dynamics = self
+                .params
+                .band_used(i)
+                .then(|| self.params.dynamics(i))
+                .flatten();
+            if dynamics != *sent {
+                self.processor.set_dynamics(i, dynamics);
+                *sent = dynamics;
+            }
+        }
+    }
+
+    /// Publishes every band's live dynamics values for the editor, after the block's last
+    /// pass: the processor's `dynamic_state` (a band that releases stays `Some` until its move
+    /// is 0, as the engine reports it), or `None` for every band in settled Bypass, where the
+    /// processor does not run. Allocation-free.
+    fn publish_dynamics(&self, bypass: bool) {
+        if bypass && self.wet == 0 {
+            self.dynamics.publish(|_| None);
+        } else {
+            self.dynamics.publish(|i| self.processor.dynamic_state(i));
+        }
+    }
+
     /// The Output Level ramp's target for the current `output_gain` value
     /// (the host's, unsmoothed): one relaxed atomic load and
     /// [`output_gain_factor`].
@@ -858,6 +910,7 @@ impl Plugin for SauceEq {
             self.notifier.clone(),
             self.analyzer_consumers.clone(),
             self.meter.shared(),
+            self.dynamics.shared(),
         )
     }
 
@@ -880,6 +933,9 @@ impl Plugin for SauceEq {
         // an open editor so its next frame has the new count.
         self.meter.set_channels(channels.min(MAX_CHANNELS));
         self.sent = [None; MAX_BANDS];
+        // The new processor is static everywhere: re-send every dynamic slot and Depth.
+        self.sent_dyn = [None; MAX_BANDS];
+        self.sync_dynamics();
         self.sent_solo = 0;
         self.sent_drags = 0;
         self.fade_len = ramp_len(BYPASS_FADE_S, sample_rate);
@@ -926,6 +982,7 @@ impl Plugin for SauceEq {
     fn reset(&mut self) {
         let bypass = self.params.bypass.value();
         self.sync_bands();
+        self.sync_dynamics();
         self.sync_solo();
         self.processor.reset();
         self.wet = if bypass { 0 } else { self.fade_len };
@@ -969,6 +1026,7 @@ impl SauceEq {
         let invert = self.params.phase_invert.value();
         let auto_gain = self.params.auto_gain.value();
         self.sync_bands();
+        self.sync_dynamics();
         self.sync_solo();
         if let Some(taps) = &mut self.analyzer_taps {
             // global bypass disables the analyzer, from the
@@ -977,6 +1035,7 @@ impl SauceEq {
             taps.push_pre(channels);
         }
         self.run(channels, bypass, invert, auto_gain);
+        self.publish_dynamics(bypass);
         if let Some(taps) = &mut self.analyzer_taps {
             taps.push_post(channels);
         }
@@ -1035,6 +1094,32 @@ mod tests {
             params: Arc::new(params),
             ..SauceEq::starting_from(None)
         }
+    }
+
+    // `sync_dynamics` hands the engine a used slot's dynamics and an unused slot's `None`, even
+    // with its Dynamic switch on (an unused slot stays static): slot 1 used and
+    // dynamic → the defaults (range −6, threshold −30, Auto, 50 % / 50 %); slot 2 dynamic but
+    // unused → `None`; slot 3 used, static → `None`.
+    #[test]
+    fn sync_dynamics_sends_used_dynamic_slots_only() {
+        let mut plugin = with_params(|p| {
+            p.bands[0].used = BoolParam::new("u", true);
+            p.bands[0].dynamic = BoolParam::new("d", true);
+            p.bands[1].dynamic = BoolParam::new("d", true);
+            p.bands[2].used = BoolParam::new("u", true);
+        });
+        plugin.sync_dynamics();
+        let defaults = Dynamics {
+            range_db: -6.0,
+            threshold_db: -30.0,
+            auto: true,
+            attack_pct: 50.0,
+            release_pct: 50.0,
+            free: None,
+        };
+        assert_eq!(plugin.sent_dyn[0], Some(defaults));
+        assert_eq!(plugin.sent_dyn[1], None, "unused: static");
+        assert!(plugin.sent_dyn[2..].iter().all(Option::is_none));
     }
 
     // `sync_bands` hands the EQ each used band scaled by

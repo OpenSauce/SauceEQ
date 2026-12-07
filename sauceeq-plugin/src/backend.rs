@@ -108,13 +108,14 @@ use sauceeq_dsp::band::{
 use sauceeq_dsp::units::q;
 use sauceeq_ui::backend::params::BandDynamics;
 use sauceeq_ui::backend::{
-    AbSlots, AnalyzerParam, BandParam, DisplaySwitch, DisplaySwitches, EqSnapshot, OutputParam,
-    ParamBackend, ParamId, ParamValue, PendingSwitch, PresetNamePort, SetOutcome,
+    AbSlots, AnalyzerParam, BandParam, DisplaySwitch, DisplaySwitches, DynamicsLive, EqSnapshot,
+    OutputParam, ParamBackend, ParamId, ParamValue, PendingSwitch, PresetNamePort, SetOutcome,
 };
 use sauceeq_ui::preset::Preset;
 use sauceeq_ui::settings::SettingsFile;
 use sauceeq_ui::window::{DEFAULT_UI_SIZE, PhysicalSize, Scaling, UiSize, WindowState};
 
+use crate::dynamics_live::DynamicsSlots;
 use crate::meter::MeterPeaks;
 use crate::params::{OUTPUT_GAIN_MIN_DB, SauceEqParams};
 use crate::window_editor::WindowModel;
@@ -750,6 +751,8 @@ pub struct PluginBackend {
     drags_written: AtomicU32,
     /// The output meter's peak slots; `None` in tests: no audio, zeros.
     meter: Option<Arc<MeterPeaks>>,
+    /// The dynamic bands' live values; `None` in tests: no audio, every band `None`.
+    dynamics: Option<Arc<DynamicsSlots>>,
 }
 
 /// The instance's [`PresetNamePort`]: `params.preset_name` alone, never the window's backend, so
@@ -849,6 +852,7 @@ impl PluginBackend {
             solo_written: AtomicU8::new(0),
             drags_written: AtomicU32::new(0),
             meter: None,
+            dynamics: None,
         }
     }
 
@@ -1027,6 +1031,13 @@ impl PluginBackend {
         self
     }
 
+    /// Attaches the dynamic bands' live-value slots the audio thread fills.
+    #[must_use]
+    pub fn with_dynamics(mut self, dynamics: Arc<DynamicsSlots>) -> Self {
+        self.dynamics = Some(dynamics);
+        self
+    }
+
     /// Called on every host poll event: bumps the generation if a host
     /// parameter or the persisted UI state changed behind the UI's back.
     /// Returns whether it did.
@@ -1193,6 +1204,12 @@ impl ParamBackend for PluginBackend {
         let bit = 1u32 << band.index();
         self.params.slope_drags.fetch_or(bit, Ordering::Relaxed);
         self.drags_written.fetch_or(bit, Ordering::Relaxed);
+    }
+
+    /// The audio thread's last published values for `band` (`DynamicsSlots::read`: the
+    /// `Acquire` fence, then three relaxed loads; lock-free); `None` without the slots.
+    fn dynamics_live(&self, band: BandId) -> Option<DynamicsLive> {
+        self.dynamics.as_ref()?.read(band.index())
     }
 
     fn window_state(&self) -> WindowState {
@@ -3266,6 +3283,47 @@ mod tests {
             [("begin", gain()), ("set", gain()), ("end", gain())],
             "the drop ends the gesture"
         );
+    }
+
+    // `dynamics_live` returns exactly what the audio thread published: bands 3 and 24 their
+    // three values, every other band `None`, a band published `None` again `None`; no host
+    // call. Without the slots (tests, no audio) every band is `None`.
+    #[test]
+    fn dynamics_live_reads_the_published_values() {
+        use crate::dynamics_live::DynamicsTap;
+        use nice_plug_iced::iced::PollSubNotifier;
+        use sauceeq_dsp::process::DynamicReadout;
+        use sauceeq_ui::backend::DynamicsLive;
+        let tap = DynamicsTap::new(PollSubNotifier::new());
+        let (be, rec) = backend(SauceEqParams::default());
+        assert_eq!(be.dynamics_live(b(2)), None, "no slots");
+        let be = be.with_dynamics(tap.shared());
+        let readout = |m, l, t| DynamicReadout {
+            move_db: m,
+            level_db: l,
+            threshold_db: t,
+        };
+        tap.publish(|i| match i {
+            2 => Some(readout(-4.5, -21.25, -30.0)),
+            23 => Some(readout(2.0, -60.5, -47.75)),
+            _ => None,
+        });
+        let live = |m, l, t| DynamicsLive {
+            move_db: m,
+            level_dbfs: l,
+            threshold_dbfs: t,
+        };
+        assert_eq!(be.dynamics_live(b(2)), Some(live(-4.5, -21.25, -30.0)));
+        assert_eq!(be.dynamics_live(b(23)), Some(live(2.0, -60.5, -47.75)));
+        assert!(
+            (0..24)
+                .filter(|&i| i != 2 && i != 23)
+                .all(|i| be.dynamics_live(b(i)).is_none())
+        );
+        tap.publish(|i| (i == 23).then(|| readout(1.0, -61.0, -47.75)));
+        assert_eq!(be.dynamics_live(b(2)), None, "released to static");
+        assert_eq!(be.dynamics_live(b(23)), Some(live(1.0, -61.0, -47.75)));
+        assert!(lock(&rec.calls).is_empty(), "no host call");
     }
 
     const _: fn() = || {

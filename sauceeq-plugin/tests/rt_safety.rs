@@ -541,6 +541,96 @@ fn churn(auto_gain: bool) {
     );
 }
 
+/// Blocks of the dynamic run: 2 s.
+const DYNAMIC_BLOCKS: usize = 1500;
+
+/// 24 used bands, all dynamic (#49), every `process` inside `assert_no_alloc`: the dynamics
+/// sync and the publication of every band's live values run on the audio thread without
+/// allocating. Odd bands manual (threshold −40 dBFS), even bands Auto; ranges ±12 dB. The noise
+/// is gated on and off every 20 blocks so moves attack and release; Depth and one slot's Range
+/// change every block; one slot's Dynamic toggles every 10th block (the release path, then the
+/// fade back in); a Bypass round trip settles in between (every band published `None`). The
+/// output stays finite; outside the guard the published values are read as the editor reads
+/// them. The timing limits for this load are #49's second part, not this run's.
+#[test]
+fn all_24_bands_dynamic_under_assert_no_alloc() {
+    let mut plugin = activated();
+    let _consumers = take_consumers(plugin.analyzer_consumers()).expect("activate published them");
+    let live = plugin.dynamics_live();
+    let params = HostParams::of(&plugin);
+    params.use_24_bands();
+    for n in 1..=BANDS {
+        params.set(&format!("band_dyn_{n}"), 1.0);
+        params.set(&format!("band_auto_{n}"), f32::from(u8::from(n % 2 == 0)));
+        params.set(&format!("band_threshold_{n}"), -40.0);
+        params.set(
+            &format!("band_range_{n}"),
+            if n % 3 == 0 { 12.0 } else { -12.0 },
+        );
+        params.set(&format!("band_attack_{n}"), (n * 4) as f32);
+        params.set(&format!("band_release_{n}"), 100.0 - (n * 4) as f32);
+    }
+    let mut real = vec![vec![0.0f32; BLOCK]; CHANNELS];
+    let mut buffer = stereo_buffer(&mut real);
+    let mut aux = AuxiliaryBuffers {
+        inputs: &mut [],
+        outputs: &mut [],
+    };
+    let mut context = TestProcessContext {
+        transport: Transport::new(SAMPLE_RATE),
+    };
+    let mut noise = Noise(23);
+    let (mut reported, mut bypassed_none) = (0, 0);
+    for block in 0..DYNAMIC_BLOCKS {
+        let t = block as f32 / DYNAMIC_BLOCKS as f32;
+        params.set("gain_scale", 1.0 + (7.0 * t).sin());
+        params.set(
+            &format!("band_range_{}", block % BANDS + 1),
+            30.0 * (5.0 * t).sin(),
+        );
+        if block % 10 == 9 {
+            let n = (block / 10) % BANDS + 1;
+            params.set(
+                &format!("band_dyn_{n}"),
+                f32::from(u8::from(block % 20 == 9)),
+            );
+        }
+        match block {
+            600 => params.set("bypass", 1.0),
+            700 => params.set("bypass", 0.0),
+            _ => {}
+        }
+        for channel in buffer.as_slice().iter_mut() {
+            if (block / 20) % 2 == 0 {
+                noise.fill(channel);
+            } else {
+                channel.fill(0.0);
+            }
+        }
+        assert_no_alloc(|| plugin.process(&mut buffer, &mut aux, &mut context));
+        assert!(
+            buffer
+                .as_slice()
+                .iter()
+                .flat_map(|c| c.iter())
+                .all(|s| s.is_finite()),
+            "block {block}"
+        );
+        let some = (0..BANDS).filter(|&i| live.read(i).is_some()).count();
+        reported += usize::from(some > 0);
+        // Settled Bypass: the 2400-sample fade from block 600 has ended (37.5 blocks).
+        if (640..700).contains(&block) {
+            assert_eq!(some, 0, "block {block}: settled Bypass publishes nothing");
+            bypassed_none += 1;
+        }
+    }
+    assert_eq!(bypassed_none, 60);
+    assert!(
+        reported > DYNAMIC_BLOCKS - 100,
+        "{reported} blocks reported"
+    );
+}
+
 /// Solo on, slot changes (one inside the previous
 /// switch's fade), a soloed slot turned unused and back, Solo off, all with
 /// 24 used bands and every `process` inside `assert_no_alloc`: starting the

@@ -551,7 +551,9 @@ const V040_STATE: &[u8] = include_bytes!("fixtures/state-v0.4.0.json");
 // is used and dynamic: the nine ids arrive at their defaults (`filter_state`), so the live
 // instance ends up exactly where a fresh one loaded with the same session does — every id
 // equal, band 3's nine at their literal defaults, the session's own values loaded (band 3
-// gain +4 dB), and the same output for the same noise.
+// gain +4 dB), and the same output for the same noise. The audio half bites: before the load
+// band 3 plays dynamic (the engine reports its move, +9 dB on the loud noise, and the output
+// differs from a static twin's); after it, band 3 reports nothing and plays static.
 #[test]
 fn v040_session_into_a_live_dynamic_instance_opens_static() {
     let (mut live, mut fresh) = (Host::new(), Host::new());
@@ -569,7 +571,16 @@ fn v040_session_into_a_live_dynamic_instance_opens_static() {
     ] {
         live.set(id, plain);
     }
-    live.run(&noise(SETTLE, 41));
+    let mut static_twin = Host::new();
+    static_twin.band(3, 0, 2, 1000.0, 4.0, 1.5);
+    let warm = noise(SETTLE, 41);
+    assert_ne!(
+        bits(&live.run(&warm)),
+        bits(&static_twin.run(&warm)),
+        "band 3 plays dynamic before the load"
+    );
+    let moved = live.plugin.dynamics_live().read(2).expect("band 3 reports");
+    assert!(moved.move_db > 1.0, "band 3 boosts: {}", moved.move_db);
     let state = || serde_json::from_slice::<PluginState>(V040_STATE).expect("fixture parses");
     assert_eq!(state().version, "0.4.0");
     assert!(
@@ -607,6 +618,7 @@ fn v040_session_into_a_live_dynamic_instance_opens_static() {
     assert_eq!(live_values["band_gain_3"], 4.0, "the fixture loaded");
     let x = noise(SETTLE, 42);
     assert_eq!(bits(&live.run(&x)), bits(&fresh.run(&x)));
+    assert_eq!(live.plugin.dynamics_live().read(2), None, "band 3 static");
 }
 
 // --- Auto Gain heard -------------------------------------------------------------
