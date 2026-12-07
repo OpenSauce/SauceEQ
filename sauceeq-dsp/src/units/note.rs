@@ -73,27 +73,19 @@ impl NoteName {
     }
 }
 
-/// Lowest octave accepted by typed note entry. Octave −1 holds the band
+/// Lowest octave typed note entry turns into a pitch. Octave −1 holds the band
 /// range's bottom (10 Hz lies between D#-1 = 9.72 Hz and E-1 = 10.30 Hz);
-/// one octave below it still parses and clamps to 10 Hz. Lower octaves are
-/// rejected before any arithmetic.
-// "C-1" (8.18 Hz) → 10.000 Hz.
-// "B-2" is accepted (host value 7.716926 Hz), so
-// octave −2 is accepted.
-// UNVERIFIED: whether octave −3 ("C-3") should be rejected; typing "C-3" into
-// FREQ would settle it.
+/// octave −2 still parses as a pitch and clamps to 10 Hz. A lower octave
+/// ("C-3") saturates to 10 Hz in `parse` before any arithmetic.
+// "C-1" (8.18 Hz) → 10.000 Hz; "B-2" (7.716926 Hz) → 10 Hz.
 pub const OCTAVE_MIN: i32 = -2;
 
-/// Highest octave accepted by typed note entry. Octave 10 holds the band
+/// Highest octave typed note entry turns into a pitch. Octave 10 holds the band
 /// range's top (30 kHz lies between A#10 = 29.83 kHz and B10 = 31.61 kHz);
-/// octaves 11 and 12 still parse, are returned as is ("C12" = 66976 Hz) and
-/// clamp to 30 kHz in the band model. Higher octaves are rejected before any
-/// arithmetic.
+/// octaves 11 and 12 still parse as a pitch ("C12" = 66976 Hz) and clamp to
+/// 30 kHz in the band model. A higher octave ("C13") saturates to 30 kHz in
+/// `parse` before any arithmetic.
 // "C11" (33.5 kHz) → 30000 Hz.
-// "C12" is accepted (host value 66976.187 Hz).
-// INFERRED: the other octave-12 notes ("A12", "B12") follow from "C12".
-// UNVERIFIED: whether octave 13 ("C13") should be rejected; typing "C13" into
-// FREQ would settle it.
 pub const OCTAVE_MAX: i32 = 12;
 
 /// MIDI note number (C4 = 60) of a pitch class in an octave.
