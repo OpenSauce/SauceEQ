@@ -6,6 +6,50 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+Hands: arrow keys, double-click to reset or type, help hints, touchpads and non-US keyboards.
+
+### Added
+
+- **Arrow keys nudge the selected bands:** Left / Right move their frequency by a semitone (Shift:
+  10 cents), Up / Down their gain by 1 dB (Shift: 0.1 dB); bands whose shape has no gain stay put.
+  A held key repeats; a whole hold is one undo step and one change for the host, and separate taps
+  are separate steps.
+- **Double-click resets:** a double-click on a band knob, the output gain or Depth sets it back to
+  its default (0 dB for the output gain, 100 % for Depth) as one undo step, and starts no drag.
+  Ctrl+click (Cmd+click on macOS) still resets. To type a band knob's value, double-click the
+  number under the knob.
+- **Type at a band's dot:** a double-click on a band's dot opens its frequency field in the box at
+  the dot, with the value selected (`1k`, `A4`). A double-click on a value in that box (frequency,
+  gain, Q, slope) opens that value's field, and the box stays while it is open. Enter, Escape and a
+  click elsewhere apply; Tab applies and moves to the band's next field, Shift+Tab to the previous
+  one, wrapping (on a cut: frequency, Q and slope). With several bands selected, a typed value
+  applies as it does from the band controls.
+- **Type the output gain and Depth:** a double-click on the output gain's or Depth's number opens a
+  typed field there, and the panel stays open. The gain takes decibels (`-3`, `+1.5 dB`) and
+  `-inf`, which mutes the output; Depth takes a percentage (`50` or `50%`). Values outside the
+  range clamp to it. Tab moves between the two fields.
+- **Help hints:** rest the pointer on a control for 1.5 s and a short hint says what it does and
+  its most useful gestures. It goes as soon as the pointer moves off or presses. Hints cover the
+  bar, the band controls, the values in the box at the dot, the display range button, the output
+  and analyzer panels and the resize grip; a dimmed control shows none.
+- **Touchpads and smooth-scroll wheels** step like a mouse wheel: small scrolls add up until they
+  make a step, everywhere the wheel changes a value, and the Q wheel's speed-up follows how fast
+  you scroll, not how many events arrive.
+- **Ctrl shortcuts follow the printed letter on non-US layouts** (Linux, X11): Ctrl+Z, Ctrl+Y,
+  Ctrl+A, Ctrl+C and Ctrl+V use the letter printed on the key in the active layout (German, French
+  and others). Layouts without that letter, such as Russian, keep the US key positions.
+
+### Fixed
+
+- A drag no longer sticks at fine-adjust speed after switching to another window and back: a
+  Shift, Ctrl or Alt released in another window no longer stays held in SauceEQ.
+- Closing the editor during a drag (a band's dot, a knob, a value in the box at the dot, the
+  output gain, Depth, the slope menu's row) or while an arrow key is held ends the change for the
+  host, so a host recording automation no longer keeps the parameter marked as touched. The
+  unfinished drag is one undo step.
+
 ## [0.4.0] - 2026-12-06
 
 Filters: slopes between the steps that glide while audio plays, Brickwall back, and Proportional

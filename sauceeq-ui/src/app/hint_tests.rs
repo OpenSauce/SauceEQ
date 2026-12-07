@@ -53,9 +53,9 @@ const WORDS: [(Hint, &str, usize); 45] = [
     (Hint::W130, "Previous band, by frequency.", 1),
     (Hint::W131, "Next band, by frequency.", 1),
     (Hint::W132, "Deletes the selected bands (Delete).", 1),
-    (Hint::W133, "Frequency. Drag or wheel to set.", 1),
-    (Hint::W134, "Gain. Drag or wheel to set.", 1),
-    (Hint::W135, "Q. Drag or wheel to set.", 1),
+    (Hint::W133, "Frequency. Drag or wheel; double-click to type.", 3),
+    (Hint::W134, "Gain. Drag or wheel; double-click to type.", 3),
+    (Hint::W135, "Q. Drag or wheel; double-click to type.", 3),
     (Hint::W136, "Output gain. Drag to set; double-click resets to 0 dB.", 3),
     (Hint::W137, "Depth. Scales Bell, Low / High Shelf, Even Tilt gains; cuts stay.", 4),
     (Hint::W138, "Loads the list\u{2019}s previous preset.", 1),
@@ -70,7 +70,7 @@ const WORDS: [(Hint, &str, usize); 45] = [
     (Hint::W164, "Auto gain. Offsets the average boost or cut of the bands.", 3),
     (Hint::W165, "Phase invert. Inverts the phase of the output.", 3),
     (Hint::W166, "Meter. Click to show or hide the level meter.", 3),
-    (Hint::W167, "Slope. Click for the list; wheel to step.", 2),
+    (Hint::W167, "Slope. Click for the list; wheel to step, double-click to type.", 4),
     (Hint::W168, "Shape. Click for every shape (Ctrl+Alt+click on its dot steps it).", 4),
     (Hint::W169, "Peak level. The highest level so far; click to reset it.", 3),
     (Hint::W170, "Frequency scale. Drag to zoom and pan; double-click shows all.", 4),
@@ -495,6 +495,6 @@ fn hint_places_through_the_app() {
     let (_, block) = found[&Hint::W134][0];
     assert_eq!(
         block,
-        rect(placed.x + placed.width + 4.0, placed.y, 192.0, 25.0)
+        rect(placed.x + placed.width + 4.0, placed.y, 152.0, 55.0)
     );
 }

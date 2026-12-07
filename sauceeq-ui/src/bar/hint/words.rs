@@ -1,9 +1,8 @@
 //! The help hint's texts: one table keyed by the words' id (`W-…`), each text beside its id.
 //!
-//! The texts are SauceEQ's own words, as approved for 0.5. Four box rows show their
-//! interim text until typing on a box value is built (#28): W133, W134, W135 and W167; the
-//! text each takes then is noted beside it. The band knobs and the output knob take their
-//! texts after the double-click reset (#26).
+//! The texts are SauceEQ's own words, as approved for 0.5. The box values name typing
+//! (#28: a double-click on a box value types it), the band knobs and the output knob their
+//! double-click reset (#26).
 
 /// A control's hint, named by its words' id. The light / dark button has two: the text
 /// names the mode a click switches to.
@@ -100,11 +99,10 @@ pub const TABLE: [(Hint, Form, &str); 45] = [
     (Hint::W130, One, "Previous band, by frequency."),
     (Hint::W131, One, "Next band, by frequency."),
     (Hint::W132, One, "Deletes the selected bands (Delete)."),
-    // The hover box's values. After #28: "Frequency. Drag or wheel; double-click to type.",
-    // "Gain. Drag or wheel; double-click to type.", "Q. Drag or wheel; double-click to type.".
-    (Hint::W133, One, "Frequency. Drag or wheel to set."),
-    (Hint::W134, One, "Gain. Drag or wheel to set."),
-    (Hint::W135, One, "Q. Drag or wheel to set."),
+    // The hover box's values.
+    (Hint::W133, Wrap, "Frequency. Drag or wheel; double-click to type."),
+    (Hint::W134, Wrap, "Gain. Drag or wheel; double-click to type."),
+    (Hint::W135, Wrap, "Q. Drag or wheel; double-click to type."),
     // The output drawer.
     (Hint::W136, Wrap, "Output gain. Drag to set; double-click resets to 0 dB."),
     (Hint::W137, Wrap, "Depth. Scales Bell, Low / High Shelf, Even Tilt gains; cuts stay."),
@@ -123,9 +121,8 @@ pub const TABLE: [(Hint, Form, &str); 45] = [
     (Hint::W164, Wrap, "Auto gain. Offsets the average boost or cut of the bands."),
     (Hint::W165, Wrap, "Phase invert. Inverts the phase of the output."),
     (Hint::W166, Wrap, "Meter. Click to show or hide the level meter."),
-    // The hover box's slope value (after #28: "Slope. Click for the list; wheel to step,
-    // double-click to type.") and its shape button.
-    (Hint::W167, Wrap, "Slope. Click for the list; wheel to step."),
+    // The hover box's slope value and its shape button.
+    (Hint::W167, Wrap, "Slope. Click for the list; wheel to step, double-click to type."),
     (Hint::W168, Wrap, "Shape. Click for every shape (Ctrl+Alt+click on its dot steps it)."),
     // The peak readout and the frequency scale.
     (Hint::W169, Wrap, "Peak level. The highest level so far; click to reset it."),
