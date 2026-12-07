@@ -3423,12 +3423,13 @@ impl SauceApp {
             crate::about::view(self.about, &self.state, regions, shown_box, self.scale);
         // The help hint (L21): above the typed field, under the about view; it takes nothing.
         let hint = hints::view(self);
+        // The value tooltip (L20): above the typed field, under the hint; it takes nothing.
+        let value_tip = value_tip::view(self);
         let about_shield = menus::help::about_shield(&self.state, regions, shown_box, about_passed);
         // The draw order, bottom first: … the bars, the open panel (the
         // drawers), the lists and menus (L19), the delete confirm (L19, above them: it takes
-        // every input while it shows), the failure message (L19b), the typed field, the help
-        // hint (L21), then the about view (L22). The value tooltip (L20) is not in this stack
-        // yet; it goes above the failure message and under the hint.
+        // every input while it shows), the failure message (L19b), the typed field, the
+        // value tooltip (L20), the help hint (L21), then the about view (L22).
         let mut layers = vec![
             graph,
             shield,
@@ -3443,6 +3444,7 @@ impl SauceApp {
             confirm,
             message,
             entry,
+            value_tip,
             hint,
             about,
         ];
@@ -4591,9 +4593,12 @@ mod tests {
 mod analyzer_panel;
 mod hints;
 mod output_panel;
+mod value_tip;
 
 #[cfg(test)]
 mod hint_tests;
+#[cfg(test)]
+mod value_tip_tests;
 
 #[cfg(test)]
 mod analyzer_colours_tests;

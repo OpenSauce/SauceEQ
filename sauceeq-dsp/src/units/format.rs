@@ -170,6 +170,16 @@ pub fn format_percent(normalized: f64) -> String {
     }
 }
 
+/// The Depth in the value tooltip: the scale × 100 with 4 significant digits, trailing zeros
+/// kept, and `%` with no space: `200.0%`, `133.3%`, `100.0%`, `50.50%`, `0.000%`. Not the bar's
+/// and drawer's whole-percent form. Undisplayable input gives [`INVALID_VALUE`].
+pub fn format_depth_tooltip(scale: f64) -> String {
+    match displayable(scale * 100.0) {
+        Some(p) => format!("{}%", significant(p, 4)),
+        None => INVALID_VALUE.to_owned(),
+    }
+}
+
 /// Note readout `"G4 +00"`: sharp spelling, octave, space, cents always
 /// signed and two digits (`"C#3 +13"`, `"A4 -07"`).
 ///
@@ -247,6 +257,22 @@ mod tests {
     }
 
     // Gain.
+    // The Depth tooltip's form, the design's literals.
+    #[test]
+    fn format_depth_tooltip_rules() {
+        let cases: &[(f64, &str)] = &[
+            (2.0, "200.0%"),
+            (1.3333, "133.3%"),
+            (1.0, "100.0%"),
+            (0.505, "50.50%"),
+            (0.0, "0.000%"),
+        ];
+        for &(scale, want) in cases {
+            assert_eq!(format_depth_tooltip(scale), want, "{scale}");
+        }
+        assert_eq!(format_depth_tooltip(f64::NAN), INVALID_VALUE);
+    }
+
     #[test]
     fn format_gain_rules() {
         let cases: &[(f64, &str)] = &[
