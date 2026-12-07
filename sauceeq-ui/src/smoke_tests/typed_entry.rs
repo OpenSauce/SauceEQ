@@ -46,6 +46,13 @@ fn knob_at(rig: &Rig, knob: KnobId) -> Point {
     knob.centre_on(o, rig.app.regions())
 }
 
+/// The middle of `knob`'s value text on the panel as drawn now (where its typed field opens,
+/// `entry::value_area`): a double-click there opens the field.
+fn value_at(rig: &Rig, knob: KnobId) -> Point {
+    let area = entry::value_area(rig.app.regions(), knob);
+    knob_at(rig, knob) + (area.center() - Point::ORIGIN)
+}
+
 /// One shell iteration for `event` (the cursor following a move), its status and messages.
 pub(crate) fn send_status(rig: &mut Rig, event: Event) -> (iced::event::Status, Vec<Message>) {
     if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
@@ -125,18 +132,18 @@ fn shown(rig: &mut Rig) -> Option<Shown> {
     find.0
 }
 
-/// Double-clicks the FREQ knob of the shown band ([`open_knob`]).
+/// Double-clicks the FREQ value text of the shown band ([`open_knob`]).
 pub(crate) fn open_freq(rig: &mut Rig) {
     open_knob(rig, KnobId::Freq);
 }
 
-/// Double-clicks `knob` of the shown band, the second release checked: it leaves the field open
-/// and publishes nothing. (It goes on to the panel, which saw its press and takes it; that the
-/// layer lets such a release through is `entry::layer`'s probe test.) A knob counts a third
-/// quick press as a double too (`knob::ClickCounter`), so a second opening within the
-/// double-click interval uses another knob.
+/// Double-clicks `knob`'s value text of the shown band, the second release checked: it leaves
+/// the field open and publishes nothing. (It goes on to the panel, which saw its press and takes
+/// it; that the layer lets such a release through is `entry::layer`'s probe test.) A third quick
+/// press on the same value text starts a new pair (`widgets::pairing`), so a second opening
+/// within the double-click interval uses another knob.
 pub(crate) fn open_knob(rig: &mut Rig, knob: KnobId) {
-    let k = knob_at(rig, knob);
+    let k = value_at(rig, knob);
     rig.move_to(k.x, k.y);
     let start = Instant::now();
     let _ = send_status(rig, left(true));

@@ -76,7 +76,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use iced::widget::canvas::{self, Action, Canvas, Event, Geometry};
-use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme, keyboard, mouse, window};
+use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse, window};
 
 use crate::app::Message;
 use crate::backend::SlotLetter;
@@ -86,6 +86,7 @@ use crate::menus::window_size::{self, Opener};
 use crate::regions::Regions;
 use crate::theme::Mode;
 pub use crate::theme::{BAR_TEXT, BAR_TEXT_DIM, BAR_TEXT_DISABLED, BAR_TEXT_MODIFIED, shift_luma};
+use crate::widgets::pairing::Pairing;
 use highlight::Wake;
 use layout::{ANALYZER_VALUE, BarButton, Content, HELP, Icon, Readout, Tone};
 use output::{Dragged, GainDrag, Step};
@@ -126,6 +127,13 @@ pub struct Held {
     /// The captured left press landed on "100%" or the output-gain text without Ctrl: its release
     /// on the output value with no drag started is the output value's click.
     pub(crate) output_press: bool,
+    /// When the press being routed happened: set by [`Bars`] before each press (`None`: no time,
+    /// so the press pairs with nothing).
+    pub(crate) pressed_at: Option<Instant>,
+    /// The presses on the two output texts (`widgets::pairing`) and the text the last one
+    /// landed on: a double-click on a text whose number has a typed field opens the drawer with that field open.
+    pub(crate) text_clicks: Pairing,
+    pub(crate) text_last: Option<Dragged>,
 }
 
 /// What the bars do with one mouse event ([`on_mouse`]).
@@ -300,10 +308,34 @@ pub fn on_mouse(
             let text = inside
                 .filter(|_| capture)
                 .and_then(|p| on(&p).map(|(d, v)| (d, p, v)));
+            // The second press of a double-click on the same text (the app's one rule,
+            // `widgets::pairing`), where the layout gives its number a typed field.
+            let paired = match (text, held.pressed_at) {
+                (Some((d, p, _)), Some(t)) if !held.command => {
+                    let same = held.text_last.replace(d) == Some(d);
+                    held.text_clicks.press(mouse::Button::Left, p, t) && same
+                }
+                _ => {
+                    held.text_clicks = Pairing::default();
+                    held.text_last = None;
+                    false
+                }
+            };
+            let field = text
+                .map(|(d, ..)| d)
+                .filter(|&d| paired && has_field(regions, d));
             // Ctrl+click resets the output gain (user hands-on 2026-11-13) and Depth
             // (our own rule: Ctrl+click on "100%" resets it to 100 %).
-            match text {
-                Some((dragged, ..)) if held.command => output = Some(dragged.event(Step::Reset)),
+            match (text, field) {
+                (Some((dragged, ..)), _) if held.command => {
+                    output = Some(dragged.event(Step::Reset));
+                }
+                // The field opens; the press starts no drag and is no click of the output value
+                // (a lost drag's end, if any, goes first: one message per event).
+                (_, Some(d)) => {
+                    held.output_press = false;
+                    output = output.or(Some(OutputEvent::Field(d)));
+                }
                 _ => held.drag = text.map(|(d, p, v)| GainDrag::press(d, p.y, v)),
             }
             None
@@ -322,6 +354,10 @@ pub fn on_mouse(
     };
     if let (CursorMoved { .. }, Some(drag), Some(p)) = (event, held.drag.as_mut(), at) {
         output = drag.moved(p.y, held.shift);
+        // A press that drags is no first click of a double-click.
+        if drag.started() {
+            held.text_clicks = Pairing::default();
+        }
     }
     Routed {
         capture,
@@ -332,6 +368,17 @@ pub fn on_mouse(
         presets,
         output_click,
     }
+}
+
+/// Whether `dragged`'s number has a typed field in the output drawer of `regions`
+/// (`entry::output::place`): a double-click on the bar's number then opens it there.
+fn has_field(regions: &Regions, dragged: Dragged) -> bool {
+    use crate::entry::output::{OutputField, place};
+    let field = match dragged {
+        Dragged::Gain => OutputField::Gain,
+        Dragged::Depth => OutputField::Depth,
+    };
+    place(regions, field).is_some()
 }
 
 /// The message a click on `button` publishes.
@@ -804,7 +851,8 @@ impl canvas::Program<Message> for Bars {
     ) -> Option<Action<Message>> {
         let event = match event {
             Event::Mouse(event) => event,
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+            // A `ModifiersChanged` names the held modifiers, a focus change clears them.
+            e if let Some(m) = crate::keys::held_after(e) => {
                 (state.held.shift, state.held.command) = (m.shift(), m.command());
                 return ask(false, false, state.clock.wake());
             }
@@ -839,6 +887,7 @@ impl canvas::Program<Message> for Bars {
         }
         if matches!(event, mouse::Event::ButtonPressed(_)) {
             state.held.name_width = width;
+            state.held.pressed_at = Some(Instant::now());
         }
         let routed = on_mouse(&mut state.held, event, self.3, size, at, self.1);
         // The plugin redraws only on a published message or a redraw request (the shell), so a

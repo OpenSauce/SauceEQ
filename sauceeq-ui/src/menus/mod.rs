@@ -1552,6 +1552,8 @@ fn on_slope_drag(
 /// The menu layer: closed, it draws and captures nothing.
 pub struct MenuLayer {
     model: Option<Model>,
+    /// The box a slope menu it opened hangs from ([`typed_slope`]).
+    typed_slope: Option<crate::param_display::Model>,
 }
 
 /// The layer for `menus` over `eq` on `regions`, filling the window.
@@ -1559,7 +1561,41 @@ pub struct MenuLayer {
 pub fn view(eq: &EqState, regions: &'static Regions, menus: &Menus) -> Element<'static, Message> {
     Element::new(MenuLayer {
         model: Model::of(eq, regions, menus),
+        typed_slope: typed_slope(eq, regions, menus),
     })
+}
+
+/// The parameter box whose slope menu is open (opened from the box's slope value or slope well),
+/// at full strength: the second press of a double-click on its slope value closes the menu its
+/// first click opened and goes on to the box, which opens the slope's typed field
+/// ([`MenuLayer`]'s update). `None` for any other menu or none.
+fn typed_slope(
+    eq: &EqState,
+    regions: &'static Regions,
+    menus: &Menus,
+) -> Option<crate::param_display::Model> {
+    let open = menus.open()?;
+    let from_box = matches!(open.anchor, Anchor::Box(_) | Anchor::BoxPlaces(_));
+    if open.kind != MenuKind::Slope || !from_box {
+        return None;
+    }
+    crate::param_display::model_of(eq, regions, open.band)
+}
+
+/// Whether the left press at `at` in a `size` window lies on the slope value of the box `shown`
+/// ([`typed_slope`]).
+fn on_box_slope_value(
+    shown: Option<&crate::param_display::Model>,
+    size: Size,
+    at: Option<Point>,
+) -> bool {
+    use crate::param_display::input::Target;
+    use crate::param_display::layout::Field;
+    let (Some(m), Some(p)) = (shown, at) else {
+        return false;
+    };
+    let area = crate::param_display::geometry(m, size).area_of(Target::Value(Field::Slope));
+    area.is_some_and(|r| r.contains(p))
 }
 
 /// Widget state: routing, where the menu is (kept once it closes), the double-click pairing,
@@ -1727,8 +1763,26 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         {
             shell.publish(Message::Menu(Event::Wheel(wheel_notches(*delta))));
         }
-        let (routing, pairing) = (&mut state.routing, &mut state.pairing);
-        let (out, capture) = route_paired(routing, pairing, event, at, serial, spot);
+        // The second press of a double-click on the box's slope value (paired with
+        // the press whose click opened this slope menu, by the shared rule) closes the menu and
+        // goes on, uncaptured and its release not owed, to the box: its double-click there
+        // opens the slope's typed field.
+        let left = matches!(event, mouse::Event::ButtonPressed(mouse::Button::Left));
+        let paired = match (event, at) {
+            (mouse::Event::ButtonPressed(b), Some(p)) => state.pairing.press(*b, p, Instant::now()),
+            _ => false,
+        };
+        if left
+            && paired
+            && let Some(s) = open
+            && on_box_slope_value(self.typed_slope.as_ref(), size, at)
+            && state.routing.hide(s)
+        {
+            state.routing.owed &= !bit(mouse::Button::Left);
+            shell.publish(Message::Menu(Event::Dismiss));
+            return;
+        }
+        let (out, capture) = state.routing.route(event, serial, spot, paired);
         // A row's click closes the menu with a fade-out of it as drawn; the second press of a
         // double-click on that row (rule 5: taken, the menu closed) ends the fade at once, and
         // says so, so the app's reading of the fade ends in the same frame (`Event::FadeCut`).

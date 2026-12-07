@@ -11,6 +11,9 @@
 //!   hold or the fade, restores the hovered state; a deleted band's box goes at once.
 //! - [`Visibility::animating`] holds through the hold and the fade, so the app keeps frames
 //!   ticking.
+//! - While a typed field is open on the box ([`Visibility::pin`]) the box shows its band at full
+//!   strength whatever is hovered; when the field closes the box goes on as after a leave at
+//!   that moment (the hold, then the fade), or at once to a band hovered then.
 
 use std::time::{Duration, Instant};
 
@@ -46,11 +49,27 @@ fn alpha_after(t: Duration) -> Option<f32> {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Visibility {
     shown: Option<(BandId, Phase)>,
+    /// The band whose box a typed field holds ([`Visibility::pin`]).
+    pinned: Option<BandId>,
 }
 
 impl Visibility {
+    /// The box held by a typed field open on it (`entry::Place::Box`), `None` once no field is:
+    /// set before [`Visibility::observe`] after every update. While held, the held band is the
+    /// one hovered for the box.
+    pub fn pin(&mut self, band: Option<BandId>) {
+        self.pinned = band;
+    }
+
+    /// The band a typed field holds the box on ([`Visibility::pin`]).
+    #[must_use]
+    pub fn pinned(&self) -> Option<BandId> {
+        self.pinned
+    }
+
     /// After an update: `hover` is the hovered band now, `used` tells whether a band exists.
     pub fn observe(&mut self, hover: Option<BandId>, used: impl Fn(BandId) -> bool) {
+        let hover = self.pinned.filter(|&b| used(b)).or(hover);
         self.shown = match (hover, self.shown) {
             (Some(band), _) => Some((band, Phase::Hovered)),
             (None, Some((band, _))) if !used(band) => None,
@@ -82,7 +101,7 @@ impl Visibility {
     /// an update, e.g. a scene's override, shows at once too).
     #[must_use]
     pub fn shown(&self, hover: Option<BandId>) -> Option<(BandId, f32)> {
-        if let Some(band) = hover {
+        if let Some(band) = self.pinned.or(hover) {
             return Some((band, 1.0));
         }
         self.shown.map(|(band, phase)| match phase {
@@ -215,5 +234,40 @@ mod tests {
         let v = Visibility::default();
         assert_eq!(v.shown(None), None);
         assert_eq!(v.shown(Some(b(4))), Some((b(4), 1.0)));
+    }
+
+    /// A typed field open on band 0's box holds it at full strength whatever is hovered (band 1
+    /// or nothing, 2 s on); once it closes, the box holds 1065 ms and fades out by 1265 ms from
+    /// the first frame after, as after a leave at that moment.
+    #[test]
+    fn a_pinned_box_stays_then_holds_and_fades() {
+        let t0 = Instant::now();
+        let mut v = Visibility::default();
+        v.pin(Some(b(0)));
+        v.observe(Some(b(1)), ALL);
+        assert_eq!(v.shown(Some(b(1))), Some((b(0), 1.0)), "another hover");
+        v.observe(None, ALL);
+        for t in [0, 1265, 2000] {
+            v.tick(ms(t0, t));
+            assert_eq!(alpha(&v), Some((b(0), 1.0)), "{t} ms: held by the field");
+        }
+        assert!(!v.animating(), "no frames while held");
+        v.pin(None);
+        v.observe(None, ALL);
+        assert!(v.animating(), "the close starts the hold");
+        let t1 = ms(t0, 3000);
+        v.tick(t1);
+        v.tick(ms(t1, 1065));
+        assert_eq!(alpha(&v), Some((b(0), 1.0)), "1065 ms: held");
+        v.tick(ms(t1, 1165));
+        assert!((alpha(&v).expect("fading").1 - 0.5).abs() < 1e-3, "1165 ms");
+        v.tick(ms(t1, 1265));
+        assert_eq!(alpha(&v), None, "1265 ms: gone");
+        // Closed with another band hovered: that band's box at once.
+        v.pin(Some(b(0)));
+        v.observe(None, ALL);
+        v.pin(None);
+        v.observe(Some(b(2)), ALL);
+        assert_eq!(alpha(&v), Some((b(2), 1.0)));
     }
 }

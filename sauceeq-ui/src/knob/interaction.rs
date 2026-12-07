@@ -6,8 +6,10 @@
 //! Gestures:
 //! - vertical drag, speed-sensitive, Shift = fine;
 //! - mouse wheel, Shift = fine;
-//! - Ctrl+click (Cmd+click on macOS) resets to the default;
-//! - double-click requests typed entry;
+//! - Ctrl+click (Cmd+click on macOS) resets to the default, and so does a double-click (its
+//!   second press; the first press is a click that moves nothing). The second press starts no
+//!   drag: its moves until the release change nothing. Typed entry is a double-click on the
+//!   knob's value text instead (the widget's `value_area`, [`KnobAction::RequestTextEntry`]);
 //! - hover lights the knob and requests the name/value readout.
 //!
 //! Every rate comes from [`KnobConstants`]; this file has no numeric literal
@@ -56,8 +58,9 @@ pub enum KnobEvent {
     Enter,
     /// The cursor left the knob's hit area.
     Leave,
-    /// Left button pressed over the knob. `clicks` is 1 for a single press,
-    /// 2 or more for a double-click (see [`ClickCounter`]).
+    /// Left button pressed over the knob. `clicks` is 1 for a single press, 2 for the second
+    /// press of a double-click (the owner pairs presses by `widgets::pairing`'s rule, and a press
+    /// that turned the knob never starts a pair).
     Press {
         /// Cursor y.
         y: f32,
@@ -99,10 +102,12 @@ pub enum KnobAction {
     Set(f64),
     /// End of a host gesture.
     EndEdit,
-    /// Ctrl+click: reset to the parameter's default. The owner supplies the
-    /// default and brackets the change itself (targets per parameter: an open question).
+    /// Ctrl+click or a double-click: reset to the parameter's default. The owner supplies the
+    /// default and brackets the change itself (one host gesture, one undo state; nothing when the
+    /// value is already there).
     ResetToDefault,
-    /// Double-click: open typed entry (the field itself is `widgets::text_entry`).
+    /// A double-click on the knob's value text: open typed entry (the field itself is
+    /// `widgets::text_entry`). The widget sends it (its `value_area`); [`handle`] never does.
     RequestTextEntry,
 }
 
@@ -191,10 +196,9 @@ pub fn handle(
         KnobEvent::Press { y, mods, clicks } => {
             if s.dragging.is_some() {
                 // A second button press during a drag is ignored.
-            } else if mods.command {
+            } else if mods.command || clicks >= 2 {
+                // Ctrl+click, or the second press of a double-click: the reset, and no drag.
                 out.push(KnobAction::ResetToDefault);
-            } else if clicks >= 2 {
-                out.push(KnobAction::RequestTextEntry);
             } else {
                 s.dragging = Some(Drag {
                     last_y: y,
@@ -252,30 +256,6 @@ pub fn handle(
         }
     }
     (s, out)
-}
-
-/// Counts consecutive presses into single / double clicks from press times,
-/// using [`KnobConstants::double_click_ms`]. Pure: the caller supplies the
-/// time.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ClickCounter {
-    /// Time of the previous press in ms and the click count it produced.
-    last: Option<(f64, u8)>,
-}
-
-impl ClickCounter {
-    /// Registers a press at `t_ms` (any monotonic origin) and returns its
-    /// click count: 1, or the previous count + 1 when within the interval.
-    pub fn press(&mut self, t_ms: f64, consts: &KnobConstants) -> u8 {
-        let clicks = match self.last {
-            Some((prev, n)) if t_ms - prev <= consts.double_click_ms && t_ms >= prev => {
-                n.saturating_add(1)
-            }
-            _ => 1,
-        };
-        self.last = Some((t_ms, clicks));
-        clicks
-    }
 }
 
 #[cfg(test)]
@@ -530,12 +510,8 @@ mod tests {
     }
 
     #[test]
-    fn double_click_requests_text_entry() {
-        let mut clicks = ClickCounter::default();
-        let c = consts();
-        let first = clicks.press(1000.0, &c);
-        let second = clicks.press(1000.0 + c.double_click_ms - 1.0, &c);
-        assert_eq!((first, second), (1, 2));
+    fn double_click_resets_and_its_second_press_drags_nothing() {
+        let (first, second) = (1, 2);
         let (s, a) = run(
             KnobState::new(0.5),
             &[
@@ -554,20 +530,25 @@ mod tests {
                 KnobEvent::Release,
             ],
         );
-        assert_eq!(a, vec![KnobAction::RequestTextEntry]);
-        assert_eq!(s.normalised, 0.5);
+        // The first press is a click (no move: nothing); the second resets, and the drag that
+        // follows it moves nothing.
+        assert_eq!(a, vec![KnobAction::ResetToDefault]);
+        assert_eq!(s.normalised, 0.5, "the owner applies the default");
+        assert!(s.dragging.is_none());
     }
 
+    /// Ctrl held through a double-click: one reset per press, never a typed-entry request.
     #[test]
-    fn click_counter_resets_after_the_interval() {
-        let mut clicks = ClickCounter::default();
-        let c = consts();
-        assert_eq!(clicks.press(0.0, &c), 1);
-        assert_eq!(clicks.press(c.double_click_ms + 1.0, &c), 1);
-        assert_eq!(clicks.press(c.double_click_ms + 2.0, &c), 2);
-        assert_eq!(clicks.press(c.double_click_ms + 3.0, &c), 3);
-        // A clock going backwards never forms a double-click.
-        assert_eq!(clicks.press(0.0, &c), 1);
+    fn ctrl_double_click_resets_on_each_press() {
+        let press = |clicks| KnobEvent::Press {
+            y: 100.0,
+            mods: Modifiers::COMMAND,
+            clicks,
+        };
+        let events = [press(1), KnobEvent::Release, press(2), KnobEvent::Release];
+        let (s, a) = run(KnobState::new(0.3), &events);
+        assert_eq!(a, vec![KnobAction::ResetToDefault; 2]);
+        assert!(s.dragging.is_none());
     }
 
     #[test]

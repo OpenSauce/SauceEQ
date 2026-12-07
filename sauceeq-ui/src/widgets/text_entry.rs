@@ -460,6 +460,34 @@ pub fn entry_key(key: &keyboard::Key) -> EntryKey {
     }
 }
 
+/// `event` with its key and modified key lowered when it is a press of a command chord's
+/// upper-case letter ([`entry_logic::lowered_command_letter`]); `None` for every other event.
+fn lowered_command_chord(event: &Event) -> Option<Event> {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character(c),
+        physical_key,
+        location,
+        modifiers,
+        text,
+        repeat,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    let lower = entry_logic::lowered_command_letter(c.as_str(), modifiers.command())?;
+    let key = keyboard::Key::Character(lower.to_string().into());
+    Some(Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: *physical_key,
+        location: *location,
+        modifiers: *modifiers,
+        text: text.clone(),
+        repeat: *repeat,
+    }))
+}
+
 type Paragraph = <Renderer as adv_text::Renderer>::Paragraph;
 
 /// Wrapper state.
@@ -516,7 +544,14 @@ pub struct TextEntry<'a, K, Message> {
     /// `cfg!(target_os = "macos")`; a test overrides it to drive the macOS rule
     /// on any OS.
     macos: bool,
+    /// Corners whose radius the host sets instead of the kind's (a box field's corner at the
+    /// box's rounded outline): each `Some` replaces that corner's radius.
+    corners: Corners,
 }
+
+/// Per-corner radii a host sets ([`TextEntry::corners`]): top-left, top-right, bottom-right,
+/// bottom-left; `None` keeps the kind's radius there.
+pub type Corners = [Option<f32>; 4];
 
 impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> {
     /// An open entry on `field` (open generation `generation`, from the
@@ -552,6 +587,7 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> 
             on_event: Box::new(on_event),
             kind: FieldKind::Knob,
             macos: cfg!(target_os = "macos"),
+            corners: [None; 4],
         }
         .kind(FieldKind::Knob)
         .padding(FieldKind::Knob.look().padding(VALUE_LINE_HEIGHT))
@@ -568,6 +604,13 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> 
             .size(look.text_px)
             .font(look.font)
             .align_x(look.align());
+        self
+    }
+
+    /// Corner radii the host sets instead of the kind's ([`Corners`]; default none).
+    #[must_use]
+    pub fn corners(mut self, corners: Corners) -> Self {
+        self.corners = corners;
         self
     }
 
@@ -685,7 +728,20 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> 
             ..renderer::Quad::default()
         };
         renderer.with_layer(bounds, |renderer| {
-            let block = quad(bounds, corner_radius(&look, bounds));
+            let r = corner_radius(&look, bounds);
+            let [tl, tr, br, bl] = self.corners.map(|c| c.unwrap_or(r));
+            let block = renderer::Quad {
+                border: Border {
+                    radius: iced::border::Radius {
+                        top_left: tl,
+                        top_right: tr,
+                        bottom_right: br,
+                        bottom_left: bl,
+                    },
+                    ..Border::default()
+                },
+                ..quad(bounds, r)
+            };
             renderer.fill_quad(block, Background::Color(look.well()));
             if let Some(s) = placed.selection {
                 let select = Background::Color(palette.entry_selection);
@@ -824,6 +880,10 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> Widget<Message, Theme, Ren
             }
             return;
         }
+        // Issue #30: a command chord's upper-case letter (Shift or Caps Lock) reads lower case
+        // from here on, for the chord rule and for `text_input`.
+        let lowered = lowered_command_chord(event);
+        let event = lowered.as_ref().unwrap_or(event);
         let was_focused = inner_state(tree).is_focused();
         if was_focused
             && let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event
@@ -1259,6 +1319,36 @@ mod tests {
             vec![
                 Msg::Input("1".into()),
                 Msg::Input("12".into()),
+                Msg::Input("5".into()),
+            ]
+        );
+    }
+
+    /// Issue #30: a command chord's letter reported upper-case (Caps Lock: Ctrl + "A"; Shift:
+    /// Ctrl+Shift + "X") acts as its lower case. Caps-Lock Ctrl+A selects all, Ctrl+Shift+X
+    /// cuts it ("" reported), the next key types into the empty field; each press captured.
+    #[test]
+    fn row_30_upper_case_command_letters_act_in_the_field() {
+        use iced::event::Status::Captured;
+        let mut ui = ui(FieldId::Frequency, "1000.0 Hz");
+        let (ctrl, shift) = (keyboard::Modifiers::COMMAND, keyboard::Modifiers::SHIFT);
+        let status = ui.simulate([
+            typed("1"),
+            typed("2"),
+            modifiers(ctrl),
+            chord("A", ctrl),
+            modifiers(ctrl | shift),
+            chord("X", ctrl | shift),
+            modifiers(keyboard::Modifiers::empty()),
+            typed("5"),
+        ]);
+        assert_eq!([status[3], status[5]], [Captured; 2], "{status:?}");
+        assert_eq!(
+            messages(ui),
+            vec![
+                Msg::Input("1".into()),
+                Msg::Input("12".into()),
+                Msg::Input(String::new()),
                 Msg::Input("5".into()),
             ]
         );

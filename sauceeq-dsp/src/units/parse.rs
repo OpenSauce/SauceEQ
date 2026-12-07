@@ -1,4 +1,5 @@
-//! Typed-entry parsing for the frequency, gain, Q and slope fields.
+//! Typed-entry parsing for the frequency, gain, Q and slope fields, and the output gain and
+//! Depth fields ([`parse_output_gain`], [`parse_depth`]).
 //!
 //! Every parser trims surrounding whitespace, is case-insensitive for unit
 //! suffixes and note letters, and accepts a decimal comma in place of a
@@ -341,6 +342,48 @@ pub fn parse_slope(s: &str) -> Option<Slope> {
         .map(|v| v as f32)
         .filter(|v| v.is_finite())
         .map(Slope::DbPerOct)
+}
+
+/// The minus signs a typed value may start with: ASCII `-` and the minus sign `−` (U+2212), as
+/// the output gain field accepts "−∞" and "−3".
+const MINUS_SIGNS: [char; 2] = ['-', '\u{2212}'];
+
+/// A leading minus sign (either of [`MINUS_SIGNS`]) taken off `t`: whether there was one, and
+/// the rest. A second sign after it is `None` (`"--3"`, `"−+3"`).
+fn minus(t: &str) -> Option<(bool, &str)> {
+    match t.strip_prefix(MINUS_SIGNS) {
+        Some(rest) if rest.trim_start().starts_with(['+', '-', '\u{2212}']) => None,
+        Some(rest) => Some((true, rest.trim_start())),
+        None => Some((false, t)),
+    }
+}
+
+/// The output gain in dB from typed text (its typed field): `-3`, `+1.5`, `-3 dB`,
+/// `-3dB`, a leading minus sign `−` (U+2212) as `-`, and the floor written `-inf`, `−inf`, `-∞`
+/// or `−∞` (any case, with or without `dB`) → `f64::NEG_INFINITY`. `inf` or `∞` without a minus
+/// is `None` (no gain is +∞), and so is every other word. Not clamped: the caller clamps to the
+/// output gain's range (above the top → the top, at or below the floor → −∞).
+// Our own rule: "-inf" / "−∞" / "-∞" are the range's floor.
+pub fn parse_output_gain(s: &str) -> Option<f64> {
+    let t = normalise(s);
+    let t = strip_suffix_ci(&t, "db").unwrap_or(&t);
+    let (negative, body) = minus(t)?;
+    if body.eq_ignore_ascii_case("inf") || body == "\u{221E}" {
+        return negative.then_some(f64::NEG_INFINITY);
+    }
+    number(body).map(|v| if negative { -v } else { v })
+}
+
+/// The Depth (the band-gain factor, 1.0 = 100 %) from typed text (its typed field): a
+/// percent, with or without the `%` — `"50"` and `"50%"` are both 0.5 — and a leading `−`
+/// (U+2212) as `-`. Not clamped: the caller clamps to Depth's range.
+// Our own rule: a bare number is percent.
+pub fn parse_depth(s: &str) -> Option<f64> {
+    let t = normalise(s);
+    let t = t.strip_suffix('%').map_or(t.as_str(), str::trim_end);
+    let (negative, body) = minus(t)?;
+    let v = number(body)?;
+    Some(if negative { -v } else { v } / 100.0)
 }
 
 #[cfg(test)]
@@ -975,5 +1018,66 @@ mod tests {
         assert_eq!(parse_percent("150%"), Some(1.5));
         assert_eq!(parse_percent("50"), None);
         assert_eq!(parse_percent("%"), None);
+    }
+
+    // #43: the output gain field's spellings, the floor among them.
+    #[test]
+    fn output_gain_spellings() {
+        let ok = [
+            ("-3", -3.0),
+            ("-3 dB", -3.0),
+            ("-3dB", -3.0),
+            ("+1.5", 1.5),
+            ("1.5 db", 1.5),
+            ("0", 0.0),
+            ("\u{2212}3", -3.0),
+            ("  -12,5 dB ", -12.5),
+            ("50", 50.0),
+        ];
+        for (text, want) in ok {
+            assert_eq!(parse_output_gain(text), Some(want), "{text:?}");
+        }
+        let floor = [
+            "-inf",
+            "-INF",
+            "-INF dB",
+            "\u{2212}inf",
+            "-\u{221E}",
+            "\u{2212}\u{221E}",
+            "- inf",
+        ];
+        for text in floor {
+            let got = parse_output_gain(text);
+            assert_eq!(got, Some(f64::NEG_INFINITY), "{text:?}");
+        }
+        let refused = [
+            "inf", "+inf", "\u{221E}", "abc", "", "--3", "-+3", "3%", "nan", "-nan", "2x",
+        ];
+        for text in refused {
+            assert_eq!(parse_output_gain(text), None, "{text:?}");
+        }
+    }
+
+    // #43: Depth takes a bare number as percent, and "50%".
+    #[test]
+    fn depth_spellings() {
+        let ok = [
+            ("50", 0.5),
+            ("50%", 0.5),
+            ("50 %", 0.5),
+            ("100", 1.0),
+            ("0", 0.0),
+            ("150.5", 1.505),
+            ("-20", -0.2),
+            ("\u{2212}20%", -0.2),
+            ("300", 3.0),
+        ];
+        for (text, want) in ok {
+            let got = parse_depth(text).unwrap_or(f64::NAN);
+            assert!((got - want).abs() < 1e-12, "{text:?}: {got}");
+        }
+        for text in ["", "%", "abc", "50x", "-inf", "50 dB", "\u{2212}-5", "50%%"] {
+            assert_eq!(parse_depth(text), None, "{text:?}");
+        }
     }
 }

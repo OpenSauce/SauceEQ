@@ -559,6 +559,9 @@ pub enum Message {
     /// A shortcut pressed with no layer above the display taking the key (`crate::keys`);
     /// nothing while a layer owns the keyboard (`SauceApp::keyboard_taken`).
     Key(crate::keys::KeyCommand),
+    /// An arrow key's press or release on the display, or the end of a hold (a mouse press, the
+    /// focus loss): the selected bands' nudge (`crate::keys`, [`SauceApp::on_arrow`]).
+    Arrow(crate::keys::ArrowEvent),
     /// Choose the display range, one undo state (none for the current range).
     DisplayRange(DisplayRange),
     /// The range drop-down's layer: open, a press outside or Escape, a row chosen
@@ -578,6 +581,9 @@ pub enum Message {
     /// The typed-entry layer (`crate::entry::layer`): the open field's text, its Enter, Escape,
     /// Tab and click-away.
     Entry(entry::Event),
+    /// The typed-entry layer hosting an output gain or Depth field (`crate::entry::output`):
+    /// its text, Enter, Escape, Tab and click-away.
+    OutputEntry(entry::output::Event),
     /// A click on the top bar's light / dark button (`bar`): the window's colour mode becomes the
     /// other one, through [`SauceApp::set_mode`] alone.
     /// It carries no mode: the click flips whatever the app shows.
@@ -711,6 +717,8 @@ enum Owner {
     /// The slope menu's drag on its current row (`menus::Event::Drag` … `DragEnd`): a gesture
     /// held across batches, its own owner so no one-shot change joins or continues it.
     Menu,
+    /// A held arrow key ([`SauceApp::on_arrow`]): its gesture stays open across the repeats.
+    Keys,
 }
 
 impl UndoGate {
@@ -1340,6 +1348,9 @@ pub struct SauceApp {
     box_edit: param_display::edit::Edit,
     /// The open typed-entry field.
     entry: Option<entry::Open>,
+    /// The open output gain or Depth field (`entry::output`; never open beside [`Self::entry`] or
+    /// the save field: opening it closes a value field, and an open field takes every press).
+    output_entry: Option<entry::output::Open>,
     /// The open preset save field (never open beside [`Self::entry`]: opening it closes that
     /// field, and while it is open its layer takes every press, so no value field opens).
     save_field: Option<entry::save::Open>,
@@ -1357,6 +1368,8 @@ pub struct SauceApp {
     pub(crate) analyzer_frame: u64,
     /// Instant of the previous analyzer tick in the running loop.
     last_tick: Option<Instant>,
+    /// The arrow keys' hold: one gesture and one undo state per held arrow (issue #29).
+    arrows: crate::keys::ArrowHold,
     /// The output meter and its clip warning.
     meter: crate::meter::Meter,
     /// Whether the meter drives the frame loop right now: metering on, a bar or hold mark above
@@ -1453,6 +1466,23 @@ pub struct SauceApp {
     opener: Arc<dyn crate::about::UrlOpener>,
 }
 
+/// The window closing drops the app ([`SauceApp::close_editor`]): every drag still open is ended,
+/// so the host gets the end of each change and the drag counts as one undo step.
+// In the plug-in the drop runs on the window thread while the host's thread joins it
+// (`gui_destroy` / `removed`); a panic there is resumed on the host's thread. The one known
+// source is a host destroying the instance with its editor still open (the wrapper's context is
+// gone and its setter unwraps it): the gestures are then lost with the instance anyway, so the
+// panic is caught, and nothing is sent while the thread already unwinds.
+impl Drop for SauceApp {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let close = std::panic::AssertUnwindSafe(|| self.close_editor());
+        let _ = std::panic::catch_unwind(close);
+    }
+}
+
 /// A slot transition (A/B, an Undo / Redo of a switch) whose bracketed set the host may still
 /// drop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1520,6 +1550,7 @@ impl SauceApp {
             solo: None,
             box_edit: param_display::edit::Edit::default(),
             entry: None,
+            output_entry: None,
             save_field: None,
             save_field_job: None,
             undo: UndoGate::default(),
@@ -1527,6 +1558,7 @@ impl SauceApp {
             analyzer_active: false,
             analyzer_frame: 0,
             last_tick: None,
+            arrows: crate::keys::ArrowHold::default(),
             meter: crate::meter::Meter::default(),
             meter_active: false,
             meter_tick: None,
@@ -1969,6 +2001,7 @@ impl SauceApp {
             || self.param_display.animating()
             || self.hover.animating()
             || self.menus.animating()
+            || self.arrows.pending()
     }
 
     /// Handles a message, clearing only the layers the change touches. Parameter changes made
@@ -2018,6 +2051,10 @@ impl SauceApp {
                 self.param_display.tick(now);
                 self.hover.tick(now);
                 self.poll_saves();
+                // An arrow's release no repeat followed within the pair window ends its hold.
+                if self.arrows.due(now) {
+                    self.end_arrow_hold();
+                }
             }
             Message::Graph(GraphEvent::Press { band }) => {
                 let Some(spike) = self.spike.as_mut() else {
@@ -2078,6 +2115,15 @@ impl SauceApp {
                 if actions.contains(&Action::ResetMeter) {
                     self.reset_meter();
                 }
+                // A double-click on a dot: the band's frequency field on its box.
+                let typed = actions.iter().find_map(|a| match a {
+                    Action::TypeFrequency(band) => Some(*band),
+                    _ => None,
+                });
+                if let Some(band) = typed {
+                    use crate::widgets::entry_logic::FieldId;
+                    self.open_entry(entry::Place::Box, band, FieldId::Frequency);
+                }
                 // No hover beneath the open range drop-down. What
                 // still reaches the display while it is open (the release of a button held from
                 // before it opened, `menus::range`; the pointer leaving) ends that press there,
@@ -2086,7 +2132,7 @@ impl SauceApp {
                     self.state.hover = None;
                 }
             }
-            // A double-click on a knob opens its typed entry.
+            // A double-click on a knob's value text opens its typed entry.
             Message::Panel {
                 knob,
                 action: crate::knob::KnobAction::RequestTextEntry,
@@ -2231,6 +2277,7 @@ impl SauceApp {
             }
             Message::AnalyzerList(event) => self.on_analyzer_list(event),
             Message::Key(command) => self.on_key(command),
+            Message::Arrow(event) => self.on_arrow(event),
             Message::DisplayRange(range) => self.set_display_range(range),
             // One menu at a time: opening the drop-down closes the shape / slope menu, and clears a
             // hover the display still showed (no hover beneath it while it is
@@ -2283,6 +2330,7 @@ impl SauceApp {
                     .apply(Owner::OneShot, &actions, &mut self.state, backend);
             }
             Message::Entry(event) => self.on_entry(event),
+            Message::OutputEntry(event) => self.on_output_entry(event),
             // The mode and nothing else: no backend call, no undo state,
             // no overlay closed — set_mode is the one point that changes the mode.
             Message::FlipMode => self.set_mode(match self.mode() {
@@ -2344,6 +2392,14 @@ impl SauceApp {
         if self.entry.as_ref().is_some_and(stale) {
             self.entry = None;
         }
+        // An output field closes untouched once it has no place, or its drawer is no longer open.
+        if self
+            .output_entry
+            .as_ref()
+            .is_some_and(|o| self.output_entry_stale(o))
+        {
+            self.output_entry = None;
+        }
         // The save field closes untouched where the layout has no preset name to put it on.
         if entry::save::rect(self.regions, self.window).is_none() {
             self.save_field = None;
@@ -2357,6 +2413,9 @@ impl SauceApp {
         // The parameter display follows the hover any message may have changed.
         let used = |b| self.state.snapshot.band(b).used;
         let hovered = param_display::hovered_band(&self.state);
+        // A typed field open on a box holds that box (`entry::Place::Box`).
+        let held = (self.entry.as_ref()).filter(|o| o.place() == entry::Place::Box);
+        self.param_display.pin(held.map(entry::Open::band));
         self.param_display.observe(hovered, used);
         self.refresh_drawn_range();
         // Any message may have changed the analyzer range or resolution.
@@ -2634,8 +2693,24 @@ impl SauceApp {
         self.context.close();
         self.menus.close();
         self.entry = None;
+        self.output_entry = None;
         self.save_field = None;
         self.delete_confirm = None;
+        self.end_open_presses();
+        self.undo.close(&mut self.state, self.backend.as_ref());
+    }
+
+    /// The editor's close (also [`Drop`]): a held arrow's hold ends through its own owner
+    /// ([`Self::end_arrow_hold`]), then every press left open ends as before a command
+    /// ([`Self::end_open_presses`]: the display's drag as on a leave, the knob's turn dropped, a
+    /// held ⏻ taken back as on a release off it, a held 🎧 ended, the box's value drag closed),
+    /// then the open gesture is closed ([`UndoGate::close`]: one `end_edit` for each parameter it
+    /// holds, whoever owns it — the bar's output gain, the output drawer's knob and Depth, the
+    /// slope menu's row drag — and its undo state kept, or dropped when every value came back).
+    /// Nothing open: nothing is sent. Idempotent: a second call sends nothing. Menus, fields and
+    /// the other window-only state go with the window and are left as they are.
+    pub fn close_editor(&mut self) {
+        self.end_arrow_hold();
         self.end_open_presses();
         self.undo.close(&mut self.state, self.backend.as_ref());
     }
@@ -2824,6 +2899,7 @@ impl SauceApp {
             || self.menus.kind().is_some()
             || self.context.is_open()
             || self.entry.is_some()
+            || self.output_entry.is_some()
             || self.save_field.is_some()
             || self.about.is_some()
             || self.delete_confirm.is_some()
@@ -2841,6 +2917,8 @@ impl SauceApp {
         if self.keyboard_taken() {
             return;
         }
+        // Another key's shortcut ends an arrow hold first (its gesture closed, its state kept).
+        self.end_arrow_hold();
         let actions = match command {
             KeyCommand::Undo | KeyCommand::Redo => {
                 let (undo, redo) = (&self.state.undo, command == KeyCommand::Redo);
@@ -2888,6 +2966,81 @@ impl SauceApp {
         let backend = self.backend.as_ref();
         self.undo
             .apply(Owner::OneShot, &actions, &mut self.state, backend);
+    }
+
+    /// An arrow key (issue #29): Up / Down step the gain of every selected band that has one by
+    /// 1 dB (Shift 0.1 dB), Left / Right the frequency of every selected band by a semitone (Shift
+    /// 10 cents), each clamped at its range. A fresh press ends any hold and begins one on the
+    /// bands it moves — one host gesture on their parameter, held open across the repeats, one undo
+    /// state; with Proportional Q on, a gain hold moves each Bell's Q by the GAIN knob's law, from
+    /// the hold's first press ([`crate::keys::ArrowHold::couple`]) — if no layer owns the keyboard ([`Self::keyboard_taken`]: a menu or a field keeps
+    /// its own arrows), no press is held on the display and no other source's gesture is open;
+    /// with nothing it would move, nothing. A repeat of the held arrow steps again inside the
+    /// gesture (Shift read at each step). A release is held back ([`crate::keys::ArrowHold`]) and
+    /// ends the hold on the first tick past the pair window; a mouse press or the focus loss
+    /// (`End`) or another shortcut ends it at once.
+    fn on_arrow(&mut self, event: crate::keys::ArrowEvent) {
+        use crate::keys::{ArrowEvent, HoldStep};
+        let (nudge, repeat) = match event {
+            ArrowEvent::Release { arrow, at } => return self.arrows.release(arrow, at),
+            ArrowEvent::End => return self.end_arrow_hold(),
+            ArrowEvent::Press { nudge, repeat, .. } => (nudge, repeat),
+        };
+        match self.arrows.press(nudge.arrow, repeat) {
+            HoldStep::Ignore => {}
+            HoldStep::Continue if self.keyboard_taken() => self.end_arrow_hold(),
+            HoldStep::Continue => self.arrow_step(nudge, false),
+            HoldStep::Start => {
+                self.end_arrow_hold();
+                let idle = self.interaction.mode == graph::interaction::Mode::Idle;
+                let foreign = !self.undo.open.is_empty() && self.undo.owner != Some(Owner::Keys);
+                if self.keyboard_taken() || !idle || foreign {
+                    return;
+                }
+                let eq = &self.state;
+                let start: Vec<(BandId, sauceeq_dsp::band::BandParams)> =
+                    (eq.used_bands().into_iter())
+                        .filter(|&b| eq.selection.contains(b))
+                        .map(|b| (b, eq.snapshot.band(b).params))
+                        .filter(|&(_, p)| nudge.step(p).is_some())
+                        .collect();
+                if start.is_empty() {
+                    return;
+                }
+                self.arrows.begin(nudge.arrow, &start, eq.gain_q);
+                self.arrow_step(nudge, true);
+            }
+        }
+    }
+
+    /// One step of the held arrow on its bands still used, through the gate as [`Owner::Keys`]:
+    /// the gesture begun on the first (`begin`), continued after.
+    fn arrow_step(&mut self, nudge: crate::keys::Nudge, begin: bool) {
+        let eq = &self.state;
+        let mut actions = Vec::with_capacity(self.arrows.bands().len() + 1);
+        if begin {
+            actions.push(Action::BeginGesture(self.arrows.params()));
+        }
+        for &b in self.arrows.bands().iter().filter(|&&b| eq.is_used(b)) {
+            if let Some(to) = nudge.step(eq.snapshot.band(b).params) {
+                actions.push(Action::SetBand(b, self.arrows.couple(b, to)));
+            }
+        }
+        let backend = self.backend.as_ref();
+        self.undo
+            .apply(Owner::Keys, &actions, &mut self.state, backend);
+    }
+
+    /// Ends the arrow hold, if any: its gesture's `EndGesture` (nothing if another source has
+    /// closed it meanwhile), its undo state kept, dropped if every value is back.
+    fn end_arrow_hold(&mut self) {
+        let params = self.arrows.end();
+        if params.is_empty() {
+            return;
+        }
+        let backend = self.backend.as_ref();
+        let end = [Action::EndGesture(params)];
+        self.undo.apply(Owner::Keys, &end, &mut self.state, backend);
     }
 
     /// Sets [`EqState::expanded_range`] from the interaction as any message left it: while a dot
@@ -2993,7 +3146,7 @@ impl SauceApp {
     /// box, closing any other menu first, and changing nothing.
     /// Every box event but a drag step ends a value drag still open (its release lost), and so
     /// does a step for a band no longer used; a double-click on a value (typed entry)
-    /// does nothing yet.
+    /// opens that value's typed field on the box (`entry::Place::Box`).
     fn on_param_display(&mut self, event: param_display::Event) {
         use param_display::Event as E;
         if !matches!(event, E::Drag { .. }) {
@@ -3111,7 +3264,18 @@ impl SauceApp {
                 let (eq, backend) = (&mut self.state, self.backend.as_ref());
                 return (self.undo).apply_from(Owner::OneShot, notch, &actions, eq, backend);
             }
-            E::Over(_) | E::Entry { .. } | E::SoloRelease | E::DragEnd => return,
+            // A double-click on a value opens that value's typed field on the box.
+            E::Entry { field, .. } => {
+                use crate::widgets::entry_logic::FieldId;
+                let field = match field {
+                    param_display::layout::Field::Freq => FieldId::Frequency,
+                    param_display::layout::Field::Gain => FieldId::Gain,
+                    param_display::layout::Field::Q => FieldId::Q,
+                    param_display::layout::Field::Slope => FieldId::Slope,
+                };
+                return self.open_entry(entry::Place::Box, band, field);
+            }
+            E::Over(_) | E::SoloRelease | E::DragEnd => return,
         };
         let backend = self.backend.as_ref();
         self.undo.apply(owner, &actions, &mut self.state, backend);
@@ -3238,9 +3402,10 @@ impl SauceApp {
         );
         // The typed-entry layer above every other one (`crate::entry::layer`): the save field
         // while it is open (no value field is then), else a value field or nothing.
-        let entry = match &self.save_field {
-            Some(open) => entry::save::view(regions, open),
-            None => entry::layer::view(&self.state, regions, self.entry.as_ref()),
+        let entry = match (&self.save_field, &self.output_entry) {
+            (Some(open), _) => entry::save::view(regions, open),
+            (None, Some(open)) => entry::output::view(regions, open),
+            (None, None) => entry::layer::view(&self.state, regions, self.entry.as_ref()),
         };
         // The hover panels above the bars, below the lists, menus and the entry field.
         let hover = crate::hoverpanel::layer::view(
@@ -3256,12 +3421,14 @@ impl SauceApp {
         // shield beside the menus' two, under the band controls (`crate::about`).
         let (about, about_passed) =
             crate::about::view(self.about, &self.state, regions, shown_box, self.scale);
+        // The help hint (L21): above the typed field, under the about view; it takes nothing.
+        let hint = hints::view(self);
         let about_shield = menus::help::about_shield(&self.state, regions, shown_box, about_passed);
         // The draw order, bottom first: … the bars, the open panel (the
         // drawers), the lists and menus (L19), the delete confirm (L19, above them: it takes
-        // every input while it shows), the failure message (L19b), the typed field, then
-        // the about view (L22). The value tooltip (L20) and the help hint (L21) are not in this
-        // stack yet; each goes above the failure message and under the about view.
+        // every input while it shows), the failure message (L19b), the typed field, the help
+        // hint (L21), then the about view (L22). The value tooltip (L20) is not in this stack
+        // yet; it goes above the failure message and under the hint.
         let mut layers = vec![
             graph,
             shield,
@@ -3276,6 +3443,7 @@ impl SauceApp {
             confirm,
             message,
             entry,
+            hint,
             about,
         ];
         layers.insert(
@@ -3381,14 +3549,21 @@ impl SauceApp {
             entry::Event::Field(event) => entry::handle(open, &self.state, &event),
             entry::Event::Away => entry::away(open, &self.state),
         };
-        let band = open.band();
+        let (band, place) = (open.band(), open.place());
         let (owner, actions) = match handled.apply {
             Some(entry::Apply::Knob(knob, value)) => {
                 let (window, range) = (self.window, self.state.snapshot.display_range);
                 let layout =
                     graph::layout::Layout::new(window, self.regions, range, self.state.view);
-                let actions =
-                    panel::gesture::typed(&mut self.panel, &self.state, &layout, knob, value);
+                let (g, eq) = (&mut self.panel, &self.state);
+                let actions = match place {
+                    entry::Place::Panel => panel::gesture::typed(g, eq, &layout, knob, value),
+                    // The box's band, with the selection when it is selected.
+                    entry::Place::Box => {
+                        let bands = entry::bands(eq, place, band);
+                        panel::gesture::typed_on(g, eq, &layout, knob, value, &bands)
+                    }
+                };
                 (Owner::Panel, actions)
             }
             Some(entry::Apply::Slope(slope)) => {
@@ -3487,6 +3662,7 @@ impl SauceApp {
             // The layers that consume a press outside them.
             covered: self.menus.open().is_some()
                 || self.entry.is_some()
+                || self.output_entry.is_some()
                 || self.save_field.is_some()
                 || self.delete_confirm.is_some(),
             // `Save as`'s field and the button's only: `Save` at rest beside Rename's (E-3).
@@ -4138,6 +4314,13 @@ impl SauceApp {
     fn on_bar_output(&mut self, event: crate::bar::OutputEvent) {
         use crate::backend::OutputParam;
         use crate::bar::output::Step;
+        if let crate::bar::OutputEvent::Field(dragged) = event {
+            let field = match dragged {
+                crate::bar::output::Dragged::Gain => entry::output::OutputField::Gain,
+                crate::bar::output::Dragged::Depth => entry::output::OutputField::Depth,
+            };
+            return self.open_output_entry_from_bar(field, std::time::Instant::now());
+        }
         let backend = self.backend.as_ref();
         let Some((dragged, step)) = event.drag() else {
             // `OutputEvent::ToggleBypass`, the one event that is no drag.
@@ -4194,11 +4377,16 @@ impl SauceApp {
     /// redraw), plus window resizes.
     pub fn subscription(&self) -> Subscription<Message> {
         let resized = window::resize_events().map(|(_, size)| Message::Resized(size));
+        let mut all = vec![resized];
         if self.animating() {
-            Subscription::batch([window::frames().map(Message::Tick), resized])
-        } else {
-            resized
+            all.push(window::frames().map(Message::Tick));
         }
+        // While an arrow is held, every event, captured ones too: a mouse press anywhere or the
+        // focus loss ends the hold (`keys::ends_hold`).
+        if self.arrows.active() {
+            all.push(iced::event::listen_with(arrow_hold_end));
+        }
+        Subscription::batch(all)
     }
 }
 
@@ -4399,7 +4587,11 @@ mod tests {
 }
 
 mod analyzer_panel;
+mod hints;
 mod output_panel;
+
+#[cfg(test)]
+mod hint_tests;
 
 #[cfg(test)]
 mod analyzer_colours_tests;
@@ -4414,6 +4606,22 @@ pub(crate) mod ab_confirm_tests;
 
 #[cfg(test)]
 mod preset_tests;
+
+#[cfg(test)]
+mod close_tests;
+
+#[cfg(test)]
+mod arrow_tests;
+
+/// The arrow hold's subscription ([`SauceApp::subscription`]): an event that ends the hold at
+/// once ([`crate::keys::ends_hold`]), whatever its status, as [`Message::Arrow`]'s `End`.
+fn arrow_hold_end(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    crate::keys::ends_hold(&event).then_some(Message::Arrow(crate::keys::ArrowEvent::End))
+}
 
 /// Headless render of the spike scene through the harness primitives (feature
 /// `render`): proves the layered program draws under tiny-skia exactly as the

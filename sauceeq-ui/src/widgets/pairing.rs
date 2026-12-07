@@ -1,5 +1,6 @@
-//! Double-click pairing: the one rule the display, both menu layers and (time only) the knobs and
-//! value fields use to decide that a press is the second of a double-click.
+//! Double-click pairing: the one rule the display, both menu layers, the knobs (the band panel's,
+//! the output drawer's knob and Depth) and (time only) the value fields use to decide that a
+//! press is the second of a double-click.
 //!
 //! A press is the second of a double-click when the press before it was of the same button, less
 //! than [`DOUBLE_CLICK_MS`] earlier and at most [`DOUBLE_CLICK_MAX_PX`] away on each axis. A
@@ -7,9 +8,9 @@
 //! single click and a fourth pairs with it. [`Pairing`] is pure: the caller passes the press time
 //! (the widgets `Instant::now()`), so the tests are exact and need no sleeping.
 //!
-//! The knobs and value fields (`knob::interaction::ClickCounter`, `widgets::drag_value`) read
-//! [`DOUBLE_CLICK_MS`] through `knob::constants` and apply no distance rule: a distance
-//! limit on its controls is unmeasured (UNVERIFIED).
+//! The value fields (`widgets::drag_value`) read [`DOUBLE_CLICK_MS`] through `knob::constants`
+//! and apply no distance rule. The knobs, whose double-click resets, use [`Pairing`] whole, and
+//! a press that turned a knob starts no pair (our own rule).
 //!
 //! Both limits are the system defaults the measured build read: it takes them from the
 //! system's double-click settings (with 300 ms / 8 px set in Wine the limits
@@ -41,7 +42,7 @@ pub const DOUBLE_CLICK_MAX_PX: f32 = 1.0;
 const _: () = assert!(DOUBLE_CLICK_MAX_PX >= 1.0 && DOUBLE_CLICK_MAX_PX < 2.0);
 
 /// One press: which button, where (any frame fixed between presses), when.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Press {
     button: mouse::Button,
     at: Point,
@@ -62,7 +63,7 @@ impl Press {
 }
 
 /// The press a next press may pair with: the last press that did not itself pair, if any.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Pairing {
     first: Option<Press>,
 }

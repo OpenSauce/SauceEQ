@@ -1810,6 +1810,8 @@ mod part_b1 {
                 // click closes it, the block at rest.
                 let open = format!("{m}: x 954 released, the panel open");
                 assert_near(b.o(out), p.bar_item_open_fill, 1, &open);
+                // A separate click, not the second of a double-click (which opens a field).
+                crate::smoke_tests::past_double_click_window();
                 b.press();
                 b.release();
                 assert_near(b.o(out), p.bar_chip, 1, &format!("{m}: x 954 released"));
@@ -1921,6 +1923,8 @@ mod part_b1 {
                 );
                 assert_near(o, p.bar_item_open_fill, 1, &format!("{m}: output open"));
 
+                // A separate click, not the second of a double-click (which opens a field).
+                crate::smoke_tests::past_double_click_window();
                 b.click(trigger.center());
                 b.to(away);
                 let phase = b.shell.app.hover.panels().phase(Which::Output);

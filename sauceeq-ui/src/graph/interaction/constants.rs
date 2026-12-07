@@ -295,6 +295,13 @@ pub const WHEEL_ACCEL_WINDOW_MS: f64 = 500.0;
 // results file's inference: no measured interval below 10 ms); for Shift the same.
 pub const WHEEL_ACCEL_MIN_DT_MS: u64 = 10;
 
+/// How many earlier turns of a kind (plain, Shift) the wheel's scrolling speed is read over
+/// (`wheel::LastNotches`): the speed is the distance of the last whole notch over its time, and a
+/// touchpad's fractions finer than 1 / this of a notch fall back to the rate of the turns kept.
+// SauceEQ's own (#31): 32 turns hold one notch for fragments down to 1/32 notch (1.6 px at the
+// display's 50 px a notch); events at 1 kHz still keep 32 ms of history.
+pub const WHEEL_RATE_TURNS: usize = 32;
+
 /// Shift + wheel notch up: Q × this per notch, [`Q_HOST_SPAN`]^−0.0004, a tenth of the plain
 /// notch's step in the Q host value, accelerated by `wheel::accel` on its own clock.
 // VERIFIED as the host step (11 / 11
@@ -364,6 +371,8 @@ const _: () = assert!(INERT_ROWS_AT_PLOT_BOTTOM >= 1.0 && INERT_ROWS_AT_PLOT_BOT
 const _: () = assert!(WHEEL_GAIN_DB_PER_NOTCH >= 0.0238 && WHEEL_GAIN_DB_PER_NOTCH <= 0.0250);
 // The floor is the shortest observed interval or below it.
 const _: () = assert!(WHEEL_ACCEL_MIN_DT_MS > 0 && WHEEL_ACCEL_MIN_DT_MS <= 33);
+// Enough turns for one notch of 0.125-notch fragments (8), at most what `Default` derives (32).
+const _: () = assert!(WHEEL_RATE_TURNS >= 8 && WHEEL_RATE_TURNS <= 32);
 // 520 ms joins and 530 ms does not (measured).
 const _: () = assert!(WHEEL_UNDO_GROUP_MS >= 520 && WHEEL_UNDO_GROUP_MS < 530);
 // 6 is the bottom on a cut's dot.

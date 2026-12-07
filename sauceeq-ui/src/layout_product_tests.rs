@@ -1831,6 +1831,9 @@ fn the_drawers_open_take_presses_and_swap() {
         assert_eq!(shown(&d), (false, true), "{size:?}: swapped");
         d.click_at(o.center_x(), row);
         assert_eq!(d.bands().len(), 1, "{size:?}: inside the output drawer");
+        // A separate click, not the second of a double-click on the bar's number (the drawer
+        // captured the press between, which the bar does not see; that double-click opens a field).
+        crate::smoke_tests::past_double_click_window();
         d.click_at(output.0, output.1);
         settle(&mut d);
         assert_eq!(shown(&d), (false, false), "{size:?}: closed");

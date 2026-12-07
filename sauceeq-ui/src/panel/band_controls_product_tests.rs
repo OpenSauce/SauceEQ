@@ -3690,10 +3690,11 @@ mod c6_app {
             super::c6::local(r.expect("placed"), self.origin())
         }
 
-        /// Double-clicks knob `k` of the shown band: its field opens on the second press and
-        /// stays open after the second release.
+        /// Double-clicks knob `k`'s value text of the shown band (`entry::value_area`): its
+        /// field opens on the second press and stays open after the second release.
         pub(super) fn open(&mut self, k: KnobId) {
-            let c = k.centre_on(self.origin(), &Regions::PRODUCT);
+            let area = entry::value_area(&Regions::PRODUCT, k);
+            let c = k.centre_on(self.origin(), &Regions::PRODUCT) + (area.center() - Point::ORIGIN);
             self.move_to(c);
             let start = Instant::now();
             let _ = self.left(true);

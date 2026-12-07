@@ -148,9 +148,11 @@ impl App {
         entry::rect(self.app.state(), open, WINDOW, &Regions::PRODUCT).expect("placed")
     }
 
-    /// Double-clicks knob `k` of the shown band: its field opens on the second press.
+    /// Double-clicks knob `k`'s value text of the shown band (`entry::value_area`): its field
+    /// opens on the second press.
     fn open(&mut self, k: KnobId) {
-        let c = k.centre_on(self.origin(), &Regions::PRODUCT);
+        let area = entry::value_area(&Regions::PRODUCT, k);
+        let c = k.centre_on(self.origin(), &Regions::PRODUCT) + (area.center() - Point::ORIGIN);
         self.move_to(c);
         let start = Instant::now();
         self.left(true);

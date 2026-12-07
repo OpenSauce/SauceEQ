@@ -130,6 +130,8 @@ fn g4_panel_model_carries_the_switch() {
 fn g4_click_leaves_an_open_gesture_alone() {
     let (mut rig, band, dot) = rig_with_bell_by(Rig::product_with, 0.0);
     click_dot(&mut rig, dot);
+    // A separate press, not the second of a double-click on the dot (which opens a field).
+    crate::smoke_tests::past_double_click_window();
     rig.move_to(dot.0, dot.1);
     rig.press();
     rig.move_to(dot.0, dot.1 - 20.0);
@@ -183,6 +185,8 @@ fn g4_with_it_on_a_dot_drag_on_a_bell_couples() {
             click_at(&mut rig, x, y);
         }
         assert_eq!(rig.app.state().gain_q, on);
+        // A separate press, not the second of a double-click on the dot (which opens a field).
+        crate::smoke_tests::past_double_click_window();
         knob_drag(&mut rig, dot, -40.0);
         (band, rig.only())
     };

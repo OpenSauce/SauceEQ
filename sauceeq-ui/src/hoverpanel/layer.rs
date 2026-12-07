@@ -563,8 +563,9 @@ impl canvas::Program<Message> for Layer {
     ) -> Option<Action<Message>> {
         let event = match event {
             CanvasEvent::Mouse(event) => *event,
-            CanvasEvent::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
-                state.held.mods = *mods;
+            // A `ModifiersChanged` names the held modifiers, a focus change clears them.
+            e if let Some(mods) = crate::keys::held_after(e) => {
+                state.held.mods = mods;
                 return None;
             }
             _ => return None,

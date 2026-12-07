@@ -17,7 +17,11 @@
 //!
 //! The drawn sizes are the theme's knob constants; gesture rates live in [`super::constants`]. Gesture logic lives in
 //! [`super::interaction`]; this file only translates iced events into
-//! [`KnobEvent`]s and actions into the owner's messages.
+//! [`KnobEvent`]s and actions into the owner's messages, and takes the presses on the owner's
+//! value text ([`Knob::value_area`]): their double-click is [`KnobAction::RequestTextEntry`].
+//! A press is the second of a double-click by the app's one rule (`widgets::pairing`: the same
+//! button, under 500 ms and at most 1 px from the first on each axis); a press whose turn changed
+//! the value never starts a pair, so a quick press after a drag is a fresh press.
 
 use std::time::Instant;
 
@@ -32,18 +36,19 @@ use iced::widget::canvas::path::Arc;
 use iced::widget::canvas::{Frame, LineCap, Path, Stroke, Text};
 use iced::{
     Color, Element, Event, Length, Pixels, Point, Radians, Rectangle, Renderer, Size, Theme,
-    Vector, keyboard, mouse,
+    Vector, mouse,
 };
 
 use super::constants::{
     KnobConstants, NORMALISED_MAX, NORMALISED_MIN, SWEEP_END_DEG, SWEEP_START_DEG,
 };
-use super::interaction::{self, ClickCounter, KnobAction, KnobEvent, KnobState, Modifiers};
+use super::interaction::{self, KnobAction, KnobEvent, KnobState, Modifiers};
 use crate::theme;
 use crate::theme::{
     KNOB_ARC_MIN_DEG, KNOB_ARC_RADIUS_R, KNOB_ARC_WIDTH_R, KNOB_DEFAULT_DOT_AT_R,
     KNOB_DEFAULT_DOT_PX, KNOB_DISC_DIAMETER, KNOB_HEAD_PX,
 };
+use crate::widgets::pairing::Pairing;
 
 // ---------------------------------------------------------------------------
 // Geometry (pure, tested)
@@ -350,6 +355,7 @@ pub struct Knob<'a, Message> {
     bypassed: bool,
     ground: Color,
     consts: KnobConstants,
+    value_area: Option<Rectangle>,
 }
 
 impl<'a, Message> Knob<'a, Message> {
@@ -375,6 +381,7 @@ impl<'a, Message> Knob<'a, Message> {
             bypassed: false,
             ground: theme::palette().panel_bg,
             consts: KnobConstants::default(),
+            value_area: None,
         }
     }
 
@@ -440,6 +447,18 @@ impl<'a, Message> Knob<'a, Message> {
         self
     }
 
+    /// Where the owner draws the knob's value text, from the knob's top-left (it may lie outside
+    /// the knob's bounds): a left press there is the knob's and turns nothing; the second press
+    /// of a double-click there is [`KnobAction::RequestTextEntry`]; a Ctrl+press there (Cmd on
+    /// macOS) is [`KnobAction::ResetToDefault`], as on the disc, and opens no field. The disc and
+    /// the value text pair their presses apart (a press on one breaks a double-click on the
+    /// other). No hover look. Default none.
+    #[must_use]
+    pub fn value_area(mut self, area: Rectangle) -> Self {
+        self.value_area = Some(area);
+        self
+    }
+
     fn geometry(&self) -> KnobGeometry {
         KnobGeometry::new(self.size, self.base_diameter)
     }
@@ -460,10 +479,11 @@ pub const REFERENCE_BASE_DIAMETER: f32 = 55.0 * 462.0 / 441.0;
 #[derive(Debug, Clone)]
 struct State {
     knob: KnobState,
-    clicks: ClickCounter,
+    /// The disc's presses (`widgets::pairing`).
+    clicks: Pairing,
+    /// The presses on the value text ([`Knob::value_area`]).
+    value_clicks: Pairing,
     mods: Modifiers,
-    /// Clock origin for click timing.
-    epoch: Option<Instant>,
     /// Time of the previous drag event (press or move).
     last_drag_event: Option<Instant>,
     /// A left press on the knob is held (any modifiers, any click count) until the left release:
@@ -475,17 +495,12 @@ impl State {
     fn new(normalised: f64) -> Self {
         Self {
             knob: KnobState::new(normalised),
-            clicks: ClickCounter::default(),
+            clicks: Pairing::default(),
+            value_clicks: Pairing::default(),
             mods: Modifiers::NONE,
-            epoch: None,
             last_drag_event: None,
             held: false,
         }
-    }
-
-    fn ms_since_epoch(&mut self, now: Instant) -> f64 {
-        let epoch = *self.epoch.get_or_insert(now);
-        now.duration_since(epoch).as_secs_f64() * 1000.0
     }
 }
 
@@ -532,12 +547,18 @@ impl<Message> Widget<Message, Theme, Renderer> for Knob<'_, Message> {
         let bounds = layout.bounds();
         let geometry = self.geometry();
         let over = cursor.position_in(bounds).is_some_and(|p| geometry.hit(p));
+        let on_value = !over
+            && cursor.position().is_some_and(|p| {
+                let p = Point::new(p.x - bounds.x, p.y - bounds.y);
+                self.value_area.is_some_and(|a| a.contains(p))
+            });
         let now = Instant::now();
 
         let mut events: Vec<KnobEvent> = Vec::new();
         let mut capture = false;
         match event {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+            // A `ModifiersChanged` names the held modifiers, a focus change clears them.
+            e if let Some(m) = crate::keys::held_after(e) => {
                 state.mods = Modifiers {
                     shift: m.shift(),
                     command: m.command(),
@@ -571,8 +592,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Knob<'_, Message> {
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over => {
                 if let Some(p) = cursor.position() {
-                    let t = state.ms_since_epoch(now);
-                    let clicks = state.clicks.press(t, &self.consts);
+                    let clicks = if state.clicks.press(mouse::Button::Left, p, now) {
+                        2
+                    } else {
+                        1
+                    };
+                    state.value_clicks = Pairing::default();
                     state.last_drag_event = Some(now);
                     state.held = true;
                     if !state.knob.hovered {
@@ -586,12 +611,35 @@ impl<Message> Widget<Message, Theme, Renderer> for Knob<'_, Message> {
                     capture = true;
                 }
             }
+            // A press on the value text while no turn is held: Ctrl resets, a double-click asks
+            // for entry.
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if on_value && state.knob.dragging.is_none() =>
+            {
+                state.clicks = Pairing::default();
+                let p = cursor.position().unwrap_or(Point::ORIGIN);
+                let paired = state.value_clicks.press(mouse::Button::Left, p, now);
+                let action = if state.mods.command {
+                    state.value_clicks = Pairing::default();
+                    Some(KnobAction::ResetToDefault)
+                } else {
+                    paired.then_some(KnobAction::RequestTextEntry)
+                };
+                if let Some(action) = action {
+                    shell.publish((self.on_output)(KnobOutput::Action(action)));
+                }
+                capture = true;
+            }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if state.held {
                     state.held = false;
                     shell.request_redraw();
                 }
-                if state.knob.dragging.is_some() {
+                if let Some(drag) = state.knob.dragging {
+                    // A press that turned the knob is no first click of a double-click.
+                    if drag.began {
+                        state.clicks = Pairing::default();
+                    }
                     events.push(KnobEvent::Release);
                     capture = true;
                 }
@@ -932,7 +980,7 @@ mod tests {
 
     // --- Event wiring (iced events → KnobOutput), through iced_test's simulator.
 
-    use iced::keyboard::Modifiers as IcedModifiers;
+    use iced::keyboard::{self, Modifiers as IcedModifiers};
     use iced::mouse::{Button, ScrollDelta};
     use iced_test::simulator;
 
@@ -999,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn widget_double_click_requests_text_entry() {
+    fn widget_double_click_resets() {
         let centre = KnobGeometry::new(KnobSize::Normal, 100.0).centre;
         let mut ui = simulator(knob_element(0.5));
         ui.point_at(centre);
@@ -1009,9 +1057,169 @@ mod tests {
             got,
             vec![
                 readout("0.50"),
-                KnobOutput::Action(KnobAction::RequestTextEntry)
+                KnobOutput::Action(KnobAction::ResetToDefault)
             ]
         );
+    }
+
+    /// The value text's area for these tests: 60 × 20 to the right of a 100 px knob, outside
+    /// its bounds.
+    const VALUE_AREA: Rectangle = Rectangle {
+        x: 120.0,
+        y: 40.0,
+        width: 60.0,
+        height: 20.0,
+    };
+
+    fn knob_with_value(value: f64) -> Element<'static, KnobOutput> {
+        Knob::new("GAIN", value, |o| o)
+            .size(KnobSize::Normal, 100.0)
+            .format(|v| format!("{v:.2}"))
+            .value_area(VALUE_AREA)
+            .into()
+    }
+
+    /// Runs `events` with the pointer at each given point, returning every action published.
+    fn actions_of(
+        element: Element<'static, KnobOutput>,
+        steps: &[(Point, Event)],
+    ) -> Vec<KnobAction> {
+        let mut ui = simulator(element);
+        for (p, e) in steps {
+            ui.point_at(*p);
+            let _ = ui.simulate([moved(*p), e.clone()]);
+        }
+        ui.into_messages()
+            .filter_map(|m| match m {
+                KnobOutput::Action(a) => Some(a),
+                KnobOutput::Hover(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn double_click_on_the_value_text_asks_for_entry() {
+        let v = VALUE_AREA.center();
+        let got = actions_of(
+            knob_with_value(0.5),
+            &[
+                (v, pressed()),
+                (v, released()),
+                (v, pressed()),
+                (v, released()),
+            ],
+        );
+        assert_eq!(got, vec![KnobAction::RequestTextEntry]);
+    }
+
+    #[test]
+    fn a_click_or_drag_on_the_value_text_changes_nothing() {
+        let v = VALUE_AREA.center();
+        let up = Point::new(v.x, v.y - 30.0);
+        let got = actions_of(knob_with_value(0.5), &[(v, pressed()), (up, released())]);
+        assert_eq!(got, vec![], "no turn, no entry, no reset");
+        // Without a value area the same double-click is nobody's.
+        let got = actions_of(
+            knob_element(0.5),
+            &[
+                (v, pressed()),
+                (v, released()),
+                (v, pressed()),
+                (v, released()),
+            ],
+        );
+        assert_eq!(got, vec![]);
+    }
+
+    #[test]
+    fn disc_and_value_text_count_their_presses_apart() {
+        let centre = KnobGeometry::new(KnobSize::Normal, 100.0).centre;
+        let v = VALUE_AREA.center();
+        // Disc, then value text: no double-click on either.
+        let got = actions_of(
+            knob_with_value(0.5),
+            &[
+                (centre, pressed()),
+                (centre, released()),
+                (v, pressed()),
+                (v, released()),
+            ],
+        );
+        assert_eq!(got, vec![]);
+        // Value text, then disc: no reset.
+        let got = actions_of(
+            knob_with_value(0.5),
+            &[
+                (v, pressed()),
+                (v, released()),
+                (centre, pressed()),
+                (centre, released()),
+            ],
+        );
+        assert_eq!(got, vec![]);
+    }
+
+    /// A drag (30 px up and back to the press row, the turn begun), then a press at once on the
+    /// same spot: a fresh press that turns, never a reset (a press that turned the knob starts
+    /// no double-click). A second press 2 px from the first is a fresh press too
+    /// (`widgets::pairing`: at most 1 px on each axis).
+    #[test]
+    fn a_press_after_a_drag_or_2_px_away_is_no_double_click() {
+        let c = KnobGeometry::new(KnobSize::Normal, 100.0).centre;
+        let up = |d: f32| Point::new(c.x, c.y - d);
+        let got = actions_of(
+            knob_with_value(0.5),
+            &[
+                (c, pressed()),
+                (up(30.0), moved(up(30.0))),
+                (c, released()),
+                (c, pressed()),
+                (up(10.0), released()),
+            ],
+        );
+        assert!(!got.contains(&KnobAction::ResetToDefault), "{got:?}");
+        let ends = got.iter().filter(|a| **a == KnobAction::EndEdit).count();
+        assert_eq!(ends, 2, "two turns: {got:?}");
+        let off = Point::new(c.x + 2.0, c.y);
+        let got = actions_of(
+            knob_with_value(0.5),
+            &[
+                (c, pressed()),
+                (c, released()),
+                (off, pressed()),
+                (off, released()),
+            ],
+        );
+        assert_eq!(got, vec![], "2 px apart: two single clicks");
+        let near = Point::new(c.x + 1.0, c.y + 1.0);
+        let got = actions_of(
+            knob_with_value(0.5),
+            &[
+                (c, pressed()),
+                (c, released()),
+                (near, pressed()),
+                (near, released()),
+            ],
+        );
+        assert_eq!(
+            got,
+            vec![KnobAction::ResetToDefault],
+            "1 px apart: a double-click"
+        );
+    }
+
+    /// Ctrl+click on the value text resets, as on the disc, and a Ctrl+double-click there is
+    /// two resets (the owner does nothing for the second at the default), never typed entry.
+    #[test]
+    fn ctrl_click_on_the_value_text_resets() {
+        let v = VALUE_AREA.center();
+        let ctrl = Event::Keyboard(keyboard::Event::ModifiersChanged(IcedModifiers::COMMAND));
+        let mut ui = simulator(knob_with_value(0.3));
+        ui.point_at(v);
+        let _ = ui.simulate([ctrl, moved(v), pressed(), released(), pressed(), released()]);
+        let got: Vec<KnobOutput> = ui.into_messages().collect();
+        let reset = KnobOutput::Action(KnobAction::ResetToDefault);
+        assert_eq!(got, vec![reset.clone(), reset]);
     }
 
     #[test]

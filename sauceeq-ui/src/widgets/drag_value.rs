@@ -449,8 +449,9 @@ impl<'a, K: Copy + 'a, Message: 'a> Widget<Message, Theme, Renderer> for DragVal
         let fine = state.modifiers.shift();
         let now = Instant::now();
         let input = match event {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                state.modifiers = *m;
+            // A `ModifiersChanged` names the held modifiers, a focus change clears them.
+            e if let Some(m) = crate::keys::held_after(e) => {
+                state.modifiers = m;
                 None
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over => {
@@ -966,6 +967,35 @@ mod tests {
                 .map(|o| (FieldId::Gain, o))
                 .collect();
             assert_eq!(msgs, want);
+        }
+
+        /// Issue #16: Shift held, the focus lost and back with no release seen (the shell empties
+        /// its modifiers on either focus event and reports no change) — the notch is not fine;
+        /// Shift reported again after the focus came back — fine.
+        #[test]
+        fn iced_wheel_after_focus_back_reads_shift_fresh() {
+            let shift = Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::SHIFT,
+            ));
+            let lost = Event::Window(iced::window::Event::Unfocused);
+            let back = Event::Window(iced::window::Event::Focused);
+            let notch = scrolled(mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 });
+            for (script, fine) in [
+                (vec![shift.clone(), lost.clone(), back.clone()], false),
+                (vec![shift.clone(), lost.clone()], false),
+                (vec![shift.clone(), lost, back, shift], true),
+            ] {
+                let mut ui = ui();
+                ui.point_at(ON);
+                let events = [moved(ON)].into_iter().chain(script).chain([notch.clone()]);
+                let _ = ui.simulate(events.collect::<Vec<_>>());
+                let msgs: Vec<Msg> = ui.into_messages().collect();
+                let want: Vec<Msg> = super::bracketed_notches(1.0, fine)
+                    .into_iter()
+                    .map(|o| (FieldId::Gain, o))
+                    .collect();
+                assert_eq!(msgs, want, "fine {fine}");
+            }
         }
 
         #[test]

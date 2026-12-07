@@ -9,11 +9,13 @@
 //! value to apply and what follows, [`tab`] opens the next field from the band's values after
 //! that apply, [`stale`] says when it must close untouched. [`layer`] is the widget layer on top
 //! of the app's stack; [`constants`] its size and place. [`save`] is the preset save field's
-//! owner, hosted by the same layer. The parameter box and the
-//! dot are further [`Place`]s through the app's one opener.
+//! owner, hosted by the same layer, and so is [`output`], the output gain's and Depth's fields.
+//! The parameter box is the other [`Place`] ([`Place::Box`]), opened from a value's
+//! double-click there or from a double-click on the band's dot, through the app's one opener.
 
 pub mod constants;
 pub mod layer;
+pub mod output;
 pub mod save;
 
 #[cfg(test)]
@@ -113,6 +115,14 @@ pub enum Place {
     // ([`fields`]); Tab was measured in the box's field only. Tab
     // in the trial's field opened by a double-click on FREQ, captured, would show the panel's.
     Panel,
+    /// The band's parameter box: a value's double-click there, or a double-click on the band's
+    /// dot (the frequency field). The box shows the band while the field is open (the app pins
+    /// it, `param_display::Visibility::pin`; also with the box switched off in Help),
+    /// fields over its values ([`Regions::hover_box`]'s `field`), the box's own locks
+    /// (Q takes nothing where the box's Q drag does, `param_display::edit`), and a commit applies
+    /// to the box's bands (`param_display::edit::bands`: the band, with the selection when it is
+    /// selected).
+    Box,
 }
 
 /// An open typed-entry field: where, on which band, and its session (field, open generation,
@@ -194,22 +204,45 @@ pub struct Handled {
 }
 
 /// Whether Q is locked where `place` shows a band.
-fn q_lock(eq: &EqState, place: Place) -> bool {
+fn q_lock(eq: &EqState, place: Place, band: BandId) -> bool {
     match place {
         Place::Panel => q_locked(eq),
+        // As the box's Q drag and wheel (`param_display::edit`): a lone band (not selected, or
+        // the only one selected) whose Q is dimmed.
+        Place::Box => {
+            let p = eq.snapshot.band(band).params;
+            bands(eq, place, band).len() == 1 && crate::panel::Dims::of(&p).q
+        }
+    }
+}
+
+/// The bands a commit at `place` on `band` applies to, the anchor first: the panel's shown band
+/// and the other selected bands, or the box's band and, when it is selected, the other selected
+/// bands (`param_display::edit::bands`).
+#[must_use]
+pub fn bands(eq: &EqState, place: Place, band: BandId) -> Vec<BandId> {
+    match place {
+        Place::Panel => {
+            let others = eq.selection.bands().iter().copied();
+            let others = others.filter(|&b| b != band && eq.is_used(b));
+            std::iter::once(band).chain(others).collect()
+        }
+        Place::Box => crate::param_display::edit::bands(eq, band),
     }
 }
 
 /// The fields `band` steps through at `place`, from its current values ([`fields`]).
 #[must_use]
 pub fn list(eq: &EqState, place: Place, band: BandId) -> Vec<FieldId> {
-    fields(&eq.snapshot.band(band).params, q_lock(eq, place))
+    fields(&eq.snapshot.band(band).params, q_lock(eq, place, band))
 }
 
-/// Whether `place` shows `band`.
+/// Whether `place` shows `band`: the panel's shown band; any used band for the box, which shows
+/// the band of a field open on it (the app pins it).
 fn shows(eq: &EqState, place: Place, band: BandId) -> bool {
     match place {
         Place::Panel => shown_band(eq) == Some(band),
+        Place::Box => eq.is_used(band),
     }
 }
 
@@ -225,6 +258,8 @@ fn locked(eq: &EqState, place: Place, band: BandId, field: FieldId) -> bool {
         (Place::Panel, FieldId::Frequency) => false,
         (Place::Panel, FieldId::Gain) => gain_locked(eq),
         (Place::Panel, FieldId::Q) => q_locked(eq),
+        // The box has a field for each value it shows: its band's list.
+        (Place::Box, f) => !list(eq, place, band).contains(&f),
         (_, FieldId::Slope) => !list(eq, place, band).contains(&FieldId::Slope),
     }
 }
@@ -311,6 +346,16 @@ pub fn tab(open: &mut Open, eq: &EqState, direction: Direction) -> bool {
     true
 }
 
+/// The size of `field`'s box on `regions` at `place`: the box's one field size
+/// (`hover_box.field`, 68 × 17), or at [`Place::Panel`] [`size`].
+#[must_use]
+pub fn size_at(regions: &Regions, place: Place, field: FieldId) -> Size {
+    match place {
+        Place::Panel => size(regions, field),
+        Place::Box => regions.hover_box.field.size,
+    }
+}
+
 /// The size of `field`'s box on `regions` at [`Place::Panel`]: [`Regions::panel_field`]'s size,
 /// or the slope's own rectangle's where the layout gives one (the product's
 /// slope field is the slope well, 80 × 24).
@@ -323,12 +368,25 @@ pub fn size(regions: &Regions, field: FieldId) -> Size {
     }
 }
 
+/// Where `knob`'s typed field lies on `regions`, from the knob's centre: [`Regions::panel_field`]'s
+/// size centred at its knob offset, over the knob's value text. A double-click there opens the
+/// field (`knob::Knob::value_area`); [`rect`] draws the field there, at whole pixels.
+#[must_use]
+pub fn value_area(regions: &Regions, knob: KnobId) -> Rectangle {
+    let size = size(regions, field_of(knob));
+    let mid = Point::ORIGIN + regions.panel_field.knob_offset;
+    Rectangle::new(
+        Point::new(mid.x - size.width / 2.0, mid.y - size.height / 2.0),
+        size,
+    )
+}
+
 /// Where `open`'s field is drawn in a `window`-sized window on `regions`: its
 /// [`Regions::panel_field`] (on the reference today's `second_layout::FIELD_WIDTH` ×
 /// `FIELD_HEIGHT`, on the product the block's 68 × 21, c6) centred on its knob by
 /// its offset, or for the slope at the layout's slope rectangle (the product's slope well, c6),
 /// else on the slope button's press cell by its offset — at whole pixels; `None` where the
-/// panel is not drawn.
+/// panel is not drawn. At [`Place::Box`] [`box_rect`].
 #[must_use]
 pub fn rect(
     eq: &EqState,
@@ -341,11 +399,15 @@ pub fn rect(
     let field = regions.panel_field;
     let size = size(regions, open.session.field());
     let mid = match open.place {
+        Place::Box => return box_rect(eq, open.band, open.session.field(), window, regions),
         Place::Panel => {
             let model = crate::panel::Model::of(eq)?;
             let o = origin(&model, window, regions)?;
             match (knob(open.session.field()), field.slope_rect) {
-                (Some(k), _) => k.centre_on(o, regions) + field.knob_offset,
+                (Some(k), _) => {
+                    let area = value_area(regions, k);
+                    k.centre_on(o, regions) + (area.center() - Point::ORIGIN)
+                }
                 (None, Some(r)) => r.center() + (o - Point::ORIGIN),
                 (None, None) => {
                     let mut cells = regions.panel_cells.iter();
@@ -360,4 +422,32 @@ pub fn rect(
         snap_edge(mid.y - size.height / 2.0),
     );
     Some(Rectangle::new(at, size))
+}
+
+/// Where `band`'s box field for `field` lies in a `window`-sized window on `regions`:
+/// the box placed as its layer places it now (`param_display::geometry`, at full strength), the
+/// frequency field at box 2, 1, the gain — or a cut's slope, in the gain's place — at box
+/// w − 70, 1, Q at box 2, 16, each 68 × 17 (`hover_box.field`), at whole pixels. Between two
+/// commits nothing moves it; after a commit that moves the dot (a Tab's) it follows the box.
+/// `None` for a band not used.
+#[must_use]
+pub fn box_rect(
+    eq: &EqState,
+    band: BandId,
+    field: FieldId,
+    window: Size,
+    regions: &'static Regions,
+) -> Option<Rectangle> {
+    let model = crate::param_display::model_of(eq, regions, band)?;
+    let r = crate::param_display::geometry(&model, window).rect();
+    let f = regions.hover_box.field;
+    let at = match field {
+        FieldId::Frequency => r.position() + f.freq,
+        FieldId::Gain | FieldId::Slope => Point::new(r.x + r.width, r.y) + f.gain,
+        FieldId::Q => r.position() + f.q,
+    };
+    Some(Rectangle::new(
+        Point::new(snap_edge(at.x), snap_edge(at.y)),
+        f.size,
+    ))
 }

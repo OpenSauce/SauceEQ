@@ -9,6 +9,9 @@
 //! - Freeze: on its **press** (H-PANELS 8: on while down; the release decides latched or
 //!   momentary).
 //! - The output knob and Depth: on **press and drag** (their moves until the release).
+//! - The output gain's and Depth's numbers: on the **press**; the second press of a double-click
+//!   opens the number's typed field (`entry::output`). Each takes presses only where the layout
+//!   places its field.
 //! - The four setting values: their list opens on the **press**, as the display range's
 //!   drop-down does (`menus::range`). INFERRED: H-PANELS does not say.
 //!
@@ -59,6 +62,12 @@ pub enum Control {
     AutoGain,
     /// The metering toggle.
     Meter,
+    /// The output gain's number (the knob's value line): a double-click opens its typed field
+    ///. Its press area is the field's place on the layout (`Regions::output_fields`).
+    GainValue,
+    /// Depth's number: a double-click opens its typed field; its press area as
+    /// [`Control::GainValue`]'s.
+    DepthValue,
 }
 
 /// When a control acts (module text).
@@ -150,6 +159,10 @@ impl Control {
         Control::Meter,
     ];
 
+    /// The output drawer's numbers: each takes a press where the layout places its typed field
+    /// (none where it gives none). Not wells: [`Control::OUTPUT`] lists the wells.
+    pub const OUTPUT_VALUES: [Control; 2] = [Control::GainValue, Control::DepthValue];
+
     /// The drawer the control is in.
     #[must_use]
     pub fn drawer(self) -> Which {
@@ -163,7 +176,7 @@ impl Control {
     #[must_use]
     pub fn acts(self) -> Acts {
         match self {
-            Self::Freeze | Self::Setting(_) => Acts::OnPress,
+            Self::Freeze | Self::Setting(_) | Self::GainValue | Self::DepthValue => Acts::OnPress,
             Self::OutputKnob | Self::Depth => Acts::OnDrag,
             Self::Pre | Self::Post | Self::PhaseInvert | Self::AutoGain | Self::Meter => {
                 Acts::OnClick
@@ -184,7 +197,9 @@ impl Control {
         self.acts() == Acts::OnDrag
     }
 
-    /// Its press area inside its drawer, origin the drawer's top-left.
+    /// Its press area inside its drawer, origin the drawer's top-left. A number
+    /// ([`Control::OUTPUT_VALUES`]) has none of its own: its area is the layout's
+    /// ([`Control::rect`]), an empty rectangle here.
     #[must_use]
     pub fn area(self) -> Rectangle {
         let (x, y, w, h) = match self {
@@ -200,19 +215,25 @@ impl Control {
             Self::PhaseInvert => k::PHASE_INVERT_AREA,
             Self::AutoGain => k::AUTO_GAIN_AREA,
             Self::Meter => k::METER_AREA,
+            Self::GainValue | Self::DepthValue => (0.0, 0.0, 0.0, 0.0),
         };
         Rectangle::new(Point::new(x, y), Size::new(w, h))
     }
 
     /// Its press area in `window` on `regions`: its drawer's rect ([`panel_rect`]) moved by
-    /// [`Control::area`]. `None` on a layout without drawers (module text).
+    /// [`Control::area`], a number's by its field's place (`Regions::output_fields`). `None` on
+    /// a layout without drawers (module text), and for a number the layout gives no field.
     #[must_use]
     pub fn rect(self, regions: &Regions, window: Size) -> Option<Rectangle> {
         if !matches!(regions.panels, PanelPlace::Drawers { .. }) {
             return None;
         }
         let drawer = panel_rect(self.drawer(), regions, window);
-        let area = self.area();
+        let area = match self {
+            Self::GainValue => regions.output_fields.drawer_gain?,
+            Self::DepthValue => regions.output_fields.drawer_depth?,
+            _ => self.area(),
+        };
         Some(Rectangle::new(
             Point::new(drawer.x + area.x, drawer.y + area.y),
             area.size(),
@@ -227,8 +248,11 @@ pub fn control_at(which: Which, regions: &Regions, window: Size, p: Point) -> Op
         Which::Analyzer => &Control::ANALYZER,
         Which::Output => &Control::OUTPUT,
     };
-    controls
-        .iter()
+    let values: &[Control] = match which {
+        Which::Analyzer => &[],
+        Which::Output => &Control::OUTPUT_VALUES,
+    };
+    (controls.iter().chain(values))
         .copied()
         .find(|c| c.rect(regions, window).is_some_and(|r| r.contains(p)))
 }

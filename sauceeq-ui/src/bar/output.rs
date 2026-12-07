@@ -93,14 +93,19 @@ pub enum OutputEvent {
     /// steps keep their own variants above, so one message names the parameter either way
     /// ([`Dragged::event`], [`OutputEvent::drag`]).
     Depth(Step),
+    /// The second press of a double-click on "100%" or the output-gain text, where the layout
+    /// gives that number a typed field in the output drawer (`entry::output`): the drawer opens
+    /// with that field open (the bar has no field of its own).
+    Field(Dragged),
 }
 
 impl OutputEvent {
-    /// The parameter and step of a drag event; `None` for [`OutputEvent::ToggleBypass`].
+    /// The parameter and step of a drag event; `None` for [`OutputEvent::ToggleBypass`] and
+    /// [`OutputEvent::Field`].
     #[must_use]
     pub const fn drag(self) -> Option<(Dragged, Step)> {
         match self {
-            Self::ToggleBypass => None,
+            Self::ToggleBypass | Self::Field(_) => None,
             Self::DragStart(v) => Some((Dragged::Gain, Step::Start(v))),
             Self::DragTo(v) => Some((Dragged::Gain, Step::To(v))),
             Self::DragEnd => Some((Dragged::Gain, Step::End)),

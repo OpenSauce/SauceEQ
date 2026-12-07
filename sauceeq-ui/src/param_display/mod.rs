@@ -155,6 +155,18 @@ impl PlacedBox {
         input::target_in(&self.targets, self.contains(at), at)
     }
 
+    /// The press area of `target`, window px, `None` where the box has none (a shape without
+    /// that value or control).
+    #[must_use]
+    pub fn area_of(&self, target: input::Target) -> Option<Rectangle> {
+        let a = self.targets.iter().find(|a| a.target == target)?;
+        let (x, y) = (a.x, a.y);
+        Some(Rectangle::new(
+            Point::new(x.0, y.0),
+            Size::new(x.1 - x.0, y.1 - y.0),
+        ))
+    }
+
     /// Where ⌄'s band menu is anchored ([`input::menu_anchor`]), `None` without ⌄.
     #[must_use]
     pub fn menu_anchor(&self) -> Option<Point> {
@@ -434,12 +446,26 @@ pub fn model(eq: &EqState, regions: &'static Regions, visibility: &Visibility) -
     // The parameter display switched off → the
     // box is hidden. The one gate: the layer draws nothing and takes nothing,
     // the menus' shields see no box ([`box_at`]), and a box showing when it goes off is gone on the
-    // next frame. INFERRED: hover, drags and the band panel are otherwise unchanged. A future
-    // typed-entry field on the box must read this gate too.
-    if !eq.switches.param_box {
+    // next frame. INFERRED: hover, drags and the band panel are otherwise unchanged. The one
+    // exception: a typed field open on a box ([`Visibility::pin`]) shows that box for the
+    // field's lifetime, switched off or not, and only that one.
+    if !eq.switches.param_box && visibility.pinned().is_none() {
         return None;
     }
     let (band, alpha) = visibility.shown(hovered_band(eq))?;
+    model_at(eq, regions, band, alpha)
+}
+
+/// `band`'s box at full strength on `regions`, whatever is hovered and however the Help menu's
+/// switch stands: the box a typed field on it is placed on (`entry::Place::Box`; the box layer
+/// shows it while the field is open, [`Visibility::pin`]). `None` for a band not used.
+#[must_use]
+pub fn model_of(eq: &EqState, regions: &'static Regions, band: BandId) -> Option<Model> {
+    model_at(eq, regions, band, 1.0)
+}
+
+/// `band`'s box at opacity `alpha`; `None` for a band not used.
+fn model_at(eq: &EqState, regions: &'static Regions, band: BandId, alpha: f32) -> Option<Model> {
     let slot = eq.snapshot.band(band);
     slot.used.then_some(Model {
         band,

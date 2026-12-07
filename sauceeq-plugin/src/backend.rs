@@ -3087,6 +3087,38 @@ mod tests {
         assert!((be.read_all().bands[0].params.freq_hz - 2000.0).abs() < 0.01);
     }
 
+    // The editor closing with a panel knob turn held (issue #18): band 1 used, its Gain knob
+    // pressed and turned, then the app dropped as the window's close drops it. The host side sees
+    // the whole gesture on `band_gain_1` — begin, the turn's set, end — and nothing else.
+    #[test]
+    fn closing_the_editor_with_a_knob_held_ends_its_host_gesture() {
+        let (be, rec) = backend(SauceEqParams::default());
+        let be = Arc::new(be);
+        let used = ParamId::Band(b(0), BandParam::Used);
+        be.begin_edit(used);
+        be.set(used, ParamValue::Bool(true));
+        be.end_edit(used);
+        flush_echoes(&rec);
+        assert!(!be.poll_host(), "band 1 used, confirmed");
+        let mut app = sauceeq_ui::app::SauceApp::new(be.clone());
+        lock(&rec.calls).clear();
+        knob(&mut app, KnobId::Gain, KnobAction::BeginEdit);
+        knob(&mut app, KnobId::Gain, KnobAction::Set(0.8));
+        let held = named_calls(&be, &rec);
+        let shape = |calls: &[(&'static str, String, f32)]| -> Vec<(&'static str, String)> {
+            calls.iter().map(|(k, id, _)| (*k, id.clone())).collect()
+        };
+        let gain = || "band_gain_1".to_owned();
+        assert_eq!(shape(&held), [("begin", gain()), ("set", gain())], "held");
+        drop(app);
+        let calls = named_calls(&be, &rec);
+        assert_eq!(
+            shape(&calls),
+            [("begin", gain()), ("set", gain()), ("end", gain())],
+            "the drop ends the gesture"
+        );
+    }
+
     const _: fn() = || {
         fn send_sync<T: Send + Sync + 'static>() {}
         send_sync::<PluginBackend>();

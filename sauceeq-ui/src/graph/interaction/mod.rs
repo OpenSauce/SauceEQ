@@ -248,6 +248,10 @@ pub enum Action {
     /// Resets the output meter's readout and clip marks.
     /// Nothing in [`apply`]: the app's meter does it; no host call, no undo state.
     ResetMeter,
+    /// Opens the typed field of the band's frequency on its parameter box, its whole value
+    /// selected: the second press of a double-click on the band's dot. Nothing in [`apply`]:
+    /// the app opens it (`crate::entry::Place::Box`); no host call, no undo state.
+    TypeFrequency(BandId),
 }
 
 /// The machine's state.
@@ -274,6 +278,9 @@ pub struct Interaction {
     /// or during a dot drag, whatever band it was on: the interval the next notch of its kind
     /// accelerates by ([`wheel::accel`]).
     last_q_notch_ms: wheel::LastNotches,
+    /// The selection in click order at the last left press: a double-click on a dot keeps the
+    /// selection its first click narrowed ([`press`]).
+    clicked_at_press: Vec<BandId>,
 }
 
 impl Interaction {
@@ -736,6 +743,20 @@ pub fn band_menu(eq: &EqState, band: BandId, pos: Point) -> Vec<Action> {
     }
 }
 
+/// A double-click on `band`'s dot whose first click left `band` the only selection (a plain click
+/// on a selected dot, [`select::on_click`]) while the selection at its first press, `before` in
+/// click order, held `band` and others: that selection back, in its click order (the shown band
+/// first), so a typed value applies to it as from the band controls. Nothing otherwise.
+fn keep_selection(eq: &EqState, before: &[BandId], band: BandId) -> Vec<Action> {
+    let before: Vec<BandId> = before.iter().copied().filter(|&b| eq.is_used(b)).collect();
+    if !before.contains(&band) || eq.selection.clicked() == before.as_slice() {
+        return Vec::new();
+    }
+    let mut actions = vec![Action::SelectOnly(before[0])];
+    actions.extend(before[1..].iter().map(|&b| Action::ToggleSelect(b)));
+    actions
+}
+
 /// Whether a single background click with `mods` deselects rather than creates: a
 /// selection, no Ctrl (Ctrl creates) and no Alt (Alt: nothing).
 fn click_deselects(eq: &EqState, mods: Modifiers) -> bool {
@@ -763,12 +784,26 @@ fn press(
     clicks: u8,
 ) -> Vec<Action> {
     let first_created = m.last_press_created.take();
+    let clicked_before =
+        std::mem::replace(&mut m.clicked_at_press, eq.selection.clicked().to_vec());
     // A double-click's second press in a band area acts as on the background, and its release
     // selects nothing (`hit::press_target`).
     let target = hit::press_target(eq, layout, pos, clicks);
     let double = clicks >= 2;
     if let Some(band) = first_created.filter(|_| double) {
         return second_press(m, eq, layout, (pos, t_ms), mods, band, target);
+    }
+    // The second press of a double-click on a dot opens the band's frequency field on its box,
+    // the whole value selected; that press then drags nothing, and its release selects
+    // nothing more. With Alt the double-click stays two Alt clicks ([`clicks`]).
+    if let Target::Node(band) = target
+        && double
+        && !mods.alt
+    {
+        m.mode = Mode::Dragging { target };
+        let mut actions = keep_selection(eq, &clicked_before, band);
+        actions.push(Action::TypeFrequency(band));
+        return actions;
     }
     // A press on the frequency scale is its drag; the
     // second press of a double-click there returns the full view. Neither changes the selection.
@@ -1033,7 +1068,7 @@ pub fn apply(actions: &[Action], eq: &mut EqState, backend: &dyn ParamBackend) {
                 };
             }
             // The app opens the menu (`crate::menus::context::opening`).
-            Action::ContextMenu { .. } | Action::ResetMeter => {}
+            Action::ContextMenu { .. } | Action::ResetMeter | Action::TypeFrequency(_) => {}
             Action::SetView(view) => eq.view = view,
         }
     }

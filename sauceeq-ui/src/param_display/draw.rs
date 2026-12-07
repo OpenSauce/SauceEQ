@@ -65,7 +65,7 @@ use iced::widget::canvas::path::Arc;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::text::{Alignment, LineHeight};
 use iced::{Color, Event, Font, Pixels, Point, Radians, Rectangle, Renderer, Size, Theme, Vector};
-use iced::{keyboard, mouse, window};
+use iced::{mouse, window};
 use sauceeq_dsp::band::BandId;
 
 use super::constants as k;
@@ -314,7 +314,8 @@ impl canvas::Program<Message> for ParamDisplay {
         let event = match event {
             Event::Mouse(event) => event,
             // A value drag's fine rate (as `bar` reads Shift; never captured).
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+            // A `ModifiersChanged` names the held modifiers, a focus change clears them.
+            e if let Some(m) = crate::keys::held_after(e) => {
                 state.shift = m.shift();
                 return None;
             }

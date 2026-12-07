@@ -830,6 +830,14 @@ fn hit_rect_of(regions: &Regions, window: Size, content: Content) -> Rectangle {
     find(regions, content).map_or(Rectangle::default(), |i| i.hit_rect(window))
 }
 
+/// The hit rectangle of `readout` ("100%" or the output-gain text) of `regions` in `window`
+/// (empty where the layout has none): where a double-click opens its number's drawer field
+/// (`bar::on_mouse`).
+#[must_use]
+pub fn readout_rect(regions: &Regions, window: Size, readout: Readout) -> Rectangle {
+    hit_rect_of(regions, window, Content::Readout(readout))
+}
+
 /// The analyzer panel's trigger of `regions` in `window`: the analyzer value's hit rectangle.
 #[must_use]
 pub fn analyzer_trigger(regions: &Regions, window: Size) -> Rectangle {

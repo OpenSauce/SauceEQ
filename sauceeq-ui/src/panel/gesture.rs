@@ -216,17 +216,43 @@ pub fn typed(
     value: f64,
 ) -> Vec<Action> {
     let mut actions = close(g);
-    actions.extend(typed_batch(eq, layout, knob, value));
+    actions.extend(typed_batch(layout, knob, value, start(eq, knob, false)));
     actions
 }
 
-/// The gesture of [`typed`], without closing an open turn. A typed value never couples
-/// Proportional Q: typed "+6" / "9" leave Q, typed Q 20 / 40 leave the gain (measured).
-fn typed_batch(eq: &EqState, layout: &Layout, knob: KnobId, value: f64) -> Vec<Action> {
+/// [`typed`] anchored on `bands[0]` with `bands` as the group (the parameter box's field:
+/// `param_display::edit::bands` — the box's band, with the other selected bands when it is
+/// selected): closes a turn still open, then one self-contained gesture in which the anchor gets
+/// exactly `value` (clamped) and the other bands move as a turn of `knob` anchored on it would
+/// move them (FREQ in parallel on the log axis, GAIN by the anchor's ratio, Q by its ratio).
+/// The caller decides what is locked (the box's own rule, `entry`); no band, a band not used or
+/// a NaN `value`: nothing. Never couples Proportional Q, as [`typed`].
+pub fn typed_on(
+    g: &mut Gesture,
+    eq: &EqState,
+    layout: &Layout,
+    knob: KnobId,
+    value: f64,
+    bands: &[BandId],
+) -> Vec<Action> {
+    let mut actions = close(g);
+    actions.extend(typed_batch(
+        layout,
+        knob,
+        value,
+        group(eq, knob, false, bands),
+    ));
+    actions
+}
+
+/// The gesture of [`typed`] / [`typed_on`] on the group drag `turn`, without closing an open
+/// turn. A typed value never couples Proportional Q: typed "+6" / "9" leave Q, typed Q 20 / 40
+/// leave the gain (measured).
+fn typed_batch(layout: &Layout, knob: KnobId, value: f64, turn: Option<Drag>) -> Vec<Action> {
     if value.is_nan() {
         return Vec::new();
     }
-    let Some(turn) = start(eq, knob, false) else {
+    let Some(turn) = turn else {
         return Vec::new();
     };
     let param = band_param(knob);
@@ -321,6 +347,14 @@ fn start(eq: &EqState, knob: KnobId, couple: bool) -> Option<Drag> {
     let anchor = shown_band(eq)?;
     let others = eq.selection.bands().iter().copied();
     let bands = std::iter::once(anchor).chain(others.filter(|&b| b != anchor && eq.is_used(b)));
+    group(eq, knob, couple, &bands.collect::<Vec<_>>())
+}
+
+/// The group drag of a turn of `knob` on `bands`, the first the anchor; `None` without bands or
+/// with an anchor not used.
+fn group(eq: &EqState, knob: KnobId, couple: bool, bands: &[BandId]) -> Option<Drag> {
+    let &anchor = bands.first().filter(|&&b| eq.is_used(b))?;
+    let bands = bands.iter().copied();
     let (constraint, kind) = match knob {
         KnobId::Freq => (Axis::Freq, Kind::Gain),
         KnobId::Gain => (Axis::Vertical, Kind::Gain),
