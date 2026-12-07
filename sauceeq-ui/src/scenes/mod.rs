@@ -2346,6 +2346,13 @@ fn dyn_scene(
 ///   of `[` (it reads `][`), the region between the two columns.
 /// - `dyn-bypassed`: `dyn-move` with band 2 bypassed and shown: curve static, no span or handle,
 ///   the bead dimmed and parked.
+/// - `dyn-handle-pointed`: `dyn-rest` with the pointer on the handle: its ring.
+/// - `dyn-handle-dragged`: `dyn-rest` with the handle pressed and dragged 30 px down, held: ring
+///   and pill filled, the range 30 px further.
+/// - `dyn-tab-pointed`: `dyn-rest` with a Free detector 300 Hz … 3 kHz and the pointer on the low
+///   tab: its ring.
+/// - `dyn-tab-dragged`: the same with the low tab pressed and dragged 30 px left, held: ring and
+///   tab filled, the low corner 30 px lower.
 #[must_use]
 pub fn dyn_scenes() -> Vec<Scene> {
     let bell = |gain_db: f64| band(Shape::Bell, 12.0, 1000.0, gain_db, 1.0);
@@ -2409,7 +2416,52 @@ pub fn dyn_scenes() -> Vec<Scene> {
         dyn_scene("dyn-bypassed", &b2(6.0, -9.0), &[(1, -6.0)], |s| {
             s.snapshot.bands[1].params.enabled = false;
         }),
+        dyn_scene("dyn-handle-pointed", &b2(6.0, -9.0), &[], |s| {
+            s.cursor = Some(dyn_piece_at(s, None));
+        }),
+        dyn_scene("dyn-handle-dragged", &b2(6.0, -9.0), &[], |s| {
+            let from = dyn_piece_at(s, None);
+            let to = Point::new(from.x, from.y + 30.0);
+            (s.cursor, s.steps) = (Some(to), vec![Step::HeldDrag { from, to }]);
+        }),
+        dyn_scene("dyn-tab-pointed", &b2(6.0, -9.0), &[], |s| {
+            free(300.0, 3000.0)(s);
+            s.cursor = Some(dyn_piece_at(s, Some(true)));
+        }),
+        dyn_scene("dyn-tab-dragged", &b2(6.0, -9.0), &[], |s| {
+            free(300.0, 3000.0)(s);
+            let from = dyn_piece_at(s, Some(true));
+            let to = Point::new(from.x - 30.0, from.y);
+            (s.cursor, s.steps) = (Some(to), vec![Step::HeldDrag { from, to }]);
+        }),
     ]
+}
+
+/// The pointer on the centre of the scene's shown band's range handle (`tab` `None`) or of its
+/// low (`Some(true)`) or high Free tab, in the product window: the places the display draws and
+/// presses from (`graph::dynamics`), on the scene's snapshot and selection.
+fn dyn_piece_at(s: &SceneState, tab: Option<bool>) -> Point {
+    use crate::graph::dynamics as places;
+    use crate::graph::layout::{FreqView, Layout};
+    let mut eq = crate::model::EqState::new(s.snapshot.clone());
+    if let Some(&band) = s.selection.first() {
+        eq.select_only(band);
+    }
+    let range = s.snapshot.display_range;
+    let layout = Layout::new(PRODUCT_SIZE, &Regions::PRODUCT, range, FreqView::full());
+    let bands = crate::graph::placed_bands(&eq);
+    // The places are canvas coordinates (a pixel's centre at index + 0.5).
+    let centre = match tab {
+        None => places::handle(&layout, &bands, places::block(&layout, &bands)).map(|h| h.at),
+        Some(low) => places::detector(&layout, &bands).map(|d| {
+            let t = d.tabs[usize::from(!low)];
+            let row =
+                layout.plot_top() + crate::graph::interaction::constants::TAB_GRAB_CENTRE_BELOW_TOP;
+            Point::new(t.x, row as f32 + 0.5)
+        }),
+    };
+    let c = centre.expect("a dynamic piece to point at");
+    Point::new(c.x - 0.5, c.y - 0.5)
 }
 
 /// The files `preset-list-open` lists: three that read, one long name cut in its row (P-4), and

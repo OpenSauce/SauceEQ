@@ -380,6 +380,17 @@ const _: () = assert!(CUT_DOT_WHEEL_MIN_SLOPE_DB == 6.0);
 // Double-click on the curve: y 272 and 280, 4 px off the 0 dB line, give 0 dB; y 185, 91 px off, does not.
 const _: () = assert!(CURVE_DBL_ZERO_SNAP_PX >= 4.0 && CURVE_DBL_ZERO_SNAP_PX < 91.0);
 
+// ---- the dynamic band's pieces ----------------------------------------------
+
+/// A Free corner tab's grab half-extents, px: 18 × 24 centred on the tab (the 14 × 20 tab and
+/// 2 px round it). SauceEQ's own value. The range handle's grab is the drawing's
+/// (`graph::dynamics::HANDLE_GRAB_HALF`, 24 × 14).
+pub const TAB_GRAB_HALF: (f64, f64) = (9.0, 12.0);
+/// The tab grab's centre row below the plot's top, px: rows top + 2 … top + 26.
+pub const TAB_GRAB_CENTRE_BELOW_TOP: f64 = 14.0;
+const _: () = assert!(TAB_GRAB_HALF.0 == 9.0 && TAB_GRAB_HALF.1 == 12.0);
+const _: () = assert!(TAB_GRAB_CENTRE_BELOW_TOP == 14.0);
+
 #[cfg(test)]
 mod tests {
     use super::*;

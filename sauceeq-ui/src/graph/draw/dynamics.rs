@@ -68,6 +68,17 @@ pub enum HandleState {
     Dragged,
 }
 
+/// How the pointer leaves the shown band's pieces: the handle's state and each tab's (low,
+/// high), all at rest by default. A tab takes the handle's looks (pointed at: the ring; dragged:
+/// ring and body filled).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PieceStates {
+    /// The range handle.
+    pub handle: HandleState,
+    /// The low tab, then the high one.
+    pub tabs: [HandleState; 2],
+}
+
 /// Band `index`'s `--dyn-*` roles in its own tones.
 fn roles(index: usize) -> DynRoles {
     let p = theme::palette();
@@ -218,20 +229,20 @@ pub fn discs(layout: &Layout, bands: &Bands, mut f: impl FnMut(Point, f32)) {
     }
 }
 
-/// The tabs, the range handle (in `state`) and every bead, in that order (in the nodes' layer,
-/// under the dots).
-pub fn marks(frame: &mut Frame, layout: &Layout, bands: &Bands, state: HandleState, k: f32) {
+/// The tabs and the range handle (each in its state of `states`) and every bead, in that order
+/// (in the nodes' layer, under the dots).
+pub fn marks(frame: &mut Frame, layout: &Layout, bands: &Bands, states: PieceStates, k: f32) {
     let dim = solo::Dim::of(solo::Solo::of(bands).as_ref());
     frame.with_clip(layout.plot(), |f| {
         if let Some(d) = places::detector(layout, bands) {
             let r = roles(d.band);
             let top = layout.plot_top() as f32 + places::DET_TOP_PX as f32;
-            for t in d.tabs {
-                tab(f, (t, top), &r, k * dim.band(d.band));
+            for (t, state) in d.tabs.into_iter().zip(states.tabs) {
+                tab(f, (t, top, state), &r, k * dim.band(d.band));
             }
         }
         if let Some(h) = places::handle(layout, bands, places::block(layout, bands)) {
-            handle(f, &h, state, k * dim.band(h.band));
+            handle(f, &h, states.handle, k * dim.band(h.band));
         }
         for i in 0..bands.slots.len() {
             if let Some(b) = places::bead(layout, bands, i) {
@@ -243,13 +254,28 @@ pub fn marks(frame: &mut Frame, layout: &Layout, bands: &Bands, state: HandleSta
     });
 }
 
-/// One tab at its column, rows `top` … `top` + its height: a bracket, or a chevron pointing out
-/// while pinned.
-fn tab(f: &mut Frame, (t, top): (places::Tab, f32), r: &DynRoles, a: f32) {
+/// One tab at its column, rows `top` … `top` + its height, in `state`: a bracket, or a chevron
+/// pointing out while pinned; pointed at, the handle's ring round it ([`HANDLE_RING`]'s offset,
+/// radius and stroke: 19 × 25, cut by the plot's clip at a view edge); dragged, ring and body in
+/// the ring's role.
+fn tab(f: &mut Frame, (t, top, state): (places::Tab, f32, HandleState), r: &DynRoles, a: f32) {
     let (w, h, radius) = TAB;
+    let fade = |colour| faded(colour, f64::from(a));
+    if state != HandleState::Rest {
+        let (out, rr, sw) = HANDLE_RING;
+        let at = Point::new(t.x - w / 2.0 - out, top - out);
+        let size = Size::new(w + 2.0 * out, h + 2.0 * out);
+        let ring = Path::rounded_rectangle(at, size, border::Radius::from(rr));
+        f.stroke(&ring, solid(fade(r.handle_ring), sw));
+    }
     let at = Point::new(t.x - w / 2.0, top);
     let body = Path::rounded_rectangle(at, Size::new(w, h), border::Radius::from(radius));
-    f.fill(&body, faded(r.tab, f64::from(a)));
+    let fill = if state == HandleState::Dragged {
+        r.handle_ring
+    } else {
+        r.tab
+    };
+    f.fill(&body, fade(fill));
     let (x, y) = (t.x, top);
     // The low bracket and the left chevron as drawn; the others mirrored.
     let (pts, mirror): (&[(f32, f32)], bool) = match (t.pinned, t.low) {

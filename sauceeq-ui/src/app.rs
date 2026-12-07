@@ -3562,6 +3562,7 @@ impl SauceApp {
                     self.size_list_open(),
                     self.kept.analyzer_colours(),
                     self.dyn_live,
+                    self.interaction.dyn_pointer(),
                 );
                 graph::view_held(&self.state, regions, self.spectra(), meter, shown)
             }

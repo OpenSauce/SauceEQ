@@ -367,7 +367,7 @@ impl SauceApp {
     }
 
     /// The display's range button, its peak readout (with metering on) and its frequency scale;
-    /// none on a dot.
+    /// none on a dot or on the range handle's grab.
     fn display_hint(&self, at: Point, window: Size) -> Option<Target> {
         use graph::interaction::Target as On;
         let range = self.state.snapshot.display_range;
@@ -376,7 +376,11 @@ impl SauceApp {
         match graph::interaction::hit::hit(&self.state, &layout, p) {
             On::FreqScale => Some(Target::of(Hint::W170, layout.label_strip())),
             On::MeterReadout => Some(Target::of(Hint::W169, layout.meter_readout_block())),
-            On::Control if layout.range_button().contains(at) => {
+            // The range handle drawn over the button takes its press there: no hint.
+            On::Control
+                if layout.range_button().contains(at)
+                    && graph::interaction::pointed(&self.state, &layout, p).is_none() =>
+            {
                 Some(Target::of(Hint::W122, layout.range_button()))
             }
             _ => None,

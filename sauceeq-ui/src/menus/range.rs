@@ -229,19 +229,20 @@ pub(crate) fn spot_in(place: Place, last: Option<Rectangle>, open: bool, p: Poin
 }
 
 /// The spot a mouse `event` on `spot` acts on: a press on the closed button (`open` false) where
-/// `on_dot` says a band dot lies is not the button's but the dot's — [`Spot::Outside`], so it goes
-/// on to the display, which takes the dot first (`interaction::hit`); the dots are above the
-/// closed button. Every other event keeps `spot`: the wheel over the button steps the range
-/// whatever lies under it, and with the list open the button and the list are above the dots.
+/// `display_takes` says a band dot or the range handle's grab lies is not the button's but the
+/// display's — [`Spot::Outside`], so it goes on to the display, which takes the dot first
+/// (`interaction::hit`) and the handle over the button; both are above the closed button. Every
+/// other event keeps `spot`: the wheel over the button steps the range whatever lies under it,
+/// and with the list open the button and the list are above the dots.
 pub(crate) fn press_spot(
     event: &IcedEvent,
     spot: Spot,
     open: bool,
-    on_dot: impl FnOnce() -> bool,
+    display_takes: impl FnOnce() -> bool,
 ) -> Spot {
     let press = matches!(event, IcedEvent::Mouse(mouse::Event::ButtonPressed(_)));
     match spot {
-        Spot::Control if press && !open && on_dot() => Spot::Outside,
+        Spot::Control if press && !open && display_takes() => Spot::Outside,
         _ => spot,
     }
 }
@@ -345,6 +346,15 @@ pub(crate) fn hit(eq: &EqState, size: Size, regions: &'static Regions, p: Point)
 /// Whether a press at `p` in a `size` window on `regions` over `eq` lands on a dot ([`hit`]).
 fn on_dot(eq: &EqState, size: Size, regions: &'static Regions, p: Point) -> bool {
     matches!(hit(eq, size, regions, p), Target::Node(_))
+}
+
+/// Whether a press at `p` in a `size` window on `regions` over `eq` belongs to the display
+/// beneath the closed button: a dot ([`hit`]) or the range handle's grab (the handle wins
+/// over the button), by the Graph's own check ([`interaction::pointed`]).
+fn display_takes(eq: &EqState, size: Size, regions: &'static Regions, p: Point) -> bool {
+    let layout = GraphLayout::new(size, regions, eq.snapshot.display_range, eq.view);
+    let at = geometry::Point::new(f64::from(p.x), f64::from(p.y));
+    on_dot(eq, size, regions, p) || interaction::pointed(eq, &layout, at).is_some()
 }
 
 /// Where a press that closed a menu lands, for the [`Shield`].
@@ -702,7 +712,7 @@ impl Widget<Message, Theme, Renderer> for RangeLayer<'_> {
             spot_in(place, state.last, serial.is_some(), p)
         });
         let spot = press_spot(event, spot, serial.is_some(), || {
-            at.is_some_and(|p| on_dot(self.eq, size, self.model.regions, p))
+            at.is_some_and(|p| display_takes(self.eq, size, self.model.regions, p))
         });
         // The row under the pointer is highlighted (VERIFIED); off
         // the rows, or with the pointer gone, none is (INFERRED).

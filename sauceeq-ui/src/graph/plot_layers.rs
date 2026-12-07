@@ -113,7 +113,8 @@ impl MarkLayers {
         // As the band canvas's `scales`: only a change of mode returns `ALL`.
         let scales = scales_moved(&last, display) || cleared == Cleared::ALL;
         clear_named(&self.caches(&cleared, scales));
-        if super::moved_only(&last, display, &cleared) {
+        // The handle's pointed and dragged looks follow the pointer.
+        if super::moved_only(&last, display, &cleared) || last.dyn_pointer != display.dyn_pointer {
             self.dynamics.clear();
         }
         cleared
@@ -466,11 +467,9 @@ impl canvas::Program<Message> for Marks<'_> {
                         }
                     }
                 });
-                let (rest, k) = (
-                    draw::dynamics::HandleState::Rest,
-                    super::bypass_factor(bypassed),
-                );
-                draw::dynamics::marks(f, &layout, &display.bands, rest, k);
+                let k = super::bypass_factor(bypassed);
+                let state = piece_states(display.dyn_pointer);
+                draw::dynamics::marks(f, &layout, &display.bands, state, k);
             }),
             dots.draw(renderer, size, |f| {
                 draw::dots(f, &layout, &display.bands, marks, (bypassed, size_list));
@@ -499,15 +498,17 @@ impl canvas::Program<Message> for Edges<'_> {
         let display = &self.0.display;
         let layout = layout_of(&self.0, bounds);
         layers.sync(display);
-        // Pointed at while the draw cursor is on the button's press rectangle and on no dot (a
-        // dot there takes the press, `menus::range::press_spot`; no state of its own); while its
-        // list is open the list's layer draws it.
+        // Pointed at while the draw cursor is on the button's press rectangle, on no dot and off
+        // the range handle's grab (both take the press there, `menus::range::press_spot`; no
+        // state of its own); while its list is open the list's layer draws it.
         let button = layout.range_button();
         let pointed = cursor.position_in(bounds).is_some_and(|p| {
+            use crate::graph::interaction::{Target, dynamics, hit};
             let at = crate::graph::geometry::Point::new(f64::from(p.x), f64::from(p.y));
-            let slots = &display.bands.slots;
+            let bands = &display.bands;
             crate::graph::geometry::covers(button, at)
-                && !crate::graph::interaction::hit::any_dot_at(slots, &layout, at)
+                && !hit::any_dot_at(&bands.slots, &layout, at)
+                && dynamics::grab_in(bands, &layout, at, Target::Control).is_none()
         });
         let open = display.range_open;
         layers.sync_button((pointed, open));
@@ -551,6 +552,28 @@ impl canvas::Program<Message> for Readouts<'_> {
             }
         })]
     }
+}
+
+/// The handle's and the tabs' looks for the dynamic piece pointed at or held: dragged while a
+/// press holds it, pointed at while the pointer rests on it, else at rest.
+fn piece_states(
+    pointer: Option<super::interaction::dynamics::Pointer>,
+) -> draw::dynamics::PieceStates {
+    use super::interaction::dynamics::Grab;
+    use draw::dynamics::HandleState;
+    let mut states = draw::dynamics::PieceStates::default();
+    if let Some(p) = pointer {
+        let state = if p.held {
+            HandleState::Dragged
+        } else {
+            HandleState::Pointed
+        };
+        match p.grab {
+            Grab::Range(_) => states.handle = state,
+            Grab::Corner { low, .. } => states.tabs[usize::from(!low)] = state,
+        }
+    }
+    states
 }
 
 #[cfg(test)]

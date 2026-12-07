@@ -12,7 +12,8 @@
 //! dragged past the threshold, which creates a band and drags it ([`Mode::CurvePress`]);
 //! the right press that opens the band or background menu
 //! ([`Action::ContextMenu`]); the frequency scale's zoom, pan
-//! and reset ([`zoom`], [`Mode::ScaleDrag`], [`Action::SetView`]). Keys
+//! and reset ([`zoom`], [`Mode::ScaleDrag`], [`Action::SetView`]); the shown dynamic band's
+//! range handle and Free corner tabs ([`dynamics`], [`Mode::Dynamics`]). Keys
 //! arrive with their tasks; the enums stay open for them.
 
 #[cfg(test)]
@@ -21,6 +22,9 @@ pub mod clicks;
 pub mod constants;
 pub mod create;
 pub mod drag;
+pub mod dynamics;
+#[cfg(test)]
+mod dynamics_tests;
 pub mod gain_q;
 #[cfg(test)]
 mod gain_q_gesture_tests;
@@ -171,6 +175,9 @@ pub enum Mode {
     /// drag) until its release: every move steps the drag's start rule and sets the view of the
     /// travels it holds ([`zoom::on_move`]).
     ScaleDrag(zoom::ScaleDrag),
+    /// A left press on the shown dynamic band's range handle or a Free corner tab
+    /// ([`dynamics`]) until its release: a click, a reset or a drag of its one parameter.
+    Dynamics(dynamics::Gesture),
     /// The left button is still down, but its press ended when the pointer left the window
     /// ([`InputEvent::LeaveHeld`]): nothing until its release. No hover and no creation preview
     /// meanwhile, as while any press is held, also with the pointer on the panel, which lets the
@@ -290,6 +297,8 @@ pub struct Interaction {
     /// The selection in click order at the last left press: a double-click on a dot keeps the
     /// selection its first click narrowed ([`press`]).
     clicked_at_press: Vec<BandId>,
+    /// The dynamic piece the pointer rests on with no button held ([`dynamics::grab`]'s rule).
+    dyn_pointed: Option<dynamics::Grab>,
 }
 
 impl Interaction {
@@ -319,7 +328,9 @@ impl Interaction {
     /// [`Self::preview_at`], and without its readout unless [`Self::shows_readout`].
     fn hover_at(&self, eq: &EqState, layout: &Layout, pos: Point) -> Option<Hover> {
         let hover = hover::at(eq, layout, pos)?;
-        if self.preview_at(pos) {
+        // A press on a dynamic piece's grab creates nothing: no creation preview there.
+        let on_grab = pointed(eq, layout, pos).is_some();
+        if self.preview_at(pos) && !on_grab {
             return Some(hover);
         }
         if !self.shows_readout() {
@@ -349,6 +360,23 @@ impl Interaction {
     pub fn drawing_out(&self) -> Option<BandId> {
         match &self.mode {
             Mode::DragNode(d) if self.last_press_created == Some(d.anchor) => Some(d.anchor),
+            _ => None,
+        }
+    }
+
+    /// The dynamic piece pointed at or held: the handle's pointed and dragged looks and the
+    /// cursor ([`dynamics::Grab::cursor`]). A held press shows its piece; with another press
+    /// held, none.
+    #[must_use]
+    pub fn dyn_pointer(&self) -> Option<dynamics::Pointer> {
+        match &self.mode {
+            Mode::Dynamics(g) => Some(dynamics::Pointer {
+                grab: g.grab,
+                held: true,
+            }),
+            Mode::Idle => self
+                .dyn_pointed
+                .map(|grab| dynamics::Pointer { grab, held: false }),
             _ => None,
         }
     }
@@ -411,6 +439,7 @@ pub fn handle(
             if m.preview_at(pos) {
                 m.created_at = None;
             }
+            m.dyn_pointed = pointed(eq, layout, pos);
             set_hover(eq, m.hover_at(eq, layout, pos))
                 .into_iter()
                 .collect()
@@ -458,6 +487,7 @@ pub fn handle(
             // (h7a: ×2.00000 for 100 one-pixel steps), until the rule decides; a pan counts from
             // the move that decided it. No hover change, as in any held drag off the dots.
             Mode::ScaleDrag(d) => zoom::on_move(d, eq, pos),
+            Mode::Dynamics(g) => dynamics::on_move(g, eq, layout, pos, mods),
             // Past the threshold (per axis) a
             // background press is a lasso (or nothing).
             Mode::BackgroundPress { origin, mods, .. } if drag::past_threshold(*origin, pos) => {
@@ -514,6 +544,7 @@ pub fn handle(
                     ..
                 } if !mods.alt && click(origin) => select::on_click(eq, band, mods),
                 Mode::DragNode(_) => vec![end_drag(m)],
+                Mode::Dynamics(g) => dynamics::on_release(g, eq, pos),
                 // A background click acts on its release
                 // (measured: the selection, ring and panel stay while the
                 // press is held, gone after release), and creates at the release point.
@@ -575,6 +606,7 @@ pub fn handle(
                     Action::SetBand(..) | Action::CreateBand { .. } | Action::ClearSelection
                 )
             };
+            m.dyn_pointed = pointed(eq, layout, pos);
             if actions.iter().any(refresh) {
                 actions.push(refresh_hover(m, layout, pos));
             } else {
@@ -607,7 +639,7 @@ pub fn handle(
                 wheel::on_drag(d, begun, layout, turn)
             }
             // The scale drag ignores the wheel and goes on.
-            Mode::Lasso(_) | Mode::ScaleDrag(_) => Vec::new(),
+            Mode::Lasso(_) | Mode::ScaleDrag(_) | Mode::Dynamics(_) => Vec::new(),
             _ if !on_window(layout, pos) => Vec::new(),
             // INFERRED: the wheel on the frequency scale does nothing (still
             // unmeasured); a dot over the strip keeps it, as it keeps a press (`hit::hit`).
@@ -642,7 +674,7 @@ pub fn handle(
         // release anywhere, a `Leave`, the next left press, Undo / Redo. A release lost outside
         // leaves the view following the bare pointer until the next press (as a dot drag;
         // as measured).
-        InputEvent::LeaveHeld if matches!(m.mode, Mode::DragNode(_) | Mode::ScaleDrag(_)) => {
+        InputEvent::LeaveHeld if held_outside(&m.mode) => {
             m.others_down = 0;
             m.created_at = None;
             Vec::new()
@@ -657,6 +689,7 @@ pub fn handle(
         InputEvent::Leave | InputEvent::LeaveHeld => {
             m.others_down = 0;
             m.created_at = None;
+            m.dyn_pointed = None;
             let mut actions = end_lost(m);
             if event == InputEvent::LeaveHeld {
                 m.mode = Mode::Ended;
@@ -674,8 +707,25 @@ pub fn end_lost(m: &mut Interaction) -> Vec<Action> {
     match std::mem::take(&mut m.mode) {
         Mode::DragNode(_) => vec![end_drag(m)],
         Mode::Lasso(_) => lasso::end(),
+        Mode::Dynamics(g) => dynamics::end(g),
         _ => Vec::new(),
     }
+}
+
+/// Whether the held left press in `mode` goes on while the pointer is outside the window: a dot
+/// drag, a scale drag, and a dynamic piece's drag (past its threshold).
+fn held_outside(mode: &Mode) -> bool {
+    match mode {
+        Mode::DragNode(_) | Mode::ScaleDrag(_) => true,
+        Mode::Dynamics(g) => g.dragging(),
+        _ => false,
+    }
+}
+
+/// The dynamic piece a press at `pos` would take ([`dynamics::grab`] on the press's target): the
+/// Graph's own check, which the range menu's layer and the range button's hint ask too.
+pub(crate) fn pointed(eq: &EqState, layout: &Layout, pos: Point) -> Option<dynamics::Grab> {
+    dynamics::grab(eq, layout, pos, hit::press_target(eq, layout, pos, 1))
 }
 
 /// The `EndGesture` of the dot drag that has left the machine: every parameter its gesture began
@@ -801,6 +851,13 @@ fn press(
     let double = clicks >= 2;
     if let Some(band) = first_created.filter(|_| double) {
         return second_press(m, eq, layout, (pos, t_ms), mods, band, target);
+    }
+    // The shown dynamic band's handle or a corner tab over the summed curve, an area or the
+    // background takes the press ([`dynamics`]); its click acts on `target`.
+    if let Some(grab) = dynamics::grab(eq, layout, pos, target) {
+        let (g, actions) = dynamics::press(eq, grab, pos, (target, mods, clicks));
+        m.mode = Mode::Dynamics(g);
+        return actions;
     }
     // The second press of a double-click on a dot opens the band's frequency field on its box,
     // the whole value selected; that press then drags nothing, and its release selects
@@ -1080,6 +1137,7 @@ pub fn apply(actions: &[Action], eq: &mut EqState, backend: &dyn ParamBackend) {
                 readout,
             } => {
                 let hover = hover::at(eq, &layout, pos);
+                let preview = preview && pointed(eq, &layout, pos).is_none();
                 eq.hover = match (preview, readout) {
                     (true, _) => hover,
                     (false, true) => hover.and_then(Hover::without_preview),

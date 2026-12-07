@@ -103,6 +103,10 @@ pub struct Display {
     /// Part of the backdrop's spectrum key ([`BackdropLayers::sync`]): a change redraws the
     /// spectrum's layers, read by no [`Cleared`] condition of the other canvases.
     pub analyzer_style: draw::analyzer::AnalyzerStyle,
+    /// The dynamic piece pointed at or held (the app's machine: `Interaction::dyn_pointer`): the
+    /// plot's cursor ([`Graph`]'s `mouse_interaction`) and the range handle's pointed and dragged
+    /// looks (the marks canvas).
+    pub dyn_pointer: Option<interaction::dynamics::Pointer>,
 }
 
 impl Default for Display {
@@ -123,6 +127,7 @@ impl Default for Display {
             param_box: true,
             size_list: false,
             analyzer_style: draw::analyzer::AnalyzerStyle::TwoTone,
+            dyn_pointer: None,
         }
     }
 }
@@ -981,6 +986,28 @@ impl canvas::Program<Message> for Graph<'_> {
             ])
             .collect()
     }
+
+    /// The dynamic piece's cursor while it is pointed at or held (held: wherever the pointer
+    /// is): vertical resize for the range handle, horizontal resize for a corner tab; else
+    /// none, so the layers above decide.
+    fn mouse_interaction(
+        &self,
+        state: &DisplayState,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        use interaction::dynamics::Cursor;
+        let Some(p) = self.display.dyn_pointer else {
+            return mouse::Interaction::default();
+        };
+        if !(p.held || state.held != 0 || cursor.is_over(bounds)) {
+            return mouse::Interaction::default();
+        }
+        match p.grab.cursor() {
+            Cursor::ResizeVertical => mouse::Interaction::ResizingVertically,
+            Cursor::ResizeHorizontal => mouse::Interaction::ResizingHorizontally,
+        }
+    }
 }
 
 /// The creation preview of `display` on `layout` ([`interaction::hover::look_on`] with its bypass
@@ -1066,7 +1093,8 @@ impl canvas::Program<Message> for Backdrop<'_> {
 /// canvas's text after all of its geometry, and a `Stack` draws each child after the first in a
 /// layer of its own, so a layer that must lie over another's text is in a later canvas. The band
 /// canvas keeps every event: the three above it override neither `Program::update` nor
-/// `Program::mouse_interaction`, so the `Stack` never levitates the cursor for it.
+/// `Program::mouse_interaction`, so the `Stack` never levitates the cursor for it; its own
+/// `mouse_interaction` is the dynamic pieces' cursor ([`Display::dyn_pointer`]).
 #[must_use]
 pub fn element(graph: Graph<'_>) -> Element<'_, Message> {
     plot(graph, false, 1.0)
@@ -1291,6 +1319,17 @@ impl Widget<Message, Theme, Renderer> for Plot<'_> {
     }
 }
 
+/// The bands of `state` as the display draws them and places the dynamic pieces (the range
+/// handle, its pins, the tabs): one input for the drawing ([`display_of`]) and the press areas
+/// (`interaction::dynamics`), so the two cannot drift.
+#[must_use]
+pub(crate) fn placed_bands(state: &EqState) -> draw::Bands {
+    draw::Bands {
+        panel: crate::panel::Model::of(state).map(draw::PanelPlace),
+        ..draw::Bands::new(&state.snapshot, &state.selection)
+    }
+}
+
 /// The [`Display`] [`view`] draws for `state`: its drawn range, frequency view, bands, selection,
 /// hover, lasso, and whether the plug-in is bypassed (the snapshot's `output.bypass`, which a Bypass click and
 /// a host change both set: shown on the next frame). With the Help menu's previews off
@@ -1310,10 +1349,7 @@ pub fn display_of(state: &EqState) -> Display {
         range: state.drawn_range(),
         view: state.view,
         analyzer_range: state.snapshot.analyzer.range,
-        bands: draw::Bands {
-            panel: crate::panel::Model::of(state).map(draw::PanelPlace),
-            ..draw::Bands::new(&state.snapshot, &state.selection)
-        },
+        bands: placed_bands(state),
         hover,
         lasso: state.lasso,
         bypassed: state.snapshot.output.bypass,
@@ -1332,6 +1368,8 @@ pub fn display_of(state: &EqState) -> Display {
         size_list: false,
         // The app's, not the state's: [`view_held`] sets it.
         analyzer_style: draw::analyzer::AnalyzerStyle::TwoTone,
+        // The app's machine, not the state's: [`view_held`] sets it.
+        dyn_pointer: None,
     }
 }
 
@@ -1354,6 +1392,7 @@ pub fn view<'a>(
             false,
             draw::analyzer::AnalyzerStyle::TwoTone,
             [None; sauceeq_dsp::band::MAX_BANDS],
+            None,
         ),
     )
 }
@@ -1380,10 +1419,11 @@ pub fn view_held<'a>(
         bool,
         Option<sauceeq_dsp::band::BandId>,
     ),
-    (size_list, analyzer_style, live): (
+    (size_list, analyzer_style, live, dyn_pointer): (
         bool,
         draw::analyzer::AnalyzerStyle,
         [Option<crate::backend::DynamicsLive>; sauceeq_dsp::band::MAX_BANDS],
+        Option<interaction::dynamics::Pointer>,
     ),
 ) -> Element<'a, Message> {
     let base = display_of(state);
@@ -1395,6 +1435,7 @@ pub fn view_held<'a>(
         drawn_out,
         size_list,
         analyzer_style,
+        dyn_pointer,
         ..base
     };
     let graph = Graph {

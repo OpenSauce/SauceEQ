@@ -416,3 +416,6 @@ fn dyn_frame_cost_with_24_moving_bands() {
         moving.0, moving.1
     );
 }
+
+/// The range handle's and the corner tabs' gestures.
+mod gestures;
