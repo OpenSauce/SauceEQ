@@ -8,13 +8,12 @@
 //! issue's / spec's tables.
 
 use sauceeq_dsp::band::{Dynamics, Shape};
-use sauceeq_dsp::dynamics::auto::{AutoThreshold, effective_threshold_db};
-use sauceeq_dsp::dynamics::detector::{Detector, DetectorFilter};
-use sauceeq_dsp::dynamics::law::gain_db;
-use sauceeq_dsp::dynamics::time::smoother_times;
-use sauceeq_dsp::dynamics::{GainSmoother, SmootherTimes, knee_widening_q};
+use sauceeq_dsp::dynamics::time::{
+    StepTrace, attack_t90_ms, first_crossing_ms, release_t50_t90_ms, smoother_times, step_run,
+    t90_ms,
+};
+use sauceeq_dsp::dynamics::{GainSmoother, SmootherTimes};
 use sauceeq_dsp::process::CHUNK;
-use std::f64::consts::PI;
 
 const FREQS: [f64; 6] = [30.0, 100.0, 300.0, 1_000.0, 3_000.0, 20_000.0];
 const SETTINGS: [f64; 5] = [0.0, 25.0, 50.0, 75.0, 100.0];
@@ -66,63 +65,22 @@ impl Band {
     }
 }
 
-/// What a run records at every chunk end.
-struct Trace {
-    g: Vec<f64>,
-    level: Vec<f64>,
-    threshold: Vec<f64>,
-}
+/// What a run records at every chunk end (the library's step harness).
+type Trace = StepTrace;
 
 /// Runs `segments` of `(sine peak dBFS, chunks)` through the band's detector, Auto estimator,
-/// law and smoother, chunk by chunk (`times` overrides the band's times when given).
+/// law and smoother, chunk by chunk (`times` overrides the band's times when given): the
+/// library's [`step_run`], which the editor's t90 reads too.
 fn run(band: &Band, segments: &[(f64, usize)], times: Option<SmootherTimes>) -> Trace {
-    let mut det = Detector::new();
-    let filter = DetectorFilter::for_band(band.shape, band.freq, band.q, band.d.free);
-    det.configure(filter.expect("a dynamic shape"), band.fs);
-    let mut auto = AutoThreshold::new();
-    let mut smoother = GainSmoother::new();
-    let times = times.unwrap_or_else(|| band.times());
-    let widen = knee_widening_q(band.shape, band.q, band.d.free.is_some());
-    let dt = CHUNK as f64 / band.fs;
-    let mut trace = Trace {
-        g: Vec::new(),
-        level: Vec::new(),
-        threshold: Vec::new(),
-    };
-    let mut n = 0usize;
-    let mut buf = [0.0f32; CHUNK];
-    for &(db, chunks) in segments {
-        let amp = 10f64.powf(db / 20.0);
-        for _ in 0..chunks {
-            for x in buf.iter_mut() {
-                *x = (amp * (2.0 * PI * band.freq * n as f64 / band.fs).sin()) as f32;
-                n += 1;
-            }
-            det.process(&[&buf[..]], 0..CHUNK);
-            assert!(det.flush());
-            let level = det.level_db();
-            auto.step(level, band.d.range_db, dt);
-            let threshold = effective_threshold_db(&band.d, &auto);
-            let target = gain_db(level, threshold, band.d.range_db, 1.0, widen);
-            trace.g.push(smoother.step(target, times, dt));
-            trace.level.push(level);
-            trace.threshold.push(threshold);
-        }
-    }
-    trace
+    let at = (band.shape, band.freq, band.q);
+    step_run(&band.d, at, band.fs, segments, times).expect("a dynamic shape")
 }
 
-/// Time in ms from the step at chunk `step` (the first chunk of the new level) to the first
-/// chunk end where `g` crosses `level` (`down`: g ≤ level, else g ≥ level), interpolated
-/// between chunk ends; `None` if it never does.
+/// Time in ms from the step at chunk `step` to the first chunk end where `g` crosses `level`
+/// (`down`: g <= level, else g >= level), interpolated between chunk ends; `None` if it never
+/// does: the library's [`first_crossing_ms`].
 fn cross(g: &[f64], step: usize, fs: f64, level: f64, down: bool) -> Option<f64> {
-    let chunk_ms = 1000.0 * CHUNK as f64 / fs;
-    let past = |v: f64| if down { v <= level } else { v >= level };
-    (step..g.len()).find(|&k| past(g[k])).map(|k| {
-        let (a, b) = (g[k - 1], g[k]);
-        let frac = if b == a { 1.0 } else { (level - a) / (b - a) };
-        chunk_ms * ((k - step) as f64 + frac)
-    })
+    first_crossing_ms(g, step, fs, level, down)
 }
 
 /// Attack t90 (ms) of `band`: −50 → −28 after 0.5 s, held `hold_s`.
@@ -158,7 +116,14 @@ fn attack_t90_matches_the_table_through_the_detector() {
         let mut row = format!("attack {a:>3} %:");
         for (j, &f) in FREQS.iter().enumerate() {
             let target = ATTACK_T90_MS[i][j];
-            let t90 = attack_t90(&Band::bell(f, 1.0, a, 50.0), None, 1.0);
+            let band = Band::bell(f, 1.0, a, 50.0);
+            let t90 = attack_t90(&band, None, 1.0);
+            let shared = attack_t90_ms(&band.d, band.shape, f, 1.0).expect("a Bell");
+            assert_eq!(
+                shared.to_bits(),
+                t90.to_bits(),
+                "the editor's t90 is this one"
+            );
             row += &format!(" {f:>5} Hz {t90:7.2} ({target:5.1})");
             let tol = (0.1 * target).max(0.4);
             if !target.is_nan() && (t90 - target).abs() > tol {
@@ -199,10 +164,89 @@ fn release_is_two_stage_with_the_pinned_times() {
         (50.0, 228.0, 619.0),
         (100.0, 625.0, 1633.0),
     ] {
-        let (m50, m90) = release_t50_t90(&Band::bell(20_000.0, 1.0, 50.0, r));
+        let band = Band::bell(20_000.0, 1.0, 50.0, r);
+        let (m50, m90) = release_t50_t90(&band);
+        let shared = release_t50_t90_ms(&band.d, band.shape, band.freq, band.q).expect("a Bell");
+        assert_eq!(shared, (m50, m90), "the editor's release is this one");
         println!("release {r:>3} %: t50 {m50:.2} ({t50}), t90 {m90:.2} ({t90})");
         within(m50, t50, 2.0, &format!("release {r} % t50"));
         within(m90, t90, 2.0, &format!("release {r} % t90"));
+    }
+}
+
+/// The editor's tooltip reads t90 of a 1 kHz Bell, Q 1: attack 0 / 50 / 100 % 2.8 / 7.9 / 89.8
+/// ms, 50 % at 100 Hz 18.2 ms (the attack table's targets), release 0 / 50 / 100 % 266 / 619 /
+/// 1633 ms; none for a shape that cannot be dynamic.
+#[test]
+fn the_editor_t90_is_the_pinned_step() {
+    for (a, f, attack) in [
+        (0.0, 1_000.0, 2.8),
+        (50.0, 1_000.0, 7.9),
+        (100.0, 1_000.0, 89.8),
+        (50.0, 100.0, 18.2),
+    ] {
+        let d = Band::bell(f, 1.0, a, 50.0).d;
+        let t = attack_of(&d, f);
+        println!("attack {a} % {f} Hz: t90 {t:.3}");
+        within(
+            t,
+            attack,
+            (0.1 * attack).max(0.4),
+            &format!("attack {a} % {f} Hz"),
+        );
+    }
+    for (r, release) in [(0.0, 266.0), (50.0, 619.0), (100.0, 1633.0)] {
+        let d = Band::bell(20_000.0, 1.0, 50.0, r).d;
+        let t = release_of(&d, 20_000.0);
+        let at_1k = release_of(&d, 1_000.0);
+        println!("release {r} %: t90 {t:.3} at 20 kHz, {at_1k:.3} at 1 kHz");
+        within(t, release, 2.0, &format!("release {r} %"));
+        if r == 50.0 {
+            // The editor's figure at 1 kHz, 50 %.
+            within(at_1k, 622.0, 2.0, "release 50 % at 1 kHz");
+        }
+    }
+    let d = Band::bell(1_000.0, 1.0, 50.0, 50.0).d;
+    assert_eq!(t90_ms(&d, Shape::LowCut, 1_000.0, 1.0), None);
+}
+
+/// The editor's attack t90 of a Bell at `f`, Q 1, with `d`.
+fn attack_of(d: &Dynamics, f: f64) -> f64 {
+    let (attack, _) = t90_ms(d, Shape::Bell, f, 1.0).expect("a Bell");
+    attack.expect("the attack reaches 90 %")
+}
+
+/// The editor's release t90 of a Bell at `f`, Q 1, with `d`.
+fn release_of(d: &Dynamics, f: f64) -> f64 {
+    let (_, release) = t90_ms(d, Shape::Bell, f, 1.0).expect("a Bell");
+    release.expect("the release reaches 90 %")
+}
+
+#[test]
+fn a_free_detector_hears_the_step_between_its_corners() {
+    // The step plays at the corners' geometric middle, where the detector listens.
+    let free = |low: f64, high: f64| Dynamics {
+        free: Some((low, high)),
+        ..Band::bell(1_000.0, 1.0, 50.0, 50.0).d
+    };
+    // 100 – 10 k: the middle is the band's own 1 kHz (7.76 / 638 ms measured at review).
+    let d = free(100.0, 10_000.0);
+    let (a, r) = (attack_of(&d, 1_000.0), release_of(&d, 1_000.0));
+    println!("free 100 - 10k: attack {a:.3}, release {r:.3}");
+    within(a, 7.76, 0.1, "free 100 - 10k attack");
+    within(r, 638.0, 2.0, "free 100 - 10k release");
+    // 2 k – 20 k: the band's 1 kHz lies below the corners; the step plays at 6.32 kHz.
+    let d = free(2_000.0, 20_000.0);
+    let (a, r) = (attack_of(&d, 1_000.0), release_of(&d, 1_000.0));
+    println!("free 2k - 20k: attack {a:.3}, release {r:.3}");
+    // Measured at this change (it read `inf` before: the 1 kHz step never got through).
+    within(a, 4.84, 0.1, "free 2k - 20k attack");
+    within(r, 619.0, 2.0, "free 2k - 20k release");
+    // Crossed corners pass too little for 90 % of the move: no time at all.
+    for (low, high) in [(5_000.0, 2_000.0), (2_400.0, 900.0)] {
+        let t = t90_ms(&free(low, high), Shape::Bell, 1_000.0, 1.0);
+        println!("crossed {low} / {high}: {t:?}");
+        assert_eq!(t, Some((None, None)), "crossed {low} / {high}");
     }
 }
 

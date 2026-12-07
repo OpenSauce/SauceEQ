@@ -5,6 +5,7 @@
 //! wells, their gestures and the live line are drawn and handled by their own modules
 //! ([`wells`]).
 
+pub mod live;
 pub mod wells;
 
 use iced::Point;
@@ -235,5 +236,7 @@ pub fn detector(eq: &EqState, free: bool) -> Vec<Action> {
     })
 }
 
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod tests;

@@ -79,6 +79,8 @@ pub struct Panel {
     fade: f32,
     /// The block widened or narrowed a moment ago ([`Panel::settling`]).
     settling: bool,
+    /// The shown band's live dynamics values ([`Panel::live`]).
+    live: dynamics::live::Live,
 }
 
 impl Panel {
@@ -94,7 +96,15 @@ impl Panel {
             regions,
             fade: 1.0,
             settling: false,
+            live: dynamics::live::Live::default(),
         }
+    }
+
+    /// The panel with the shown band's live dynamics values: the section's bars and live line.
+    #[must_use]
+    pub fn live(mut self, live: dynamics::live::Live) -> Self {
+        self.live = live;
+        self
     }
 
     /// The panel while its block settles after widening or narrowing under the pointer
@@ -858,6 +868,11 @@ pub(crate) struct State {
     wells_cache: canvas::Cache,
     welled: Cell<Option<WellFace>>,
     well_lit: Option<(wells::Well, Tint)>,
+    /// The section's bars (every frame) and live line (on its clock): a cache each, and what
+    /// each drew.
+    bars_cache: canvas::Cache,
+    line_cache: canvas::Cache,
+    lived: dynamics::live::Faces,
 }
 
 /// What the value wells show besides geometry: the shown band's settings and dims, their
@@ -1235,6 +1250,25 @@ impl Widget<Message, Theme, Renderer> for Panel {
             }
             let drawn = state.wells_cache.draw(renderer, frame, |f| {
                 wells::draw(f, origin_at(a0, h, regions), &m, lit, tint(&m));
+            });
+            renderer.with_translation(shift, |r| r.draw_geometry(drawn));
+            // The bars every frame and the live line on its clock: a cache each.
+            let tones = (m.accent, tint(&m));
+            let (bars, line) = state.lived.changed(&m, self.live, tones);
+            if bars {
+                state.bars_cache.clear();
+            }
+            if line {
+                state.line_cache.clear();
+            }
+            let o = origin_at(a0, h, regions);
+            let drawn = state.bars_cache.draw(renderer, frame, |f| {
+                let roles = theme::palette().dyn_roles(tones.0, tones.1);
+                dynamics::live::draw_bars(f, o, &m, self.live.bars, &roles);
+            });
+            renderer.with_translation(shift, |r| r.draw_geometry(drawn));
+            let drawn = state.line_cache.draw(renderer, frame, |f| {
+                dynamics::live::draw_line(f, o, &m, self.live.numbers);
             });
             renderer.with_translation(shift, |r| r.draw_geometry(drawn));
         }

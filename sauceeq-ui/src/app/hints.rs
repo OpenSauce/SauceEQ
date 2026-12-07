@@ -30,7 +30,7 @@ use crate::hoverpanel::{Phase, Which};
 use crate::panel::{self, KnobId, PanelButton};
 use crate::param_display::input::Target as BoxTarget;
 use crate::param_display::layout::Field;
-use crate::regions::BoxLayer;
+use crate::regions::{BoxLayer, Regions};
 
 /// A control with a hint under the pointer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -290,11 +290,19 @@ impl SauceApp {
             );
             return Some((!dimmed).then(|| Target::of(hint, disc)));
         }
+        // The block at its shown width: 793 while the dynamics section is open.
+        if !panel::widget::body_takes(&m, window, self.regions, at) {
+            return None;
+        }
+        if let Some(found) = dyn_well_hint(&m, self.regions, o, at) {
+            return Some(found);
+        }
         let cells = self.regions.panel_cells;
-        let Some(button) = panel::buttons::hit_in(cells, at, o.x, o.y) else {
-            return panel::widget::block_takes(o, at, None).then_some(None);
+        let Some(button) = panel::widget::cell_at(&m, self.regions, at, o) else {
+            return Some(None);
         };
         let link_dimmed = m.dims.gear || m.dims.bypassed;
+        let dyn_dimmed = panel::dynamics::inactive(&m);
         let hint = match button {
             PanelButton::Bypass => Some(Hint::W123),
             PanelButton::Shape => Some(Hint::W124),
@@ -304,17 +312,22 @@ impl SauceApp {
             PanelButton::Next => Some(Hint::W131),
             PanelButton::Delete => Some(Hint::W132),
             PanelButton::Number | PanelButton::Stereo | PanelButton::Scissors => None,
-            // The dynamics section's words come with its hints.
-            PanelButton::Dynamic
-            | PanelButton::Auto
-            | PanelButton::DetectorBand
-            | PanelButton::DetectorFree => None,
+            PanelButton::Dynamic => (!dyn_dimmed).then_some(Hint::W172),
+            PanelButton::Auto => (!dyn_dimmed).then_some(Hint::W176),
+            PanelButton::DetectorBand | PanelButton::DetectorFree => {
+                (!dyn_dimmed).then_some(Hint::W184)
+            }
         };
-        let cell = cells.iter().find(|(b, _)| *b == button);
-        Some(
-            hint.zip(cell)
-                .map(|(h, (_, c))| Target::of(h, c.rect(o.x, o.y))),
-        )
+        let section = &panel::dynamics::CELLS;
+        let cell = cells.iter().chain(section).find(|(b, _)| *b == button);
+        let rect = |c: &panel::buttons::Cells| match button {
+            // The detector's two cells are one control: its whole well.
+            PanelButton::DetectorBand | PanelButton::DetectorFree => {
+                part_rect(panel::dynamics::Part::Detector, o)
+            }
+            _ => c.rect(o.x, o.y),
+        };
+        Some(hint.zip(cell).map(|(h, (_, c))| Target::of(h, rect(c))))
     }
 
     /// A bar item or the resize grip; none on a dim item.
@@ -368,6 +381,48 @@ impl SauceApp {
             }
             _ => None,
         }
+    }
+}
+
+/// The window rectangle of the dynamics section's `part` for the block at origin `o`.
+fn part_rect(part: panel::dynamics::Part, o: Point) -> Rectangle {
+    let [x, y, w, h] = part.rect();
+    Rectangle::new(Point::new(o.x + x, o.y + y), Size::new(w, h))
+}
+
+/// A value well of `m`'s open dynamics section under `at` (the block at origin `o`) that takes
+/// input — a dimmed one has no hint — with its words: the corners their crossed words while
+/// low ≥ high.
+fn dyn_well_hint(m: &panel::Model, regions: &Regions, o: Point, at: Point) -> Found {
+    use panel::dynamics::wells::{Well, crossed};
+    if !panel::dynamics::open_on(m, regions) {
+        return None;
+    }
+    let well = Well::under(Point::new(at.x - o.x, at.y - o.y), m)?;
+    let crossed = crossed(&m.dynamics);
+    let hint = match well {
+        Well::Range => Hint::W174,
+        Well::Threshold => Hint::W178,
+        Well::Attack => Hint::W180,
+        Well::Release => Hint::W182,
+        Well::Low if crossed => Hint::W189Low,
+        Well::High if crossed => Hint::W189High,
+        Well::Low => Hint::W185,
+        Well::High => Hint::W186,
+    };
+    Some(Some(Target::of(hint, part_rect(well.part(), o))))
+}
+
+/// The value well a section hint names (the value tooltip's labelled wells).
+#[must_use]
+pub fn labelled_well(hint: Hint) -> Option<panel::dynamics::wells::Well> {
+    use panel::dynamics::wells::Well;
+    match hint {
+        Hint::W174 => Some(Well::Range),
+        Hint::W178 => Some(Well::Threshold),
+        Hint::W180 => Some(Well::Attack),
+        Hint::W182 => Some(Well::Release),
+        _ => None,
     }
 }
 

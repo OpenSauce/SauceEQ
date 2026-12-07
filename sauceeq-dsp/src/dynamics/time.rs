@@ -8,9 +8,20 @@
 //!   Q and shape, log-linear in the setting between its nodes.
 //!
 //! In Auto both settings read [`AUTO_TIME_PCT`].
+//!
+//! [`t90_ms`] gives the times the editor shows: the step the tables are pinned on, run through
+//! the band's own detector, law and smoother ([`step_run`]).
 
-use super::{SmootherTimes, TIME_DEFAULT_PCT, TIME_MAX_PCT, TIME_MIN_PCT, knee_widening_q};
+use std::f64::consts::PI;
+
+use super::auto::{AutoThreshold, effective_threshold_db};
+use super::detector::{Detector, DetectorFilter};
+use super::law::gain_db;
+use super::{
+    GainSmoother, SmootherTimes, TIME_DEFAULT_PCT, TIME_MAX_PCT, TIME_MIN_PCT, knee_widening_q,
+};
 use crate::band::{Dynamics, Shape};
+use crate::process::CHUNK;
 
 /// The attack and release setting a band in Auto runs at, in percent (both controls ignored).
 pub const AUTO_TIME_PCT: f64 = 50.0;
@@ -224,6 +235,173 @@ pub fn smoother_times(d: &Dynamics, shape: Shape, freq_hz: f64, q: f64) -> Smoot
         release_fast_s: 1e-3 * fast.exp(),
     }
 }
+
+// ---- t90: the step the times are pinned on ----------------------------------------------------
+
+/// The step's rate, Hz.
+pub const STEP_FS: f64 = 48_000.0;
+/// The step's two sine peaks, dBFS: the band rests at the first, then the second, on a chunk
+/// boundary.
+pub const STEP_DBFS: (f64, f64) = (-50.0, -28.0);
+/// The step's band: a −12 dB move ([`Dynamics::range_db`]) over a manual threshold of −42 dBFS.
+pub const STEP_RANGE_DB: f64 = -12.0;
+/// See [`STEP_RANGE_DB`].
+pub const STEP_THRESHOLD_DBFS: f64 = -42.0;
+/// How long the band rests at each level before the next, s.
+pub const STEP_SETTLE_S: f64 = 0.5;
+/// How long the attack and the release are followed, s.
+pub const STEP_FOLLOW_S: (f64, f64) = (1.0, 2.5);
+const _: () = assert!(STEP_FS == 48_000.0 && STEP_DBFS.0 == -50.0 && STEP_DBFS.1 == -28.0);
+const _: () = assert!(STEP_RANGE_DB == -12.0 && STEP_THRESHOLD_DBFS == -42.0);
+const _: () = assert!(STEP_SETTLE_S == 0.5 && STEP_FOLLOW_S.0 == 1.0 && STEP_FOLLOW_S.1 == 2.5);
+
+/// What [`step_run`] records at every chunk end: the smoothed gain (dB), the detector's level
+/// (dBFS) and the threshold in use (dBFS).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepTrace {
+    /// The smoother's output.
+    pub g: Vec<f64>,
+    /// The detector's level.
+    pub level: Vec<f64>,
+    /// The threshold in use.
+    pub threshold: Vec<f64>,
+}
+
+/// Where `filter` listens: a free detector at its corners' geometric middle √(low · high), any
+/// other at the band's `freq_hz`.
+fn listen_hz(filter: DetectorFilter, freq_hz: f64) -> f64 {
+    match filter {
+        DetectorFilter::Free { low_hz, high_hz } => (low_hz * high_hz).sqrt(),
+        _ => freq_hz,
+    }
+}
+
+/// Runs `segments` of `(sine peak dBFS, chunks)` — a sine where the detector listens
+/// ([`listen_hz`]: the band's `freq_hz`, or the free corners' middle), its phase continuous —
+/// through a dynamic band's detector, Auto estimator, law and smoother at `fs`, chunk by chunk
+/// (`times` overrides [`smoother_times`] when given). `None` for a shape that cannot be dynamic.
+/// It allocates: for the editor and the tests, never the audio thread.
+pub fn step_run(
+    d: &Dynamics,
+    (shape, freq_hz, q): (Shape, f64, f64),
+    fs: f64,
+    segments: &[(f64, usize)],
+    times: Option<SmootherTimes>,
+) -> Option<StepTrace> {
+    let filter = DetectorFilter::for_band(shape, freq_hz, q, d.free)?;
+    let tone_hz = listen_hz(filter, freq_hz);
+    let mut det = Detector::new();
+    det.configure(filter, fs);
+    let mut auto = AutoThreshold::new();
+    let mut smoother = GainSmoother::new();
+    let times = times.unwrap_or_else(|| smoother_times(d, shape, freq_hz, q));
+    let widen = knee_widening_q(shape, q, d.free.is_some());
+    let dt = CHUNK as f64 / fs;
+    let mut trace = StepTrace::default();
+    let mut n = 0usize;
+    let mut buf = [0.0f32; CHUNK];
+    for &(db, chunks) in segments {
+        let amp = 10f64.powf(db / 20.0);
+        for _ in 0..chunks {
+            for x in &mut buf {
+                *x = (amp * (2.0 * PI * tone_hz * n as f64 / fs).sin()) as f32;
+                n += 1;
+            }
+            det.process(&[&buf[..]], 0..CHUNK);
+            if !det.flush() {
+                det.reset();
+            }
+            let level = det.level_db();
+            auto.step(level, d.range_db, dt);
+            let threshold = effective_threshold_db(d, &auto);
+            let target = gain_db(level, threshold, d.range_db, 1.0, widen);
+            trace.g.push(smoother.step(target, times, dt));
+            trace.level.push(level);
+            trace.threshold.push(threshold);
+        }
+    }
+    Some(trace)
+}
+
+/// Time in ms from the step at chunk `step` (the first chunk of the new level) to the first
+/// chunk end where `g` crosses `level` (`down`: g ≤ level, else g ≥ level), interpolated
+/// between chunk ends at `fs`; `None` if it never does.
+pub fn first_crossing_ms(g: &[f64], step: usize, fs: f64, level: f64, down: bool) -> Option<f64> {
+    let chunk_ms = 1000.0 * CHUNK as f64 / fs;
+    let past = |v: f64| if down { v <= level } else { v >= level };
+    let k = (step.max(1)..g.len()).find(|&k| g.get(k).is_some_and(|&v| past(v)))?;
+    let (a, b) = (*g.get(k - 1)?, *g.get(k)?);
+    let frac = if b == a { 1.0 } else { (level - a) / (b - a) };
+    Some(chunk_ms * ((k - step) as f64 + frac))
+}
+
+/// Chunks in `secs` at [`STEP_FS`].
+fn step_chunks(secs: f64) -> usize {
+    (secs * STEP_FS / CHUNK as f64).ceil() as usize
+}
+
+/// The step's band: `d`'s attack, release and detector over [`STEP_RANGE_DB`] and
+/// [`STEP_THRESHOLD_DBFS`], Auto off.
+fn step_band(d: &Dynamics) -> Dynamics {
+    Dynamics {
+        range_db: STEP_RANGE_DB,
+        threshold_db: STEP_THRESHOLD_DBFS,
+        auto: false,
+        ..*d
+    }
+}
+
+/// The attack's t90 in ms: from the step up ([`STEP_DBFS`]) to 90 % of the −12 dB move, for a
+/// band of `shape` at `freq_hz` / `q` with `d`'s settings (its range, threshold and Auto set
+/// aside); infinite if it never gets there. `None` for a shape that cannot be dynamic.
+pub fn attack_t90_ms(d: &Dynamics, shape: Shape, freq_hz: f64, q: f64) -> Option<f64> {
+    let settle = step_chunks(STEP_SETTLE_S);
+    let segments = [
+        (STEP_DBFS.0, settle),
+        (STEP_DBFS.1, step_chunks(STEP_FOLLOW_S.0)),
+    ];
+    let trace = step_run(&step_band(d), (shape, freq_hz, q), STEP_FS, &segments, None)?;
+    let level = 0.9 * STEP_RANGE_DB;
+    Some(first_crossing_ms(&trace.g, settle, STEP_FS, level, true).unwrap_or(f64::INFINITY))
+}
+
+/// The release's t50 and t90 in ms: the attack settled at the step's top, then back down
+/// ([`STEP_DBFS`]): from there until the move is half and 90 % gone; infinite if it never
+/// gets there. `None` for a shape that cannot be dynamic.
+pub fn release_t50_t90_ms(d: &Dynamics, shape: Shape, freq_hz: f64, q: f64) -> Option<(f64, f64)> {
+    let settle = step_chunks(STEP_SETTLE_S);
+    let (low, high) = STEP_DBFS;
+    let segments = [
+        (low, settle),
+        (high, settle),
+        (low, step_chunks(STEP_FOLLOW_S.1)),
+    ];
+    let trace = step_run(&step_band(d), (shape, freq_hz, q), STEP_FS, &segments, None)?;
+    let at = |divisor: f64| {
+        let level = STEP_RANGE_DB / divisor;
+        first_crossing_ms(&trace.g, 2 * settle, STEP_FS, level, false).unwrap_or(f64::INFINITY)
+    };
+    // Half the move left, then a tenth.
+    Some((at(2.0), at(10.0)))
+}
+
+/// t90 in ms of a −12 dB move, attack then release, as the code computes it for a band of
+/// `shape` at `freq_hz` / `q` with `d`'s attack, release and detector ([`attack_t90_ms`],
+/// [`release_t50_t90_ms`]). A time is `None` when its move never reaches 90 %; the release is
+/// also `None` when the attack never does (it would start from a partial move). `None` for a
+/// shape that cannot be dynamic. Runs about 5 s of audio: call it once per change of its
+/// inputs, never on the audio thread.
+pub fn t90_ms(d: &Dynamics, shape: Shape, freq_hz: f64, q: f64) -> Option<T90> {
+    let reached = |ms: f64| ms.is_finite().then_some(ms);
+    let Some(attack) = reached(attack_t90_ms(d, shape, freq_hz, q)?) else {
+        return Some((None, None));
+    };
+    let (_, release) = release_t50_t90_ms(d, shape, freq_hz, q)?;
+    Some((Some(attack), reached(release)))
+}
+
+/// The attack's and the release's t90 in ms, each `None` when it is never reached.
+pub type T90 = (Option<f64>, Option<f64>);
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)] // a test may panic

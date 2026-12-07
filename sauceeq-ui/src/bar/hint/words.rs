@@ -55,6 +55,19 @@ pub enum Hint {
     W168,
     W169,
     W170,
+    W172,
+    W174,
+    W176,
+    W178,
+    W180,
+    W182,
+    W184,
+    W185,
+    W186,
+    /// The low corner while low >= high (in place of its usual words).
+    W189Low,
+    /// The high corner while low >= high (in place of its usual words).
+    W189High,
 }
 
 /// Which of the hint's two forms a text takes: the words' table decides, by its text (one line
@@ -71,7 +84,7 @@ use Form::{One, Wrap};
 
 /// Every hint, its form and its text, in the words' order.
 #[rustfmt::skip] // One row per id.
-pub const TABLE: [(Hint, Form, &str); 45] = [
+pub const TABLE: [(Hint, Form, &str); 56] = [
     // The top bar.
     (Hint::W110, One, "Undoes the last change (Ctrl+Z)."),
     (Hint::W111, Wrap, "Redoes the last undone change (Ctrl+Y or Ctrl+Shift+Z)."),
@@ -127,6 +140,18 @@ pub const TABLE: [(Hint, Form, &str); 45] = [
     // The peak readout and the frequency scale.
     (Hint::W169, Wrap, "Peak level. The highest level so far; click to reset it."),
     (Hint::W170, Wrap, "Frequency scale. Drag to zoom and pan; double-click shows all."),
+    // The band controls' dynamics section.
+    (Hint::W172, Wrap, "Dynamic. The gain follows the level above a threshold."),
+    (Hint::W174, Wrap, "Range. How far the gain may move: below 0 cuts, above boosts."),
+    (Hint::W176, Wrap, "Auto. The threshold follows the signal by itself."),
+    (Hint::W178, Wrap, "Threshold. The level above which the gain moves."),
+    (Hint::W180, Wrap, "Attack. How fast the gain moves once over the threshold."),
+    (Hint::W182, Wrap, "Release. How fast the gain comes back."),
+    (Hint::W184, Wrap, "Detector. What the band listens to: its own area or a free range."),
+    (Hint::W185, Wrap, "Low corner. Where the free range starts."),
+    (Hint::W186, Wrap, "High corner. Where the free range ends."),
+    (Hint::W189Low, Wrap, "Low corner. At or above high, the detector hears a narrow band."),
+    (Hint::W189High, Wrap, "High corner. At or below low, the detector hears a narrow band."),
 ];
 
 /// The text of `hint` ([`TABLE`]).

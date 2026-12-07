@@ -1404,6 +1404,8 @@ pub struct SauceApp {
     /// (`ParamBackend::dynamics_live`), read again on every frame tick: what the band controls'
     /// live line and the plot's moving pieces show.
     dyn_live: [Option<crate::backend::DynamicsLive>; sauceeq_dsp::band::MAX_BANDS],
+    /// The band controls' live numbers: [`Self::dyn_live`] taken on a 100 ms clock.
+    dyn_numbers: crate::panel::dynamics::live::NumberClock,
     /// When the shown band's block last widened or narrowed: `Some(None)` until the next frame
     /// tick, then that tick's instant, cleared on the first tick
     /// [`panel::dynamics::SETTLE_MS`] later. While set, the panel takes a press on its block and
@@ -1598,6 +1600,7 @@ impl SauceApp {
             meter: crate::meter::Meter::default(),
             meter_active: false,
             dyn_live: [None; sauceeq_dsp::band::MAX_BANDS],
+            dyn_numbers: crate::panel::dynamics::live::NumberClock::default(),
             block_moved: None,
             meter_tick: None,
             metering_seen,
@@ -2077,6 +2080,12 @@ impl SauceApp {
         self.dyn_live[band.index()]
     }
 
+    /// Band `band`'s live numbers: its live values at the last tick of the 100 ms clock.
+    #[must_use]
+    pub fn dyn_numbers(&self, band: BandId) -> Option<crate::backend::DynamicsLive> {
+        self.dyn_numbers.shown(band)
+    }
+
     /// Handles a message, clearing only the layers the change touches. Parameter changes made
     /// through the UI record one undo state per gesture (`UndoGate`; wheel notches up to 525 ms
     /// apart on one target share one); `HostChanged` never does. Afterwards the meter
@@ -2137,6 +2146,7 @@ impl SauceApp {
                     let band = BandId::try_from(i).ok();
                     *live = band.and_then(|b| self.backend.dynamics_live(b));
                 }
+                self.dyn_numbers.frame(now, &self.dyn_live);
                 self.poll_saves();
                 // An arrow's release no repeat followed within the pair window ends its hold.
                 if self.arrows.due(now) {
@@ -3567,9 +3577,14 @@ impl SauceApp {
         // is one layer at the band controls' fade.
         let menu = self.menus.panel_kind();
         let shown = panel::Model::of(&self.state).map(|m| panel::Model { menu, ..m });
+        let live = shown.map(|m| crate::panel::dynamics::live::Live {
+            bars: self.dyn_live(m.band),
+            numbers: self.dyn_numbers(m.band),
+        });
         let panel = panel::Panel::new(shown, regions)
             .faded(self.panel_fade())
             .settling(self.block_moved.is_some())
+            .live(live.unwrap_or_default())
             .into();
         // The drop-down shows and checks the chosen range; the closed button's text is the
         // graph's, at the drawn range. It cannot be open during a dot drag: the press

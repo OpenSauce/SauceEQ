@@ -22,8 +22,12 @@ use crate::overlay::constants::WINDOW_MARGIN_PLACEHOLDER;
 use crate::overlay::{Anchor, OverlayEntry, OverlayId, OverlayKind, Policy, Side};
 use crate::theme::{self, Palette};
 
-/// The block's width (`--sz-tip-w`): the same for every knob, value and band count.
+/// The block's width (`--sz-tip-w`): the same for every knob, value and band count; a title or
+/// value wider than it allows grows the block ([`Tooltip::size`]).
 pub const WIDTH: f32 = 92.0;
+/// The room kept each side of the widest line when the block grows past [`WIDTH`], px: half the
+/// 17 px the widest knob text leaves.
+pub const INSET_X: f32 = 8.5;
 /// The block's height (`--sz-tip-h`).
 pub const HEIGHT: f32 = 34.0;
 /// The block (92 × 34).
@@ -117,6 +121,21 @@ impl Tooltip {
         self
     }
 
+    /// The block's size: [`HEIGHT`] high, [`WIDTH`] wide or, when a line with [`INSET_X`] each
+    /// side is wider, that width in whole px — never clipping a line.
+    #[must_use]
+    pub fn size(&self) -> Size {
+        let value = self.value.as_deref().map(|v| (1, v));
+        let widest = std::iter::once((0, self.title.as_str()))
+            .chain(value)
+            .map(|(index, text)| {
+                let (font, size) = line_type(index);
+                crate::bar::draw::advance(text, font, size)
+            })
+            .fold(0.0, f32::max);
+        Size::new(WIDTH.max((widest + 2.0 * INSET_X).ceil()), HEIGHT)
+    }
+
     /// What the block draws with its top-left corner at `origin`, in palette `p`: the block,
     /// then the title, then the value. Nothing at α 0 ("Hidden:
     /// nothing drawn").
@@ -126,8 +145,10 @@ impl Tooltip {
             return [None, None, None];
         }
         let a = self.alpha;
+        let size = self.size();
+        let mid = size.width / 2.0;
         let block = Part::Block {
-            bounds: Rectangle::new(origin, SIZE),
+            bounds: Rectangle::new(origin, size),
             radius: RADIUS,
             color: group(p.tooltip_bg_bottom, a),
         };
@@ -135,7 +156,7 @@ impl Tooltip {
             let (font, size) = line_type(index);
             Part::Text {
                 content,
-                at: Point::new(origin.x + CENTRE_X, origin.y + top),
+                at: Point::new(origin.x + mid, origin.y + top),
                 font,
                 size,
                 line_height: height,
@@ -241,11 +262,18 @@ impl Target {
 /// W − 4 or the menu hangs on the hover box's left.
 #[must_use]
 pub fn place(target: Target, window: Size) -> Rectangle {
+    place_sized(target, window, SIZE)
+}
+
+/// [`place`] for a block of `size` (a grown block, [`Tooltip::size`]): a control's block stays
+/// centred on it; beside the slope menu the fixed block's rule.
+#[must_use]
+pub fn place_sized(target: Target, window: Size, size: Size) -> Rectangle {
     let m = WINDOW_MARGIN_PLACEHOLDER;
     match target {
         // The stack places an [`entry`] by the same anchor, side and size.
         Target::Control(control) => {
-            crate::overlay::place(anchor_for(control), SIZE, window, Side::Above).rect
+            crate::overlay::place(anchor_for(control), size, window, Side::Above).rect
         }
         Target::MenuRow {
             row,
@@ -313,7 +341,8 @@ struct TooltipView {
 
 impl<Message> Widget<Message, Theme, Renderer> for TooltipView {
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fixed(WIDTH), Length::Fixed(HEIGHT))
+        let size = self.tip.size();
+        Size::new(Length::Fixed(size.width), Length::Fixed(HEIGHT))
     }
 
     fn layout(
@@ -322,7 +351,8 @@ impl<Message> Widget<Message, Theme, Renderer> for TooltipView {
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        layout::Node::new(limits.resolve(Length::Fixed(WIDTH), Length::Fixed(HEIGHT), SIZE))
+        let size = self.tip.size();
+        layout::Node::new(limits.resolve(Length::Fixed(size.width), Length::Fixed(HEIGHT), size))
     }
 
     fn draw(
@@ -374,7 +404,7 @@ impl<Message> Widget<Message, Theme, Renderer> for TooltipView {
                 } => renderer.fill_text(
                     iced::advanced::Text {
                         content: content.to_owned(),
-                        bounds: Size::new(WIDTH, line_height),
+                        bounds: Size::new(b.width, line_height),
                         size: Pixels(size),
                         line_height: text::LineHeight::Absolute(Pixels(line_height)),
                         font,

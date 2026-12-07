@@ -20,6 +20,9 @@ pub mod edge_dots;
 pub mod entry_states;
 pub mod knob_states;
 pub mod overlay_states;
+pub mod panel_dyn;
+#[cfg(all(test, feature = "render"))]
+mod panel_dyn_tests;
 #[cfg(all(test, feature = "render"))]
 mod preset_tag_tests;
 #[cfg(feature = "render")]
@@ -61,6 +64,9 @@ pub struct SceneState {
     pub cursor: Option<Point>,
     /// Parameter values the scene's [`MockBackend`] starts with.
     pub snapshot: EqSnapshot,
+    /// The live dynamics values the scene's [`MockBackend`] reports for these bands, read by
+    /// the settle's frame ticks (the band controls' live line and bars); empty: none.
+    pub live: Vec<(BandId, crate::backend::DynamicsLive)>,
     /// Bands to select, as a set: the first is selected with
     /// [`EqState::select_only`](crate::model::EqState::select_only) (it
     /// becomes the anchor), the rest are added. Every entry must be a used
@@ -408,6 +414,9 @@ impl Scene {
         debug_assert_eq!(self.check(), Ok(()), "invalid scene definition");
         let backend = MockBackend::new(self.state.snapshot.clone());
         backend.set_monitor_size(self.state.monitor);
+        for &(band, live) in &self.state.live {
+            backend.set_dynamics_live(band, Some(live));
+        }
         if let Some(window) = self.state.window {
             backend.set_window_state(window);
         }
@@ -2175,6 +2184,30 @@ pub fn all() -> Vec<Scene> {
         bypass_restored,
         hp_12db_100hz_bypassed(),
         panel_multi_two(),
+        // The band controls of a dynamic band (`panel-dyn-*`).
+        panel_dyn::scene("panel-dyn-moving"),
+        panel_dyn::scene("panel-dyn-rest"),
+        panel_dyn::scene("panel-dyn-over"),
+        panel_dyn::scene("panel-dyn-knee"),
+        panel_dyn::scene("panel-dyn-under"),
+        panel_dyn::scene("panel-dyn-boost"),
+        panel_dyn::scene("panel-dyn-zero"),
+        panel_dyn::scene("panel-dyn-free"),
+        panel_dyn::scene("panel-dyn-crossed"),
+        panel_dyn::scene("panel-dyn-low-corner"),
+        panel_dyn::scene("panel-dyn-gainless"),
+        panel_dyn::scene("panel-dyn-bypassed"),
+        panel_dyn::scene("panel-dyn-several"),
+        panel_dyn::scene("panel-dyn-low-shelf"),
+        panel_dyn::scene("panel-dyn-high-shelf"),
+        panel_dyn::scene("panel-dyn-tilt-shelf"),
+        panel_dyn::scene("panel-dyn-even-tilt"),
+        panel_dyn::scene("panel-dyn-global-bypass"),
+        panel_dyn::scene("panel-dyn-depth-0"),
+        panel_dyn::scene("panel-dyn-off"),
+        panel_dyn::scene("panel-dyn-920x384"),
+        panel_dyn::scene("panel-dyn-150"),
+        panel_dyn::scene("panel-dyn-band-menu"),
         analyzer_pink(),
         analyzer_form(true, false),
         analyzer_form(false, true),
