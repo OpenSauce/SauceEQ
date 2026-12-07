@@ -293,7 +293,8 @@ pub struct Curves {
 
 impl Curves {
     /// Samples `bands` across `layout`'s width, each band under the bands' Depth
-    /// ([`Bands::drawn`]: as heard; [`BandCurve::params`] holds the band so drawn).
+    /// with its reported move ([`Bands::moving`]: as heard now; [`BandCurve::params`] holds the
+    /// band so drawn), the composite their sum.
     #[must_use]
     pub fn new(layout: &Layout, bands: &Bands) -> Self {
         let width = f64::from(layout.plot().width);
@@ -306,7 +307,7 @@ impl Curves {
         let bands = bands
             .used()
             .map(|(index, params, selected)| {
-                let params = &bands.drawn(params);
+                let params = &bands.moving(index, params);
                 let response = BandResponse::new(params);
                 let db: Vec<f64> = freqs.iter().map(|&f| response.db(f)).collect();
                 composite.iter_mut().zip(&db).for_each(|(c, d)| *c += d);

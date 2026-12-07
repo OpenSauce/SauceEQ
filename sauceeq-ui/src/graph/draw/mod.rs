@@ -34,6 +34,7 @@
 pub mod allpass;
 pub mod analyzer;
 pub mod curves;
+pub mod dynamics;
 pub mod fills;
 pub mod grid;
 pub mod lasso;
@@ -53,7 +54,8 @@ use sauceeq_dsp::band::{BandParams, MAX_BANDS};
 
 use super::interaction::Mode;
 use super::layout::Layout;
-use crate::backend::{BandSlot, EqSnapshot};
+use crate::backend::params::BandDynamics;
+use crate::backend::{BandSlot, DynamicsLive, EqSnapshot};
 use crate::model::state::BandPart;
 use crate::model::{Hover, Selection};
 use crate::theme;
@@ -106,6 +108,31 @@ pub struct Bands {
     /// fill, stem end and the preview are drawn on the bands under it ([`Self::drawn`]), as heard;
     /// the dots stay on [`Self::slots`].
     pub gain_scale: f64,
+    /// Each band's dynamics settings (the snapshot's `dynamics`).
+    pub dynamics: [BandDynamics; MAX_BANDS],
+    /// Each band's reported move, dB (0: none reported): what its curve, fill and bead are drawn
+    /// with ([`Self::moving`]); set by [`Self::with_live`], never read by a press.
+    pub moves: [f64; MAX_BANDS],
+    /// The shown band (the band controls' band): the one whose span, handle and Free region show.
+    pub shown: Option<usize>,
+    /// The band controls of the selection, for the block a range handle stays clear of
+    /// (`None`: nothing selected, or a display built without the state).
+    pub panel: Option<PanelPlace>,
+}
+
+/// The band controls' model as the plot reads it: only what places the block counts as a change
+/// (an open menu, the Q link or the mode's accent redraws no band layer and replays no hover).
+#[derive(Debug, Clone, Copy)]
+pub struct PanelPlace(pub crate::panel::Model);
+
+impl PartialEq for PanelPlace {
+    fn eq(&self, other: &Self) -> bool {
+        let key = |m: &crate::panel::Model| {
+            let hz = (m.mean_hz, m.shown.freq_hz);
+            (hz, m.range, m.view, m.band, m.dynamics.on)
+        };
+        key(&self.0) == key(&other.0)
+    }
 }
 
 impl Default for Bands {
@@ -115,6 +142,10 @@ impl Default for Bands {
             slots: [BandSlot::default(); MAX_BANDS],
             selected: 0,
             gain_scale: 1.0,
+            dynamics: [BandDynamics::default(); MAX_BANDS],
+            moves: [0.0; MAX_BANDS],
+            shown: None,
+            panel: None,
         }
     }
 }
@@ -124,11 +155,67 @@ impl Bands {
     #[must_use]
     pub fn new(snapshot: &EqSnapshot, selection: &Selection) -> Self {
         let selected = selection.bands().iter().fold(0, |m, b| m | 1 << b.index());
+        // `EqState::shown_band`'s rule (the first clicked band that is used), on the snapshot.
+        let mut clicked = selection.clicked().iter().map(|b| b.index());
         Bands {
             slots: snapshot.bands,
             selected,
             gain_scale: snapshot.output.gain_scale,
+            dynamics: snapshot.dynamics,
+            moves: [0.0; MAX_BANDS],
+            shown: clicked.find(|&i| snapshot.bands[i].used),
+            panel: None,
         }
+    }
+
+    /// These bands with the reported moves `live` (`None`: none reported). While the plug-in is
+    /// `bypassed` the dynamics state is cleared, so no move is kept; a band whose drawing ignores
+    /// a move (unused, bypassed, gainless, Depth 0) keeps none either, so its move redraws nothing.
+    #[must_use]
+    pub fn with_live(self, live: &[Option<DynamicsLive>; MAX_BANDS], bypassed: bool) -> Self {
+        let raw = std::array::from_fn(|i| match live[i] {
+            Some(l) if !bypassed && l.move_db.is_finite() && self.slots[i].used => l.move_db,
+            _ => 0.0,
+        });
+        let with_raw = Bands { moves: raw, ..self };
+        let moves = std::array::from_fn(|i| with_raw.live_move(i));
+        Bands { moves, ..self }
+    }
+
+    /// These bands without their moves: what every press zone, the dots and the hover read, so a
+    /// change of moves alone is no change of them.
+    #[must_use]
+    pub fn still(&self) -> Self {
+        Bands {
+            moves: [0.0; MAX_BANDS],
+            ..*self
+        }
+    }
+
+    /// The move band `index` is drawn with: its reported move while it is enabled, on a gain
+    /// shape and Depth is not 0 (the move comes Depth-scaled); 0 otherwise.
+    #[must_use]
+    pub fn live_move(&self, index: usize) -> f64 {
+        let p = &self.slots[index].params;
+        let on = p.enabled && p.shape.has_gain() && self.gain_scale != 0.0;
+        if on { self.moves[index] } else { 0.0 }
+    }
+
+    /// Band `index` with `params` as its curve and fill are drawn: [`Self::drawn`] with its
+    /// [`Self::live_move`] added to the gain, clamped to the gain range (±30 dB). The press areas
+    /// never read it: they measure from [`Self::drawn`]'s static curves.
+    #[must_use]
+    pub fn moving(&self, index: usize, params: &BandParams) -> BandParams {
+        let drawn = self.drawn(params);
+        let m = self.live_move(index);
+        if m == 0.0 {
+            return drawn;
+        }
+        BandParams {
+            gain_db: drawn.gain_db + m,
+            ..drawn
+        }
+        .clamp()
     }
 
     /// `params` (one of [`Self::slots`]' bands) as its curve is drawn: under [`Self::gain_scale`]
@@ -783,6 +870,9 @@ pub fn draw_nodes(
         );
     }
 }
+
+#[cfg(test)]
+mod dynamics_tests;
 
 #[cfg(test)]
 mod tests {

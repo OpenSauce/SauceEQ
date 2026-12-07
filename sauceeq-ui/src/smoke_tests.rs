@@ -44,6 +44,7 @@ pub(crate) mod context_menu;
 mod curve_drag;
 mod curve_moments;
 mod depth_curve;
+mod dyn_display;
 mod dyn_switch;
 mod dyn_wells;
 mod editor_close;

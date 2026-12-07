@@ -19,6 +19,7 @@
 //!   to; [`geometry`]: node positions and the composite curve, shared by hit-testing and drawing.
 
 pub mod draw;
+pub mod dynamics;
 pub mod geometry;
 pub mod interaction;
 pub mod layout;
@@ -432,7 +433,8 @@ pub(crate) fn conditions(last: &Display, now: &Display) -> Cleared {
     // A new frequency view moves everything on the frequency axis: the
     // curves, fills, dots, preview and the readout's frequency; not the dB labels.
     let view = last.view != now.view;
-    let bands = range || view || last.bands != now.bands;
+    // A change of the moves alone is no band change ([`draw::Bands::still`], [`moved_only`]).
+    let bands = range || view || last.bands.still() != now.bands.still();
     let preview = |d: &Display| d.hover.and_then(|h| h.preview);
     // The ghost's centre is the summed curve's row, flat on 0 dB while bypassed:
     // a flip under a preview moves it, the preview unchanged.
@@ -482,6 +484,12 @@ pub(crate) fn step(
     ))
 }
 
+/// Whether only the bands' moves changed between `last` and `now` (no band condition in
+/// `cleared`): the caches that draw a moving curve or a dynamic mark redraw, nothing else.
+pub(crate) fn moved_only(last: &Display, now: &Display, cleared: &Cleared) -> bool {
+    !cleared.bands && last.bands.moves != now.bands.moves
+}
+
 /// Whether the frequency and gray labels move between `last` and `now`: the display range, the
 /// analyzer range or the frequency view changed (the band canvas's `scales` cache).
 pub(crate) fn scales_moved(last: &Display, now: &Display) -> bool {
@@ -507,6 +515,13 @@ impl Layers {
         // Only a change of mode returns `ALL` ([`Cleared::ALL`]): it clears the scale texts too.
         let scales = scales_moved(&last, display) || cleared == Cleared::ALL;
         clear_named(&self.caches(&cleared, scales));
+        if moved_only(&last, display, &cleared) {
+            // A move alone: only what draws a band's moving curve redraws (its curve, its fill,
+            // the summed curve); the stems, the preview and the dots stay.
+            for cache in [&self.fills, &self.curves, &self.top] {
+                cache.clear();
+            }
+        }
         cleared
     }
 
@@ -730,8 +745,11 @@ impl canvas::Program<Message> for Graph<'_> {
                 return Some(Action::publish(Message::Key(command)).and_capture());
             }
             Event::Window(window::Event::RedrawRequested(_)) => {
-                let last = state.seen_bands.replace(self.display.bands);
-                let changed = last.is_some_and(|b| b != self.display.bands);
+                // The moves feed no hover, preview, ghost or readout: a change of them alone
+                // replays nothing.
+                let still = self.display.bands.still();
+                let last = state.seen_bands.replace(still);
+                let changed = last.is_some_and(|b| b != still);
                 let pointer = std::mem::take(&mut state.pointer_event);
                 let idle = state.inside && state.held == 0;
                 // Only where the display last saw the pointer: a pointer that moved onto a layer
@@ -921,6 +939,7 @@ impl canvas::Program<Message> for Graph<'_> {
         let bands = &display.bands;
         let ground = [
             layers.fills.draw(renderer, size, |f| {
+                draw::dynamics::region(f, &layout, bands, k);
                 draw::fills(f, &layout, (curves(), bands), hovered, k);
             }),
             layers.preview_fill.draw(renderer, size, |f| {
@@ -928,6 +947,7 @@ impl canvas::Program<Message> for Graph<'_> {
                 draw::preview::draw_fill_faded(f, &layout, (look, k), bands);
             }),
             layers.curves.draw(renderer, size, |f| {
+                draw::dynamics::span(f, &layout, (curves(), bands), k);
                 draw::band_curves(f, &layout, (curves(), bands), k);
             }),
             layers.preview_curve.draw(renderer, size, |f| {
@@ -1290,7 +1310,10 @@ pub fn display_of(state: &EqState) -> Display {
         range: state.drawn_range(),
         view: state.view,
         analyzer_range: state.snapshot.analyzer.range,
-        bands: draw::Bands::new(&state.snapshot, &state.selection),
+        bands: draw::Bands {
+            panel: crate::panel::Model::of(state).map(draw::PanelPlace),
+            ..draw::Bands::new(&state.snapshot, &state.selection)
+        },
         hover,
         lasso: state.lasso,
         bypassed: state.snapshot.output.bypass,
@@ -1327,7 +1350,11 @@ pub fn view<'a>(
         regions,
         spectra,
         (meter, 0, false, 1.0, false, None),
-        (false, draw::analyzer::AnalyzerStyle::TwoTone),
+        (
+            false,
+            draw::analyzer::AnalyzerStyle::TwoTone,
+            [None; sauceeq_dsp::band::MAX_BANDS],
+        ),
     )
 }
 
@@ -1353,16 +1380,22 @@ pub fn view_held<'a>(
         bool,
         Option<sauceeq_dsp::band::BandId>,
     ),
-    (size_list, analyzer_style): (bool, draw::analyzer::AnalyzerStyle),
+    (size_list, analyzer_style, live): (
+        bool,
+        draw::analyzer::AnalyzerStyle,
+        [Option<crate::backend::DynamicsLive>; sauceeq_dsp::band::MAX_BANDS],
+    ),
 ) -> Element<'a, Message> {
+    let base = display_of(state);
     let display = Display {
+        bands: base.bands.with_live(&live, base.bypassed),
         meter,
         held,
         range_open,
         drawn_out,
         size_list,
         analyzer_style,
-        ..display_of(state)
+        ..base
     };
     let graph = Graph {
         display,

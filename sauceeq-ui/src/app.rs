@@ -2066,7 +2066,8 @@ impl SauceApp {
         let eq = &self.state;
         eq.used_bands().into_iter().any(|b| {
             let p = eq.snapshot.band(b).params;
-            p.enabled && p.shape.has_gain() && eq.snapshot.dynamics[b.index()].on
+            let moved = self.dyn_live[b.index()].is_some_and(|l| l.move_db != 0.0);
+            p.enabled && p.shape.has_gain() && (eq.snapshot.dynamics[b.index()].on || moved)
         })
     }
 
@@ -3547,7 +3548,11 @@ impl SauceApp {
                     self.range_menu.is_open(),
                     self.interaction.drawing_out(),
                 );
-                let shown = (self.size_list_open(), self.kept.analyzer_colours());
+                let shown = (
+                    self.size_list_open(),
+                    self.kept.analyzer_colours(),
+                    self.dyn_live,
+                );
                 graph::view_held(&self.state, regions, self.spectra(), meter, shown)
             }
         };
