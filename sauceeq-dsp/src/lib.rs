@@ -8,10 +8,12 @@
 //!
 //! Module map: [`units`] and [`band`] are the plain
 //! data and unit math everything else builds on; `filter`, `response`,
-//! `process` and `analyzer` arrive with their own tasks.
+//! `process` and `analyzer` arrive with their own tasks; [`dynamics`] holds a dynamic band's
+//! detector, gain law and smoother interface.
 
 pub mod analyzer;
 pub mod band;
+pub mod dynamics;
 pub mod filter;
 pub mod process;
 pub mod response;

@@ -213,6 +213,47 @@ pub fn format_scale_label(hz: f64) -> String {
     }
 }
 
+/// Dynamic range: the gain's format (`-6.00 dB`, `+12.00 dB`, `0.00 dB`; the sign tells cut
+/// from boost). Undisplayable input gives [`INVALID_VALUE`].
+// SauceEQ choice; provisional until the dynamics design names the readout.
+pub fn format_range(db: f64) -> String {
+    format_gain(db)
+}
+
+/// Dynamic threshold in dBFS, one decimal: `-30.0 dBFS`, `-80.0 dBFS`, `0.0 dBFS` (a value that
+/// rounds to zero prints unsigned). Undisplayable input gives [`INVALID_VALUE`].
+// SauceEQ choice; provisional until the dynamics design names the readout.
+pub fn format_threshold(dbfs: f64) -> String {
+    let Some(dbfs) = displayable(dbfs) else {
+        return INVALID_VALUE.to_owned();
+    };
+    // `+ 0.0` turns -0.0 into 0.0 so "-0.0" never appears.
+    let r = (dbfs * 10.0).round() / 10.0 + 0.0;
+    format!("{r:.1} dBFS")
+}
+
+/// A Free detector corner: the frequency's format (`100.00 Hz`, `10000 Hz`). Undisplayable
+/// input gives [`INVALID_VALUE`].
+pub fn format_corner(hz: f64) -> String {
+    format_frequency(hz)
+}
+
+/// Attack or release setting, given in percent (0 … 100): `50%`, `12.5%`. Undisplayable input
+/// gives [`INVALID_VALUE`].
+// SauceEQ choice; the design may later show times instead (the setting stays a percent).
+pub fn format_time_percent(pct: f64) -> String {
+    match displayable(pct) {
+        Some(p) => format!("{}%", integer_or_one_decimal(p)),
+        None => INVALID_VALUE.to_owned(),
+    }
+}
+
+/// Depth, given as a factor (1.0 = 100 %): `100%`, `50%`, `200%`, `12.5%`.
+/// Undisplayable input gives [`INVALID_VALUE`].
+pub fn format_depth(scale: f64) -> String {
+    format_percent(scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::note::{NoteName, note_to_hz};

@@ -44,6 +44,7 @@
 
 use super::{freq, gain, note, q};
 use crate::band::{SLOPE_MAX, Slope};
+use crate::dynamics::{CORNER_MAX_HZ, CORNER_MIN_HZ, THRESHOLD_MAX_DBFS, THRESHOLD_MIN_DBFS};
 
 /// Normalises a decimal comma to a point (only when the string has exactly
 /// one comma and no point), and trims.
@@ -435,6 +436,59 @@ pub fn parse_depth(s: &str) -> Option<f64> {
     let (negative, body) = minus(t)?;
     let v = number(body)?;
     saturate(if negative { -v } else { v } / 100.0, -f64::MAX, f64::MAX)
+}
+
+/// Dynamic range in dB: the gain's grammar ([`parse_gain`]: `-6`, `+12 dB`, `2x`, `50%` → 0 dB
+/// over the same linear −30 … +30 dB). Not clamped
+/// ([`crate::band::Dynamics::clamp`]).
+pub fn parse_range(s: &str) -> Option<f64> {
+    parse_gain(s)
+}
+
+/// Dynamic threshold in dBFS from typed text: `-30`, `-30 dB`, `-30dBFS` (any case), `1e1`,
+/// and percentages linear over −80 … 0 dBFS (`50%` → −40). Not clamped.
+pub fn parse_threshold(s: &str) -> Option<f64> {
+    let t = normalise(s);
+    if t.ends_with('%') {
+        return parse_percent(&t)
+            .map(|p| THRESHOLD_MIN_DBFS + (THRESHOLD_MAX_DBFS - THRESHOLD_MIN_DBFS) * p)
+            .filter(|v| v.is_finite());
+    }
+    let t = strip_suffix_ci(&t, "dbfs")
+        .or_else(|| strip_suffix_ci(&t, "db"))
+        .unwrap_or(&t);
+    number(t)
+}
+
+/// A Free detector corner in Hz: the frequency's grammar ([`parse_frequency`]: `100`, `2k`,
+/// `A4`, `inf`, …) except that percentages map over the corner range, log 10 Hz … 20 kHz
+/// (`50%` → √(10 · 20000) ≈ 447.2 Hz; a percent past what f64 holds saturates to the ends).
+/// Not clamped.
+pub fn parse_corner(s: &str) -> Option<f64> {
+    let t = normalise(s);
+    if t.ends_with('%') {
+        return parse_percent(&t).and_then(|p| {
+            saturate_skew(
+                CORNER_MIN_HZ * (CORNER_MAX_HZ / CORNER_MIN_HZ).powf(p),
+                CORNER_MIN_HZ,
+                CORNER_MAX_HZ,
+            )
+        });
+    }
+    parse_frequency(&t)
+}
+
+/// Attack or release setting in percent: `50`, `50%`, `50 %`, `12,5` (a bare number is a
+/// percent). Not clamped.
+pub fn parse_time_percent(s: &str) -> Option<f64> {
+    bare_or_percent(s)
+}
+
+/// A number in percent, `%` optional.
+fn bare_or_percent(s: &str) -> Option<f64> {
+    let t = normalise(s);
+    let t = t.strip_suffix('%').unwrap_or(&t);
+    number(t)
 }
 
 #[cfg(test)]
