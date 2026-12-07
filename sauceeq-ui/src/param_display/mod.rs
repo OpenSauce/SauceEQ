@@ -26,6 +26,7 @@ pub mod picker;
 pub mod placement;
 pub mod rows3;
 pub mod state;
+pub mod sweep;
 
 use std::time::{Duration, Instant};
 

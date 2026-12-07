@@ -64,6 +64,7 @@ mod proportional_q;
 pub(crate) mod reset_and_slope_wheel;
 pub(crate) mod scale_zoom;
 mod smooth_wheel;
+mod solo_sweep;
 mod solo_view;
 pub(crate) mod typed_entry;
 pub(crate) mod window_size;

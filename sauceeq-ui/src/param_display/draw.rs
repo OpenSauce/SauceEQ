@@ -130,6 +130,8 @@ pub struct DrawState {
     placed: RefCell<Option<Placed>>,
     held: Option<(Size, Placement)>,
     shift: bool,
+    /// Ctrl (Cmd on macOS) as the modifier events give it: a solo sweep's Q.
+    ctrl: bool,
     epoch: Option<Instant>,
     shield: Shield,
     /// The box's last slope-menu click was on the slope well, not the slope value: its press tint
@@ -279,25 +281,34 @@ impl DrawState {
         }
     }
 
-    /// What routing an event now needs beyond the event: the cursor's height, the time since
-    /// the layer's first event, Shift, and ⌄'s and the slope menu's anchors in the box placed
+    /// What routing an event now needs beyond the event: the cursor's position, the time since
+    /// the layer's first event, Shift, Ctrl, and ⌄'s and the slope menu's anchors in the box placed
     /// last (`on` places it for the pointer), the pointer
     /// in `bounds` for a box without them.
-    fn context(&mut self, cursor: mouse::Cursor, bounds: Rectangle) -> input::Context {
+    fn context(
+        &mut self,
+        cursor: mouse::Cursor,
+        bounds: Rectangle,
+    ) -> (input::Context, input::SweepContext) {
         let now = Instant::now();
         let epoch = *self.epoch.get_or_insert(now);
         let at = cursor.position_in(bounds).unwrap_or(Point::ORIGIN);
         let placed = self.placed.borrow();
         let chevron = placed.as_ref().and_then(|(.., b)| b.menu_anchor());
         let slope = placed.as_ref().and_then(|(.., b)| b.slope_anchor());
-        input::Context {
+        let sweep = input::SweepContext {
+            x: cursor.position().map_or(0.0, |p| p.x),
+            ctrl: self.ctrl,
+        };
+        let ctx = input::Context {
             y: cursor.position().map_or(0.0, |p| p.y),
             t_ms: now.saturating_duration_since(epoch).as_secs_f64() * 1000.0,
             fine: self.shift,
             menu_at: chevron.unwrap_or(at),
             slope_at: slope.unwrap_or(at),
             size: bounds.size(),
-        }
+        };
+        (ctx, sweep)
     }
 }
 
@@ -313,10 +324,12 @@ impl canvas::Program<Message> for ParamDisplay {
     ) -> Option<canvas::Action<Message>> {
         let event = match event {
             Event::Mouse(event) => event,
-            // A value drag's fine rate (as `bar` reads Shift; never captured).
+            // A value drag's fine rate (as `bar` reads Shift; never captured), and Ctrl for a solo
+            // sweep's Q (as the display reads it, `command`).
             // A `ModifiersChanged` names the held modifiers, a focus change clears them.
             e if let Some(m) = crate::keys::held_after(e) => {
                 state.shift = m.shift();
+                state.ctrl = m.command();
                 return None;
             }
             // Rev 1 item 3: the box took the pointer, and a host change moved
@@ -360,9 +373,9 @@ impl canvas::Program<Message> for ParamDisplay {
             }
             Shielded::Swallow => return Some(canvas::Action::capture()),
         }
-        let ctx = state.context(cursor, bounds);
+        let (ctx, sweep) = state.context(cursor, bounds);
         let before = state.pointer.pressed();
-        let (capture, out) = state.pointer.route(event, on, ctx);
+        let (capture, out) = state.pointer.route_with(event, on, ctx, sweep);
         if let Some(input::Event::SlopeMenu { .. }) = out {
             state.well_click = before == Some(Target::UpDown);
         }

@@ -1344,6 +1344,8 @@ pub struct SauceApp {
     param_display: param_display::Visibility,
     /// The band its 🎧 solos while held.
     solo: Option<BandId>,
+    /// The held 🎧's sweep (issue #37, `param_display::sweep`): ended with the solo.
+    solo_sweep: Option<param_display::sweep::Sweep>,
     /// The parameter box's open value drag.
     box_edit: param_display::edit::Edit,
     /// The open typed-entry field.
@@ -1548,6 +1550,7 @@ impl SauceApp {
             clipboard: crate::clipboard::BandClipboard::private(),
             param_display: param_display::Visibility::default(),
             solo: None,
+            solo_sweep: None,
             box_edit: param_display::edit::Edit::default(),
             entry: None,
             output_entry: None,
@@ -3175,7 +3178,11 @@ impl SauceApp {
     /// box, closing any other menu first, and changing nothing.
     /// Every box event but a drag step ends a value drag still open (its release lost), and so
     /// does a step for a band no longer used; a double-click on a value (typed entry)
-    /// opens that value's typed field on the box (`entry::Place::Box`).
+    /// opens that value's typed field on the box (`entry::Place::Box`). A move while 🎧 is held
+    /// sweeps the soloed band (`param_display::sweep`, issue #37): one gesture through the gate
+    /// ([`Owner::ParamDisplay`]), begun at its first change, one undo state, ended with the solo
+    /// ([`Self::set_solo`]); a move for a solo no longer held does nothing, one for a band no
+    /// longer used ends the solo.
     fn on_param_display(&mut self, event: param_display::Event) {
         use param_display::Event as E;
         if !matches!(event, E::Drag { .. }) {
@@ -3186,15 +3193,21 @@ impl SauceApp {
             E::DragEnd => return,
             E::Over(b) | E::Bypass(b) | E::Delete(b) | E::SoloPress(b) => b,
             E::Drag { band, .. } | E::Wheel { band, .. } | E::Entry { band, .. } => band,
+            E::SoloMove { band, .. } => band,
             E::Menu { band, .. } | E::SlopeMenu { band, .. } | E::Picker { band, .. } => band,
         };
         if !self.state.is_used(band) {
+            if matches!(event, E::SoloMove { .. }) {
+                self.set_solo(None);
+            }
             return self.close_box_edit();
         }
         // A drag step leaves the hover as it is: its press set it, and the held press keeps the
         // box (`box_edit`, `refresh`), so a step that comes after a leave, outside the window,
-        // does not bring the hover back and the box fades after the release (issue #34).
-        if !self.range_menu.is_open() && !matches!(event, E::Drag { .. }) {
+        // does not bring the hover back and the box fades after the release (issue #34). So
+        // does a solo sweep's move.
+        let step = matches!(event, E::Drag { .. } | E::SoloMove { .. });
+        if !self.range_menu.is_open() && !step {
             self.state.hover = Some(crate::model::Hover::band(band));
         }
         let params = self.state.snapshot.band(band).params;
@@ -3307,6 +3320,39 @@ impl SauceApp {
                 };
                 return self.open_entry(entry::Place::Box, band, field);
             }
+            // The held 🎧's sweep; a move after Undo, Delete or a menu ended the solo does
+            // nothing until the next press.
+            E::SoloMove {
+                from,
+                from_ms,
+                at,
+                t_ms,
+                fine,
+                ctrl,
+                ..
+            } => {
+                use param_display::sweep::{Move, Sweep};
+                if self.solo != Some(band) {
+                    return;
+                }
+                let pt = |p: iced::Point| graph::geometry::Point::new(p.x.into(), p.y.into());
+                let press = (pt(from), from_ms);
+                let sweep = match &mut self.solo_sweep {
+                    Some(s) if s.band() == band && s.press() == press => s,
+                    slot => slot.insert(Sweep::new(band, press)),
+                };
+                let at = pt(at);
+                let m = Move {
+                    at,
+                    t_ms,
+                    fine,
+                    ctrl,
+                };
+                (
+                    Owner::ParamDisplay,
+                    sweep.on_move(&self.state, &layout(), m),
+                )
+            }
             E::Over(_) | E::SoloRelease | E::DragEnd => return,
         };
         let backend = self.backend.as_ref();
@@ -3322,11 +3368,16 @@ impl SauceApp {
             .apply(Owner::ParamDisplay, &end, &mut self.state, backend);
     }
 
-    /// 🎧 held: a solo still held ends first (`Solo` back to false, its host gesture
-    /// ended), then `band`'s `Solo` is set true inside a host gesture opened on it, which its end
+    /// 🎧 held: a solo still held ends first — its sweep's gesture ended through the gate first
+    /// (issue #37: one undo state if it changed anything), then `Solo` back to false, its host
+    /// gesture ended — then `band`'s `Solo` is set true inside a host gesture opened on it, which its end
     /// closes. Neither records an undo state, and the undo gate never sees them.
     // Momentary solo while held: a momentary audition is not an edit, so no undo state.
     fn set_solo(&mut self, band: Option<BandId>) {
+        if let Some(sweep) = self.solo_sweep.take() {
+            let (end, backend) = (sweep.end(), self.backend.as_ref());
+            (self.undo).apply(Owner::ParamDisplay, &end, &mut self.state, backend);
+        }
         let id = |b| ParamId::Band(b, BandParam::Solo);
         let backend = self.backend.as_ref();
         if let Some(b) = self.solo.take() {

@@ -167,8 +167,10 @@ fn the_solo_picture_follows_the_headphones_through_the_app() {
 
     let now = rig.app.state().snapshot.band(id).params;
     let (mx, my) = box_cell(&rig, &now, SOLO);
-    rig.move_to(mx, my); // a move while 🎧 is held goes nowhere; the release stays on the box
+    // The release first: a move while 🎧 is held sweeps the band (#37). Then the pointer goes
+    // back onto the box, which moved with the band, so the frame draws it.
     rig.release();
+    rig.move_to(mx, my);
     let off = rig.frame();
     assert_eq!(
         rgb(&off, (c600, row)),
