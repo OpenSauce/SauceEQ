@@ -577,6 +577,18 @@ const _: () = assert!(HINT_TEXT_IN == 31.0 && HINT_BADGE == 16.0 && HINT_BADGE_R
 const _: () = assert!(HINT_BADGE_X == 8.0 && HINT_BADGE_Y == 4.5 && HINT_BASELINE == 16.45);
 const _: () = assert!(MSG_MARK.0 == 8.0 && MSG_MARK.1 == 2.0 && MSG_OFF == 4.0);
 const _: () = assert!(MSG_HEIGHT == 25.0);
+/// The help hint's line pitch (`--sz-hint-line`), px: each line after the first adds it.
+pub const HINT_LINE: f32 = 15.0;
+/// The help hint's wrapped text column (`--sz-hint-text-w`), px: a longer text wraps at it.
+pub const HINT_TEXT_W: f32 = 111.0;
+/// The widest text the help hint keeps on one line (the seam between its two forms), px.
+pub const HINT_ONE_LINE_MAX: f32 = 214.0;
+/// The most lines a help hint takes.
+pub const HINT_MAX_LINES: usize = 4;
+/// The badge's "?" baseline from the block's top, px.
+pub const HINT_MARK_BASELINE: f32 = 16.93;
+const _: () = assert!(HINT_LINE == 15.0 && HINT_TEXT_W == 111.0 && HINT_ONE_LINE_MAX == 214.0);
+const _: () = assert!(HINT_MAX_LINES == 4 && HINT_MARK_BASELINE == 16.93);
 
 // ---- The delete confirm (the preset-edit design's E-6): the hint's block with two buttons ----
 /// The room for the preset's name in the confirm's question (`--sz-ask-name-w`), px: a longer
