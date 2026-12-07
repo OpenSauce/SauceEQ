@@ -45,6 +45,7 @@ mod curve_drag;
 mod curve_moments;
 mod depth_curve;
 mod editor_close;
+mod held_shift;
 pub(crate) mod help_menu;
 mod hover_readout;
 pub(crate) mod hoverpanel;

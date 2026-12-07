@@ -3457,10 +3457,12 @@ impl SauceApp {
         };
         layers.insert(shields_end, about_shield);
         layers.insert(shields_end, analyzer_shield);
-        Stack::with_children(layers)
+        // The root keeps the modifiers the shell last reported, for widgets created while a key
+        // is held (issue #38): it sees each event before any layer.
+        let layers = Stack::with_children(layers)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        crate::keys::HeldWatch::new(layers).into()
     }
 
     /// The failure message's layer (`bar::message`, L19b): the save field's message while it is
