@@ -878,6 +878,9 @@ struct Band {
     cache: Cache,
     /// Dynamics: settings, detector, move and the move the active set is designed at.
     dynamics: BandDynamics,
+    /// Filter designs this band's re-designs have run ([`EqProcessor::redesigns`]): every
+    /// design `follow_effective` runs, both of a bounded tick's. Never reset; wraps.
+    redesigns: u64,
 }
 
 impl Band {
@@ -898,6 +901,7 @@ impl Band {
         slewing: false,
         cache: Cache::new(),
         dynamics: BandDynamics::IDLE,
+        redesigns: 0,
     };
 
     /// Sets `target` (clamped, `None` = unused): a glide within the active
@@ -1012,9 +1016,13 @@ impl Band {
                 dynamic::tau_step(pole_tau(self.active.sections.as_slice()), dt),
             );
             let p = self.dynamics.effective_at(now, m);
-            if m != base
-                && let Ok(s) = filter::design_cached(&p, DESIGN, fs, &mut self.cache)
-            {
+            let tried = if m != base {
+                self.redesigns = self.redesigns.wrapping_add(1);
+                filter::design_cached(&p, DESIGN, fs, &mut self.cache).ok()
+            } else {
+                None
+            };
+            if let Some(s) = tried {
                 let limit = dynamic::tau_step(pole_tau(s.as_slice()), dt);
                 if (m - base).abs() > limit {
                     m = dynamic::toward(base, g, limit);
@@ -1169,10 +1177,13 @@ impl Band {
         self.held = false;
         let s = match designed {
             Some(s) => s,
-            None => match filter::design_cached(now, DESIGN, fs, &mut self.cache) {
-                Ok(s) => s,
-                Err(_) => return false,
-            },
+            None => {
+                self.redesigns = self.redesigns.wrapping_add(1);
+                match filter::design_cached(now, DESIGN, fs, &mut self.cache) {
+                    Ok(s) => s,
+                    Err(_) => return false,
+                }
+            }
         };
         if fades {
             self.old = self.active;
@@ -1540,6 +1551,17 @@ impl EqProcessor {
         } else {
             depth.clamp(DEPTH_MIN, DEPTH_MAX)
         };
+    }
+
+    /// Filter designs the bands' re-designs have run since `new`, the 24 bands summed (not the
+    /// solo path): a moving dynamic band's or a glide's re-design counts one, a tick whose onset
+    /// bound designed the move once more at a smaller step two. A topology crossfade's and
+    /// `reset`'s designs are not re-designs and do not count. Never reset; allocation-free;
+    /// wraps.
+    pub fn redesigns(&self) -> u64 {
+        self.bands
+            .iter()
+            .fold(0u64, |n, b| n.wrapping_add(b.redesigns))
     }
 
     /// Band `i`'s dynamics at its last chunk tick (move, level, threshold), or `None` while it

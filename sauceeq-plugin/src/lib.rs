@@ -189,6 +189,13 @@ impl SauceEq {
     pub fn dynamics_live(&self) -> Arc<DynamicsSlots> {
         self.dynamics.shared()
     }
+
+    /// The engine's filter re-designs so far ([`EqProcessor::redesigns`]; a new processor at
+    /// `activate` starts from 0). For the real-time test's per-block count.
+    #[must_use]
+    pub fn redesigns(&self) -> u64 {
+        self.processor.redesigns()
+    }
 }
 
 impl Default for SauceEq {
@@ -993,6 +1000,12 @@ impl Plugin for SauceEq {
             taps.set_bypass(bypass);
             taps.reset();
         }
+    }
+
+    /// The host stopped the audio: every band's live values become `None` at once (the editor
+    /// stops drawing moves no block will update). Allocation-free; no lock.
+    fn deactivate(&mut self) {
+        self.dynamics.publish(|_| None);
     }
 
     /// Changed bands (scaled by Depth) and solo → EQ → output gain,

@@ -408,7 +408,9 @@ fn a10_non_finite_input_clears_the_move_within_a_chunk() {
     for bad in [f32::NAN, f32::INFINITY] {
         let mut p = processor(FS, 1, bell(1e3, 0.0), Some(dynamics(-40.0, -12.0)));
         let input = a3_signal(FS, 0.5);
-        run(&mut p, &input, None, 16, 1);
+        // One chunk short, so with the bad chunk the run keeps a reset twin's stride phase (an
+        // even chunk count): the guard clears the move, not the phase of `REDESIGN_STRIDE`.
+        run(&mut p, &input[..input.len() - 16], None, 16, 1);
         let mut block = tone(FS, 16, &[(0, -28.0)]);
         block[8] = bad;
         run(&mut p, &block, None, 16, 1);

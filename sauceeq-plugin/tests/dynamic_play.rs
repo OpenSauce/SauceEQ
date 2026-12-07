@@ -16,7 +16,6 @@ use std::f64::consts::TAU;
 use nice_plug::context::process::SendEventError;
 use nice_plug::prelude::*;
 use sauceeq_dsp::band::{BandParams, Dynamics, MAX_BANDS};
-use sauceeq_dsp::dynamics::SNAP_DB;
 use sauceeq_dsp::process::EqProcessor;
 use sauceeq_dsp::units::q::q_to_normalized;
 use sauceeq_plugin::{SauceEq, SauceEqParams};
@@ -349,7 +348,9 @@ fn run_checked(
 // Reported = engine: for 2 s of the gated tones, bands 1–3 dynamic (2 and 3 Auto), every
 // block's output and every band's published (move, level, threshold) are bit-equal to a twin
 // engine given the same bands, dynamics and Depth. The run is not vacuous: bands 1–3 move more
-// than 1 dB, take hundreds of distinct values, and Auto's threshold leaves the manual −40.
+// than 1 dB, take more than 50 distinct values each (measured 69 / 526 / 368 with #49's skip
+// and stride 2: the skip holds band 1 for ticks at a time), and Auto's threshold leaves the
+// manual −40.
 #[test]
 fn reported_values_equal_the_engines_every_block() {
     let mut host = Host::new();
@@ -371,7 +372,7 @@ fn reported_values_equal_the_engines_every_block() {
         distinct.sort_unstable();
         distinct.dedup();
         assert!(
-            distinct.len() > 200,
+            distinct.len() > 50,
             "band {}: {} values",
             n + 1,
             distinct.len()
@@ -420,15 +421,16 @@ fn an_automated_range_change_reaches_the_engine_within_one_block() {
 // sent: the twin's moves are scaled by the engine's own law) — the binding claim. The halving
 // (re-stated under the onset bound): the bound limits an attack by the design's speed,
 // not in proportion to the move, so while band 1's first attack is limited the move at 50 % is
-// not half the one at 100 % (blocks 9–11, up to 1.84 dB). Test-side criterion for "limited": the
-// first attack runs from the first non-zero 100 % move until that move first holds still for a
-// block (it reached its target and snapped); every block after it is outside the bound's reach.
-// There: (a)/(c) wherever the 100 % move exceeds 0.5 dB, the 50 % move is within [`SNAP_DB`] of
-// half of it, and exactly half in more than 99 % of those blocks (measured: first attack blocks 9–12, settled from 13;
-// 7 of 1037 blocks differ, by ≤ 0.00099 dB, where a move snaps onto its target — the half
-// move's gap is half as wide, so it snaps a block earlier); (b) in every block after the first
-// attack |move at 50 %| ≤ |move at 100 %|. Inside the limited attack (b) does not hold: blocks
-// 9 and 10 read −1.616 / −1.484 and −3.389 / −3.099 dB (50 % / 100 %).
+// not half the one at 100 % (up to 6.7 dB at block 12). Test-side criterion for "limited": the
+// first attack runs from the first non-zero 100 % move until that move first holds still over
+// two re-design strides of samples (blocks shorter than a stride hold it mid-attack); every
+// block after it is outside the bound's reach. There (#49's skip and stride 2 on; measured:
+// first attack blocks 9–14, settled from 15): (a)/(c) wherever the 100 % move exceeds 0.5 dB,
+// the 50 % move is within [`HALVING_DB`] of half of it (each run's published move may trail its
+// own move by up to the skip; worst 0.03847 dB), and exactly half in more than [`EXACT_PCT`] %
+// of those blocks (943 of 1035); (b) in every block after the first attack |move at 50 %| ≤
+// |move at 100 %|. Inside the limited attack (b) does not hold: block 9 reads −3.233 / −2.967 dB
+// (50 % / 100 %). Without the fallbacks: within `SNAP_DB`, 1030 of 1037 exact.
 #[test]
 fn depth_scales_the_published_move() {
     let (mut half, mut full) = (Host::new(), Host::new());
@@ -448,21 +450,50 @@ fn depth_scales_the_published_move() {
         .iter()
         .position(|&f| f != 0.0)
         .expect("band 1 attacks");
+    // Blocks without a re-design tick (shorter than a stride) hold the move mid-attack: the
+    // attack has settled once the move held still over two strides of samples.
+    let mut still = 0;
     let settled = (onset + 1..moves_f.len())
-        .find(|&i| moves_f[i] == moves_f[i - 1])
+        .find(|&i| {
+            still = if moves_f[i] == moves_f[i - 1] {
+                still + BLOCKS[i % BLOCKS.len()]
+            } else {
+                0
+            };
+            still >= 2 * STRIDE_SAMPLES
+        })
         .expect("the first attack settles");
-    let (mut compared, mut exact) = (0, 0);
+    let (mut compared, mut exact, mut worst) = (0, 0, 0.0f64);
     for (h, f) in moves_h.iter().zip(&moves_f).skip(settled) {
         assert!(h.abs() <= f.abs(), "|{h}| > |{f}|");
         if f.abs() > 0.5 {
-            assert!((h - f / 2.0).abs() <= SNAP_DB, "{h} vs {f}");
+            worst = worst.max((h - f / 2.0).abs());
+            assert!((h - f / 2.0).abs() <= HALVING_DB, "{h} vs {f}");
             exact += usize::from(*h == f / 2.0);
             compared += 1;
         }
     }
+    eprintln!(
+        "depth: first attack blocks {onset}..{settled}; {exact} of {compared} blocks exactly \
+         half, worst {worst:.5} dB"
+    );
+    assert_eq!((onset, settled), (9, 15), "the first attack's blocks");
     assert!(compared > 1000, "{compared} blocks compared");
-    assert!(exact * 100 > compared * 99, "{exact} of {compared} exact");
+    assert!(
+        exact * 100 > compared * EXACT_PCT,
+        "{exact} of {compared} exact"
+    );
 }
+
+/// The engine's re-design stride in samples (16-sample chunks, `REDESIGN_STRIDE` 2).
+const STRIDE_SAMPLES: usize = 32;
+/// The halving's tolerance after the first attack: each run's published move may trail its
+/// own move by up to the skip (`SKIP_SMALL_MOVES_DB`, 0.05 dB), so half the 100 % move and the
+/// 50 % move differ by at most 0.05 + 0.05 / 2 dB.
+const HALVING_DB: f64 = 0.075;
+/// More than this share (%) of the compared blocks is exactly half (measured 943 of 1035,
+/// 91.1 %, worst 0.03847 dB).
+const EXACT_PCT: usize = 90;
 
 // Release reporting: band 1's Dynamic turned off mid-move. Band 1 stays published
 // (`Some`) while it releases, its move falls (never grows) to 0, then it is `None` for good;
@@ -585,9 +616,45 @@ fn a_reactivated_instance_re_sends_its_dynamics() {
     );
 }
 
-// The host's `reset` (after a state load) hands the engine the dynamics before it resets it:
-// band 1's Dynamic turned on, then `reset`, plays bit-equal to a twin given the dynamics before
-// its reset, from the first block.
+// The host stops the audio (`deactivate`): every band reads `None` at once, though bands 1–3
+// were moving; re-activated, the next blocks report again. Every `process` call advances the
+// publication's sequence number by one — the split blocks too, and blocks whose values did not
+// change — so the editor's stale rule never fires while audio runs.
+#[test]
+fn deactivate_publishes_none_and_every_block_advances_the_sequence() {
+    let mut host = Host::new();
+    let mut twin = Twin::new(1.0);
+    moving_set(&host, &mut [&mut twin]);
+    let slots = host.plugin.dynamics_live();
+    let mut at = 0;
+    let mut calls = 0u64;
+    let before = slots.sequence();
+    run_checked(&mut host, &mut twin, &mut at, 50, |_| calls += 1);
+    assert_eq!(calls, 50 * BLOCKS.len() as u64);
+    assert_eq!(slots.sequence() - before, calls, "one per process call");
+    assert!((0..3).all(|i| move_of(host.published(i)).is_some_and(|m| m != 0.0)));
+    host.plugin.deactivate();
+    assert!((0..MAX_BANDS).all(|i| host.published(i).is_none()));
+    // A static instance (no dynamic band) still advances the sequence: the values are
+    // confirmed, not stale.
+    let mut quiet = Host::new();
+    let seq = quiet.plugin.dynamics_live().sequence();
+    for _ in 0..10 {
+        quiet.block(&[0.0; 64]);
+    }
+    assert_eq!(quiet.plugin.dynamics_live().sequence() - seq, 10);
+    host.activate(FS);
+    for _ in 0..150 {
+        host.block(&signal(at, 64));
+        at += 64;
+    }
+    assert!((0..3).all(|i| move_of(host.published(i)).is_some_and(|m| m != 0.0)));
+}
+
+// The host's `reset` (after a state load) hands the engine the dynamics: band 1's Dynamic turned
+// on, then `reset`, plays bit-equal to a twin given the dynamics before its reset, from the
+// first block. (Whether the plug-in syncs before or after resetting the engine is not visible
+// here: both orders leave the engine in the same state.)
 #[test]
 fn reset_hands_the_engine_its_dynamics_first() {
     let mut host = Host::new();

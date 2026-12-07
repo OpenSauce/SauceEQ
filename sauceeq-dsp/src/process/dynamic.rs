@@ -25,18 +25,19 @@ use crate::dynamics::{GainSmoother, SmootherTimes, knee_widening_q, law};
 use crate::units::gain::{GAIN_MAX, GAIN_MIN};
 use std::ops::Range;
 
-/// Fallback 1 (approach §2.9; #49 may set 0.05): a tick skips a band's re-design while the
-/// glide is still, the move is not 0.0 and it moved less than this since its last design.
+/// Fallback 1 (approach §2.9; on since #49, whose 24 moving bands overran the average time
+/// limit): a tick skips a band's re-design while the glide is still, the move still moves, is
+/// not 0.0 and is less than this from the designed move ([`BandDynamics::wants_design`]).
 /// 0.0 never skips.
-const SKIP_SMALL_MOVES_DB: f64 = 0.0;
-/// Fallback 2 (#49 may set 2): a dynamic band steps its detection, law and move on every
-/// `REDESIGN_STRIDE`-th chunk and ramps its coefficients over `REDESIGN_STRIDE · CHUNK`
-/// samples. The glide still steps every chunk.
-const REDESIGN_STRIDE: usize = 1;
+const SKIP_SMALL_MOVES_DB: f64 = 0.05;
+/// Fallback 2 (on since #49, on top of fallback 1: its worst case still overran): a dynamic
+/// band steps its detection, law and move on every `REDESIGN_STRIDE`-th chunk and ramps its
+/// coefficients over `REDESIGN_STRIDE · CHUNK` samples. The glide still steps every chunk.
+const REDESIGN_STRIDE: usize = 2;
 /// A moving band's `Keep` re-designs ramp per sample; `false` exists for the zipper test's
 /// stepped run only.
 const INTERPOLATE: bool = true;
-const _: () = assert!(SKIP_SMALL_MOVES_DB == 0.0 && REDESIGN_STRIDE == 1 && INTERPOLATE);
+const _: () = assert!(SKIP_SMALL_MOVES_DB == 0.05 && REDESIGN_STRIDE == 2 && INTERPOLATE);
 /// The onset bound: per re-design tick a moving band's designed move goes at most
 /// `TAU_BOUND_R · dt / τp` dB towards `g`, `dt` the tick's time step in samples and `τp` the
 /// slowest pole's time constant in samples ([`tau_step`]). A band that changes faster than its
@@ -133,6 +134,9 @@ pub(super) struct BandDynamics {
     times_for: Option<(Dynamics, Shape, f64, f64, f64)>,
     /// The move the band's active sections are designed at (0.0: the static design).
     pub(super) designed: f64,
+    /// The move before this stride tick's smoother step: a move equal to it holds still, so
+    /// the skip lets it land ([`BandDynamics::wants_design`]).
+    held_g: f64,
     readout: DynamicReadout,
     /// The next re-design steps (no ramp): the guard zeroed the sections' state, so the band
     /// recovers like a reset one.
@@ -151,6 +155,7 @@ impl BandDynamics {
         times: SmootherTimes::INSTANT,
         times_for: None,
         designed: 0.0,
+        held_g: 0.0,
         step_next: false,
         readout: DynamicReadout {
             move_db: 0.0,
@@ -328,6 +333,7 @@ impl BandDynamics {
             self.times = smoother_times(&d, now.shape, now.freq_hz, now.q);
             self.times_for = Some(key);
         }
+        self.held_g = self.g();
         if !hold {
             self.smoother.step(target, self.times, dt);
         }
@@ -340,13 +346,15 @@ impl BandDynamics {
     }
 
     /// Whether the move asks for a re-design: it differs from the designed move, unless the
-    /// difference is below `skip_db` and the move is not 0.0 (a move back to 0.0 always
-    /// re-designs, so the band ends exactly static). How far a re-design goes is the onset
-    /// bound's ([`TAU_BOUND_R`]): a designed move that trails by `skip_db` or more re-designs
-    /// each stride tick until within it.
+    /// difference is below `skip_db` while the move still moves and is not 0.0. The difference
+    /// is the designed move against the move, accumulated over the skipped ticks (never one
+    /// tick's step), so a designed move that trails by `skip_db` or more re-designs each stride
+    /// tick, however small the onset bound's step ([`TAU_BOUND_R`]). A move that holds still
+    /// this tick, or is back at 0.0, always re-designs: every band lands on its move exactly,
+    /// and a release ends exactly static.
     pub(super) fn wants_design(&self, skip_db: f64) -> bool {
         let g = self.g();
-        g != self.designed && (g == 0.0 || (g - self.designed).abs() >= skip_db)
+        g != self.designed && (g == 0.0 || g == self.held_g || (g - self.designed).abs() >= skip_db)
     }
 
     /// Whether the next re-design must step (the guard ran since the last tick); consumed by

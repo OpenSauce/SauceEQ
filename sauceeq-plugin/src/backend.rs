@@ -141,6 +141,14 @@ const _: () = assert!(CHOICE_WAIT.as_nanos() < DRAG_SETTLE.as_nanos());
 pub const DRAG_SETTLE: Duration = Duration::from_millis(500);
 const _: () = assert!(DRAG_SETTLE.as_millis() == 500);
 
+/// How long the dynamic bands' published values may go without a new publication before
+/// [`ParamBackend::dynamics_live`] reads every band as `None` (the host stopped calling
+/// `process` without deactivating: nothing moves any more). SauceEQ's own value: longer than
+/// the longest block a host sends (8192 frames at 22.05 kHz, 372 ms), short enough that a
+/// stopped display clears at once to the eye.
+pub const DYNAMICS_STALE: Duration = Duration::from_millis(500);
+const _: () = assert!(DYNAMICS_STALE.as_millis() == 500);
+
 /// The open window as the backend drives it: the editor's context, a fake in tests.
 pub trait WindowPort: Send + Sync {
     /// The window's size now in physical px (its last `Resized`).
@@ -753,6 +761,9 @@ pub struct PluginBackend {
     meter: Option<Arc<MeterPeaks>>,
     /// The dynamic bands' live values; `None` in tests: no audio, every band `None`.
     dynamics: Option<Arc<DynamicsSlots>>,
+    /// The slots' sequence number this backend last saw change, and when (the stale rule,
+    /// [`DYNAMICS_STALE`]); UI thread only, so the lock is never contended.
+    dynamics_seen: Mutex<Option<(u64, Instant)>>,
 }
 
 /// The instance's [`PresetNamePort`]: `params.preset_name` alone, never the window's backend, so
@@ -853,6 +864,7 @@ impl PluginBackend {
             drags_written: AtomicU32::new(0),
             meter: None,
             dynamics: None,
+            dynamics_seen: Mutex::new(None),
         }
     }
 
@@ -1038,6 +1050,27 @@ impl PluginBackend {
         self
     }
 
+    /// [`ParamBackend::dynamics_live`] at the UI clock's `now`: the published values, or `None`
+    /// for every band once the slots' sequence number has stood still for [`DYNAMICS_STALE`]
+    /// (counted from the first read that saw its current value). A new publication shows the
+    /// values again at once.
+    fn dynamics_live_at(&self, band: BandId, now: Instant) -> Option<DynamicsLive> {
+        let slots = self.dynamics.as_ref()?;
+        let seq = slots.sequence();
+        {
+            let mut seen = lock(&self.dynamics_seen);
+            match *seen {
+                Some((s, at)) if s == seq => {
+                    if now.saturating_duration_since(at) >= DYNAMICS_STALE {
+                        return None;
+                    }
+                }
+                _ => *seen = Some((seq, now)),
+            }
+        }
+        slots.read(band.index())
+    }
+
     /// Called on every host poll event: bumps the generation if a host
     /// parameter or the persisted UI state changed behind the UI's back.
     /// Returns whether it did.
@@ -1207,9 +1240,10 @@ impl ParamBackend for PluginBackend {
     }
 
     /// The audio thread's last published values for `band` (`DynamicsSlots::read`: the
-    /// `Acquire` fence, then three relaxed loads; lock-free); `None` without the slots.
+    /// `Acquire` fence, then three relaxed loads); `None` without the slots, and `None` once no
+    /// block has been published for [`DYNAMICS_STALE`] ([`PluginBackend::dynamics_live_at`]).
     fn dynamics_live(&self, band: BandId) -> Option<DynamicsLive> {
-        self.dynamics.as_ref()?.read(band.index())
+        self.dynamics_live_at(band, Instant::now())
     }
 
     fn window_state(&self) -> WindowState {
@@ -3165,6 +3199,38 @@ mod tests {
         assert!((be.read_all().bands[0].params.freq_hz - 2000.0).abs() < 0.01);
     }
 
+    // The editor closing with a panel knob turn held (issue #18): band 1 used, its Gain knob
+    // pressed and turned, then the app dropped as the window's close drops it. The host side sees
+    // the whole gesture on `band_gain_1` — begin, the turn's set, end — and nothing else.
+    #[test]
+    fn closing_the_editor_with_a_knob_held_ends_its_host_gesture() {
+        let (be, rec) = backend(SauceEqParams::default());
+        let be = Arc::new(be);
+        let used = ParamId::Band(b(0), BandParam::Used);
+        be.begin_edit(used);
+        be.set(used, ParamValue::Bool(true));
+        be.end_edit(used);
+        flush_echoes(&rec);
+        assert!(!be.poll_host(), "band 1 used, confirmed");
+        let mut app = sauceeq_ui::app::SauceApp::new(be.clone());
+        lock(&rec.calls).clear();
+        knob(&mut app, KnobId::Gain, KnobAction::BeginEdit);
+        knob(&mut app, KnobId::Gain, KnobAction::Set(0.8));
+        let held = named_calls(&be, &rec);
+        let shape = |calls: &[(&'static str, String, f32)]| -> Vec<(&'static str, String)> {
+            calls.iter().map(|(k, id, _)| (*k, id.clone())).collect()
+        };
+        let gain = || "band_gain_1".to_owned();
+        assert_eq!(shape(&held), [("begin", gain()), ("set", gain())], "held");
+        drop(app);
+        let calls = named_calls(&be, &rec);
+        assert_eq!(
+            shape(&calls),
+            [("begin", gain()), ("set", gain()), ("end", gain())],
+            "the drop ends the gesture"
+        );
+    }
+
     // The nine dynamics ids of band 1 write their host ids in begin/set/end with the host's
     // normalised value: switches 1 / 0; Range 9 dB → 39/60 = 0.65; Threshold −50 dBFS →
     // 30/80 = 0.375; Attack 10 % → 0.1; Release 90 % → 0.9; the corners as log2 Hz over
@@ -3198,6 +3264,92 @@ mod tests {
         for (bp, v, id, n) in cases {
             assert_gesture(band(bp), v, id, n);
         }
+    }
+
+    // `dynamics_live` returns exactly what the audio thread published: bands 3 and 24 their
+    // three values, every other band `None`, a band published `None` again `None`; no host
+    // call. Without the slots (tests, no audio) every band is `None`.
+    #[test]
+    fn dynamics_live_reads_the_published_values() {
+        use crate::dynamics_live::DynamicsTap;
+        use nice_plug_iced::iced::PollSubNotifier;
+        use sauceeq_dsp::process::DynamicReadout;
+        use sauceeq_ui::backend::DynamicsLive;
+        let tap = DynamicsTap::new(PollSubNotifier::new());
+        let (be, rec) = backend(SauceEqParams::default());
+        assert_eq!(be.dynamics_live(b(2)), None, "no slots");
+        let be = be.with_dynamics(tap.shared());
+        let readout = |m, l, t| DynamicReadout {
+            move_db: m,
+            level_db: l,
+            threshold_db: t,
+        };
+        tap.publish(|i| match i {
+            2 => Some(readout(-4.5, -21.25, -30.0)),
+            23 => Some(readout(2.0, -60.5, -47.75)),
+            _ => None,
+        });
+        let live = |m, l, t| DynamicsLive {
+            move_db: m,
+            level_dbfs: l,
+            threshold_dbfs: t,
+        };
+        assert_eq!(be.dynamics_live(b(2)), Some(live(-4.5, -21.25, -30.0)));
+        assert_eq!(be.dynamics_live(b(23)), Some(live(2.0, -60.5, -47.75)));
+        assert!(
+            (0..24)
+                .filter(|&i| i != 2 && i != 23)
+                .all(|i| be.dynamics_live(b(i)).is_none())
+        );
+        tap.publish(|i| (i == 23).then(|| readout(1.0, -61.0, -47.75)));
+        assert_eq!(be.dynamics_live(b(2)), None, "released to static");
+        assert_eq!(be.dynamics_live(b(23)), Some(live(1.0, -61.0, -47.75)));
+        assert!(lock(&rec.calls).is_empty(), "no host call");
+    }
+
+    // The stale rule on the UI's clock: blocks published every 400 ms (longer than the longest
+    // host block) keep band 3's values; with no publication for 600 ms every band reads `None`
+    // (499 ms still reads them, 500 ms does not); the next publication, even with unchanged
+    // values, shows them again at once.
+    #[test]
+    fn dynamics_live_goes_none_when_publications_stop() {
+        use crate::dynamics_live::DynamicsTap;
+        use nice_plug_iced::iced::PollSubNotifier;
+        use sauceeq_dsp::process::DynamicReadout;
+        let tap = DynamicsTap::new(PollSubNotifier::new());
+        let (be, _rec) = backend(SauceEqParams::default());
+        let be = be.with_dynamics(tap.shared());
+        let ms = Duration::from_millis;
+        let block = || {
+            tap.publish(|i| {
+                (i == 2).then_some(DynamicReadout {
+                    move_db: -4.5,
+                    level_db: -21.25,
+                    threshold_db: -30.0,
+                })
+            });
+        };
+        let t0 = Instant::now();
+        block();
+        assert!(be.dynamics_live_at(b(2), t0).is_some());
+        for k in 1..=5 {
+            block();
+            assert!(
+                be.dynamics_live_at(b(2), t0 + ms(400 * k)).is_some(),
+                "block {k}"
+            );
+        }
+        let last = t0 + ms(2000);
+        assert!(be.dynamics_live_at(b(2), last + ms(499)).is_some());
+        assert_eq!(be.dynamics_live_at(b(2), last + ms(500)), None);
+        assert_eq!(be.dynamics_live_at(b(2), last + ms(600)), None);
+        assert!((0..24).all(|i| be.dynamics_live_at(b(i), last + ms(600)).is_none()));
+        block();
+        assert_eq!(
+            be.dynamics_live_at(b(2), last + ms(601)).map(|l| l.move_db),
+            Some(-4.5),
+            "a new block reports again"
+        );
     }
 
     // A host change to band 24's Range (watch slot 23 · 16 + 9 = 377) is reported by
@@ -3251,79 +3403,6 @@ mod tests {
                 .all(|d| sauceeq_ui::preset::stored_dynamics_same(d, &defaults)),
             "a fresh instance reads the defaults"
         );
-    }
-
-    // The editor closing with a panel knob turn held (issue #18): band 1 used, its Gain knob
-    // pressed and turned, then the app dropped as the window's close drops it. The host side sees
-    // the whole gesture on `band_gain_1` — begin, the turn's set, end — and nothing else.
-    #[test]
-    fn closing_the_editor_with_a_knob_held_ends_its_host_gesture() {
-        let (be, rec) = backend(SauceEqParams::default());
-        let be = Arc::new(be);
-        let used = ParamId::Band(b(0), BandParam::Used);
-        be.begin_edit(used);
-        be.set(used, ParamValue::Bool(true));
-        be.end_edit(used);
-        flush_echoes(&rec);
-        assert!(!be.poll_host(), "band 1 used, confirmed");
-        let mut app = sauceeq_ui::app::SauceApp::new(be.clone());
-        lock(&rec.calls).clear();
-        knob(&mut app, KnobId::Gain, KnobAction::BeginEdit);
-        knob(&mut app, KnobId::Gain, KnobAction::Set(0.8));
-        let held = named_calls(&be, &rec);
-        let shape = |calls: &[(&'static str, String, f32)]| -> Vec<(&'static str, String)> {
-            calls.iter().map(|(k, id, _)| (*k, id.clone())).collect()
-        };
-        let gain = || "band_gain_1".to_owned();
-        assert_eq!(shape(&held), [("begin", gain()), ("set", gain())], "held");
-        drop(app);
-        let calls = named_calls(&be, &rec);
-        assert_eq!(
-            shape(&calls),
-            [("begin", gain()), ("set", gain()), ("end", gain())],
-            "the drop ends the gesture"
-        );
-    }
-
-    // `dynamics_live` returns exactly what the audio thread published: bands 3 and 24 their
-    // three values, every other band `None`, a band published `None` again `None`; no host
-    // call. Without the slots (tests, no audio) every band is `None`.
-    #[test]
-    fn dynamics_live_reads_the_published_values() {
-        use crate::dynamics_live::DynamicsTap;
-        use nice_plug_iced::iced::PollSubNotifier;
-        use sauceeq_dsp::process::DynamicReadout;
-        use sauceeq_ui::backend::DynamicsLive;
-        let tap = DynamicsTap::new(PollSubNotifier::new());
-        let (be, rec) = backend(SauceEqParams::default());
-        assert_eq!(be.dynamics_live(b(2)), None, "no slots");
-        let be = be.with_dynamics(tap.shared());
-        let readout = |m, l, t| DynamicReadout {
-            move_db: m,
-            level_db: l,
-            threshold_db: t,
-        };
-        tap.publish(|i| match i {
-            2 => Some(readout(-4.5, -21.25, -30.0)),
-            23 => Some(readout(2.0, -60.5, -47.75)),
-            _ => None,
-        });
-        let live = |m, l, t| DynamicsLive {
-            move_db: m,
-            level_dbfs: l,
-            threshold_dbfs: t,
-        };
-        assert_eq!(be.dynamics_live(b(2)), Some(live(-4.5, -21.25, -30.0)));
-        assert_eq!(be.dynamics_live(b(23)), Some(live(2.0, -60.5, -47.75)));
-        assert!(
-            (0..24)
-                .filter(|&i| i != 2 && i != 23)
-                .all(|i| be.dynamics_live(b(i)).is_none())
-        );
-        tap.publish(|i| (i == 23).then(|| readout(1.0, -61.0, -47.75)));
-        assert_eq!(be.dynamics_live(b(2)), None, "released to static");
-        assert_eq!(be.dynamics_live(b(23)), Some(live(1.0, -61.0, -47.75)));
-        assert!(lock(&rec.calls).is_empty(), "no host call");
     }
 
     const _: fn() = || {

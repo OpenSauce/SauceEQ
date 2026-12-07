@@ -196,6 +196,185 @@ fn b2_skipping_small_moves_stays_accurate() {
     a5_releases(skip);
 }
 
+/// The release to 0 (47b review): the band (T −40, R −12, attack 0 %, release `release_pct`)
+/// at its full move under −28 dBFS for 0.3 s, then the tone drops to −50 dBFS for 11.7 s and the
+/// move releases to exactly 0.0, in 16-sample blocks. Returns the output, the designed move
+/// after each block and the input.
+fn release_run(t: Tuning, release_pct: f64) -> (Vec<f32>, Vec<f64>, Vec<f32>) {
+    let drop = secs(0.3);
+    let input = sine(secs(12.0), |i| if i < drop { -28.0 } else { -50.0 });
+    let mut p = processor(t, bell(0.0), dynamics(-40.0, -12.0, 0.0, release_pct), 1);
+    let (out, moves) = run(&mut p, &input, CHUNK);
+    assert!(moves[drop / CHUNK - 1] < -11.9, "{t:?}: full move first");
+    assert_eq!(
+        *moves.last().unwrap(),
+        0.0,
+        "{t:?}: released to exactly 0.0"
+    );
+    (out, moves, input)
+}
+
+/// What the skip does to a release to 0, in dB re the released tone's peak (−50 dBFS), over
+/// the release (from the drop to the end): `zipper` — the run against the same cascade
+/// re-designed every sample along its own designed moves (as [`zipper_db`]), and the largest
+/// sample-to-sample step of that error; `off` — the run against the skip-off run, and the
+/// largest sample-to-sample step of that difference (a click when a skipped move lands);
+/// `landing` — the largest designed-move change of one tick in the release's last 0.5 dB, in dB.
+struct ReleaseZipper {
+    zipper: f64,
+    zipper_step: f64,
+    off: f64,
+    off_step: f64,
+    landing: f64,
+}
+
+fn release_zipper(t: Tuning, release_pct: f64) -> ReleaseZipper {
+    let (out, moves, input) = release_run(t, release_pct);
+    let (off_out, _, _) = release_run(tuning(0.0, 1, true), release_pct);
+    let from = secs(0.3);
+    let len = t.ramp_len();
+    let mut state = [[0.0f64; 2]; 8];
+    let (mut prev, mut cur) = (0.0, 0.0);
+    let (mut zipper, mut zipper_step, mut off, mut off_step) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut last_e, mut last_d) = (0.0, 0.0);
+    for (n, (&x, &y)) in input.iter().zip(&out).enumerate() {
+        let j = n % len;
+        if j == 0 {
+            prev = cur;
+            cur = moves[n / CHUNK];
+        }
+        let gain = prev + (cur - prev) * (j + 1) as f64 / len as f64;
+        let sections = filter::design(&bell(gain), DESIGN, FS).unwrap();
+        let mut v = f64::from(x);
+        for (s, z) in sections.as_slice().iter().zip(state.iter_mut()) {
+            let w = s.b0 * v + z[0];
+            z[0] = s.b1 * v - s.a1 * w + z[1];
+            z[1] = s.b2 * v - s.a2 * w;
+            v = w;
+        }
+        let e = f64::from(y) - v;
+        let d = f64::from(y) - f64::from(off_out[n]);
+        if n >= from {
+            zipper = zipper.max(e.abs());
+            zipper_step = zipper_step.max((e - last_e).abs());
+            off = off.max(d.abs());
+            off_step = off_step.max((d - last_d).abs());
+        }
+        (last_e, last_d) = (e, d);
+    }
+    let landing = moves[from / CHUNK..]
+        .windows(2)
+        .filter(|w| w[0] > -0.5)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f64, f64::max);
+    let db = |x: f64| 20.0 * (x / 10f64.powf(-50.0 / 20.0)).log10();
+    ReleaseZipper {
+        zipper: db(zipper),
+        zipper_step: db(zipper_step),
+        off: db(off),
+        off_step: db(off_step),
+        landing,
+    }
+}
+
+/// The skip's release to 0 at release 0, 50 and 100 % (measured 2026-12-07, dB re the −50 dBFS
+/// tone): each skipped move lands as one ramped step of just over 0.05 dB (0.0511 / 0.0503 /
+/// 0.0502 dB; skip off 0.0015 / 0.0010 / 0.0010, `SNAP_DB`), the last one onto exactly 0.0.
+/// The zipper against the per-sample design is −55.55 / −49.07 / −49.31 dB (largest sample step
+/// −52.96 / −48.02 / −60.24; skip off −82.71 / −81.49 / −78.30), against the skip-off run
+/// −44.88 / −44.88 / −44.86 dB (the 0.05 dB lag itself; largest step −61.64 / −62.56 /
+/// −60.29). Stepping every tick without the skip is −62.68 / −70.16 / −74.53 dB: on a release
+/// the skip's rarer 0.05 dB landings zip more than stepping its 0.001 dB ticks. With stride 2 as
+/// well (the shipped tuning): zipper −46.29 / −57.61 / −69.42 dB (largest step −51.20 / −62.37 /
+/// −79.16), against skip off −44.91 / −44.84 / −44.83 (largest step −62.62 / −62.53 / −62.51),
+/// landing 0.0518 / 0.0507 / 0.0502 dB. Pinned for both: zipper ≤ −45 dB, against skip off
+/// ≤ −44 dB, largest steps ≤ −45 dB, landing ≤ 0.052 dB.
+#[test]
+fn b2_the_skip_on_a_release_to_0() {
+    for release_pct in [0.0, 50.0, 100.0] {
+        let on = release_zipper(tuning(0.05, 1, true), release_pct);
+        let both = release_zipper(tuning(0.05, 2, true), release_pct);
+        let base = release_zipper(tuning(0.0, 1, true), release_pct);
+        let stepped = release_zipper(tuning(0.0, 1, false), release_pct);
+        println!(
+            "release {release_pct} %: skip and stride 2: zipper {:.2} dB (largest step {:.2} \
+             dB), against skip off {:.2} dB (largest step {:.2} dB), landing {:.4} dB",
+            both.zipper, both.zipper_step, both.off, both.off_step, both.landing
+        );
+        println!(
+            "release {release_pct} %: skip on: zipper {:.2} dB (largest step {:.2} dB), against \
+             skip off {:.2} dB (largest step {:.2} dB), landing {:.4} dB; skip off: zipper {:.2} \
+             dB (largest step {:.2} dB), landing {:.4} dB; stepped: zipper {:.2} dB",
+            on.zipper,
+            on.zipper_step,
+            on.off,
+            on.off_step,
+            on.landing,
+            base.zipper,
+            base.zipper_step,
+            base.landing,
+            stepped.zipper
+        );
+        for (name, r) in [("skip", &on), ("skip and stride 2", &both)] {
+            let t = format!("{release_pct} % {name}");
+            assert!(r.zipper <= -45.0, "{t}: {:.2}", r.zipper);
+            assert!(r.zipper_step <= -45.0, "{t}: {:.2}", r.zipper_step);
+            assert!(r.off <= -44.0, "{t}: {:.2}", r.off);
+            assert!(r.off_step <= -45.0, "{t}: {:.2}", r.off_step);
+            assert!(r.landing <= 0.052, "{t}: {:.4}", r.landing);
+        }
+        let t = release_pct;
+        assert!(base.landing <= 0.002, "{t}: {:.4}", base.landing);
+    }
+}
+
+/// A slow bounded band with the skip on: a 12 Hz Bell, Q 10, 96 dB/oct, static 0 dB, boosting (T −60,
+/// R +6, attack 0 %) under a steady tone far over its threshold. Its slow poles hold the
+/// onset bound's step below the skip's 0.05 dB for many ticks; the designed move still trails
+/// the move by 0.05 dB or more there, so it re-designs on every tick and lands on the move
+/// exactly once the move holds still. With the skip alone and with stride 2 as well (the
+/// shipped tuning; a stride tick's step is twice as large there).
+#[test]
+fn b2_a_slow_bounded_band_reaches_its_move_with_the_skip_on() {
+    let band = BandParams {
+        freq_hz: 12.0,
+        q: 10.0,
+        slope: Slope::DbPerOct(96.0),
+        ..bell(0.0)
+    };
+    let input: Vec<f32> = (0..secs(4.0))
+        .map(|i| (0.1 * (2.0 * PI * 12.0 * i as f64 / FS).sin()) as f32)
+        .collect();
+    for t in [tuning(0.05, 1, true), tuning(0.05, 2, true)] {
+        let mut p = processor(t, band, dynamics(-60.0, 6.0, 0.0, 0.0), 1);
+        let mut out = input.clone();
+        let (mut small, mut last) = (0, 0.0);
+        let mut landed = None;
+        for (k, buf) in out.chunks_mut(CHUNK).enumerate() {
+            p.process(&mut [buf]);
+            let d = &p.bands[SLOT].dynamics;
+            let step = d.designed - last;
+            if step > 0.0 && step < 0.05 && d.g() - d.designed >= 0.05 {
+                small += 1;
+            }
+            if landed.is_none() && d.designed == d.g() && d.g() > 5.0 {
+                landed = Some(k);
+            }
+            last = d.designed;
+        }
+        let d = &p.bands[SLOT].dynamics;
+        println!(
+            "slow band {t:?}: {small} ticks stepped < 0.05 dB while trailing; landed at chunk \
+             {landed:?}, move {} designed {}",
+            d.g(),
+            d.designed
+        );
+        assert!(small >= 100, "{t:?}: {small}");
+        assert!(landed.is_some(), "{t:?}: landed");
+        assert_eq!(d.designed.to_bits(), d.g().to_bits(), "{t:?}: on the move");
+    }
+}
+
 #[test]
 fn b3_stride_2() {
     let stride = tuning(0.0, 2, true);
@@ -402,7 +581,12 @@ fn c3_the_guards_step_flag_lives_one_tick() {
         p.process(&mut [&mut buf[1..]]);
     }
     let (k, len) = first.expect("the band moves");
-    assert_eq!(len, CHUNK, "the first re-design (chunk {k}) ramps");
+    // A ramp over one stride (a step would be 0).
+    assert_eq!(
+        len,
+        Tuning::DEFAULT.ramp_len(),
+        "the first re-design (chunk {k}) ramps"
+    );
 }
 
 /// b4's signal: 50 ms at −80 dBFS (the band settles at rest, its fade-in over), then −28.
@@ -519,7 +703,8 @@ fn b5_the_ramp_ends_on_the_new_set_and_advances_once_per_sample() {
     assert_eq!(ramped.state[0][0], plain.state[0][0]);
     assert_eq!(ramped.ramp.len, 0);
     assert_eq!(ramped.sections, new);
-    // After a ramped chunk the set is `design(effective)` verbatim.
+    // After a ramped chunk the set is `design(effective)` verbatim, at the designed move (the
+    // skip may leave it short of `g`).
     let mut p = processor(
         Tuning::DEFAULT,
         bell(0.0),
@@ -528,13 +713,14 @@ fn b5_the_ramp_ends_on_the_new_set_and_advances_once_per_sample() {
     );
     let input = sine(secs(0.05), |_| -28.0);
     let mut moved = 0;
-    for buf in input.chunks(CHUNK) {
+    // Blocks of one stride: the ramp a stride tick starts ends with the block.
+    for buf in input.chunks(Tuning::DEFAULT.ramp_len()) {
         let mut buf = buf.to_vec();
         p.process(&mut [&mut buf]);
         let band = &p.bands[SLOT];
         let effective = band
             .dynamics
-            .effective_at(&band.glide.unwrap(), band.dynamics.g());
+            .effective_at(&band.glide.unwrap(), band.dynamics.designed);
         let design: Sections = filter::design(&effective, DESIGN, FS).unwrap();
         assert_eq!(band.active.sections, design);
         assert_eq!(band.active.ramp.len, 0);
@@ -1427,8 +1613,9 @@ fn t90_ms(band: BandParams, attack_pct: f64, move_db: f64) -> f64 {
 }
 
 /// The attack's cost of the onset bound, as upper limits: each row's t90 (ms, [`t90_ms`]) at
-/// attack 0 % and 50 % for −12, −30 and +12 dB moves, measured with the bound (2026-12-07) plus
-/// one chunk (0.333 ms). A change that slows an attack further fails here.
+/// attack 0 % and 50 % for −12, −30 and +12 dB moves, measured with the bound and the #49
+/// fallbacks (2026-12-07) plus one chunk (0.333 ms). A change that slows an attack further
+/// fails here.
 #[test]
 fn attack_t90_with_the_onset_bound_stays_within_its_measured_limits() {
     let at = |freq_hz: f64, q: f64, slope: f32, shape: Shape| BandParams {
@@ -1490,13 +1677,17 @@ fn attack_t90_with_the_onset_bound_stays_within_its_measured_limits() {
 }
 
 /// [`attack_t90_with_the_onset_bound_stays_within_its_measured_limits`]: measured t90 in ms,
-/// `[attack 0 %, 50 %][−12, −30, +12 dB]`.
-const T90_BELL_1K: [[f64; 3]; 2] = [[2.67, 2.67, 2.67], [8.00, 8.00, 8.00]];
-const T90_BELL_300: [[f64; 3]; 2] = [[1.67, 7.67, 2.33], [11.67, 11.67, 11.67]];
-const T90_BELL_100: [[f64; 3]; 2] = [[4.33, 22.33, 6.00], [15.33, 22.33, 15.33]];
-const T90_LS_100: [[f64; 3]; 2] = [[3.67, 6.67, 4.67], [8.33, 8.67, 8.33]];
-const T90_BELL_30: [[f64; 3]; 2] = [[14.00, 72.33, 19.33], [14.33, 72.67, 19.33]];
-const T90_BELL_1K_96: [[f64; 3]; 2] = [[17.67, 41.67, 19.00], [17.67, 41.67, 19.00]];
+/// `[attack 0 %, 50 %][−12, −30, +12 dB]`, with the skip (0.05 dB) and stride 2 on (#49; the
+/// move steps every 32 samples). Without them (47c): Bell 1 kHz 0 % −30 2.67, Bell 300 Hz
+/// [[1.67, 7.67, 2.33], [11.67, ×3]], Bell 100 Hz [[4.33, 22.33, 6.00], [15.33, 22.33, 15.33]],
+/// LS 100 Hz [[3.67, 6.67, 4.67], [8.33, 8.67, 8.33]], Bell 30 Hz [[14.00, 72.33, 19.33],
+/// [14.33, 72.67, 19.33]], Bell 1 kHz Q8 96 [[17.67, 41.67, 19.00], ×2].
+const T90_BELL_1K: [[f64; 3]; 2] = [[2.67, 3.33, 2.67], [8.00, 8.00, 8.00]];
+const T90_BELL_300: [[f64; 3]; 2] = [[2.00, 8.67, 2.67], [12.00, 12.00, 12.00]];
+const T90_BELL_100: [[f64; 3]; 2] = [[4.67, 22.67, 6.67], [15.33, 22.67, 15.33]];
+const T90_LS_100: [[f64; 3]; 2] = [[3.33, 6.67, 4.67], [8.00, 8.67, 8.00]];
+const T90_BELL_30: [[f64; 3]; 2] = [[14.00, 73.33, 19.33], [14.00, 73.33, 19.33]];
+const T90_BELL_1K_96: [[f64; 3]; 2] = [[18.00, 42.00, 19.33], [18.00, 42.00, 19.33]];
 
 /// The slowest pole in the legal range (every gain shape at 10 and 20 Hz, Q 0.025 … 40, its
 /// slopes up to 96 dB/oct, ±30 dB, 48 kHz) and so the slowest bounded move: the full 60 dB

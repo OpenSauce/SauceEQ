@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use nice_plug::context::process::SendEventError;
 use nice_plug::prelude::*;
 use sauceeq_dsp::analyzer::Resolution;
+use sauceeq_dsp::units::q::q_to_normalized;
 use sauceeq_plugin::SauceEq;
 use sauceeq_plugin::audio::{AnalyzerTaps, NOTIFY_EVERY_SAMPLES, take_consumers, tap_capacity};
 use sauceeq_ui::analyzer_view::{AnalyzerView, SampleSource};
@@ -628,6 +629,341 @@ fn all_24_bands_dynamic_under_assert_no_alloc() {
     assert!(
         reported > DYNAMIC_BLOCKS - 100,
         "{reported} blocks reported"
+    );
+}
+
+// --- 24 moving dynamic bands against the real-time limits (#49) ----------------------------
+
+/// The engine's re-design ticks per 64-sample block: one every `REDESIGN_STRIDE` (2) chunks of
+/// `CHUNK` (16) samples.
+const TICKS_PER_BLOCK: u64 = (BLOCK / 32) as u64;
+/// Every band re-designs on every tick: the per-block count of a band set that never rests
+/// (the skip lets a band rest between ticks, so no case asserts it as a floor).
+const REDESIGNS_MIN: u64 = BANDS as u64 * TICKS_PER_BLOCK;
+/// Every tick of every band designs twice (the onset bound designed the move once more at a
+/// smaller step): the per-block ceiling.
+const REDESIGNS_MAX: u64 = 2 * REDESIGNS_MIN;
+const _: () = assert!(REDESIGNS_MIN == 48 && REDESIGNS_MAX == 96);
+
+/// One timed case: per-block wall time and re-design count over [`SECONDS`] s.
+struct DynamicRun {
+    times: Vec<Duration>,
+    redesigns: Vec<u64>,
+}
+
+/// `tones` sine tones, tone `k` at `hz[k]` with amplitude `amp(k, t)` (t in seconds), summed
+/// into both channels of one block starting at sample `from`. Phases run from sample 0.
+fn tones(buffer: &mut Buffer, from: usize, hz: &[f64], amp: impl Fn(usize, f64) -> f64) {
+    let fs = f64::from(SAMPLE_RATE);
+    let [left, right] = buffer.as_slice() else {
+        panic!("stereo");
+    };
+    for (j, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+        let n = (from + j) as f64;
+        let t = n / fs;
+        let x: f64 = hz
+            .iter()
+            .enumerate()
+            .map(|(k, &f)| amp(k, t) * (std::f64::consts::TAU * f * t).sin())
+            .sum();
+        *l = x as f32;
+        *r = x as f32;
+    }
+}
+
+/// [`SECONDS`] s of `signal` through `Plugin::process` ([`timed_dynamic_run_for`]).
+fn timed_dynamic_run(plugin: &mut SauceEq, signal: impl Fn(&mut Buffer, usize)) -> DynamicRun {
+    timed_blocks(plugin, SECONDS * SAMPLE_RATE as usize / BLOCK, signal)
+}
+
+/// `blocks` blocks of `signal`: each block's re-design count.
+fn timed_dynamic_run_for(
+    plugin: &mut SauceEq,
+    blocks: usize,
+    signal: impl Fn(&mut Buffer, usize),
+) -> Vec<u64> {
+    timed_blocks(plugin, blocks, signal).redesigns
+}
+
+/// Runs `blocks` blocks of `signal` (given the block's buffer and its first sample's index)
+/// through `Plugin::process`, every call inside `assert_no_alloc`, recording each block's time
+/// and the engine's re-design count delta; the output stays finite.
+fn timed_blocks(
+    plugin: &mut SauceEq,
+    blocks: usize,
+    signal: impl Fn(&mut Buffer, usize),
+) -> DynamicRun {
+    let mut real = vec![vec![0.0f32; BLOCK]; CHANNELS];
+    let mut buffer = stereo_buffer(&mut real);
+    let mut aux = AuxiliaryBuffers {
+        inputs: &mut [],
+        outputs: &mut [],
+    };
+    let mut context = TestProcessContext {
+        transport: Transport::new(SAMPLE_RATE),
+    };
+    let mut times = Vec::with_capacity(blocks);
+    let mut redesigns = Vec::with_capacity(blocks);
+    for block in 0..blocks {
+        signal(&mut buffer, block * BLOCK);
+        let before = plugin.redesigns();
+        let elapsed = assert_no_alloc(|| {
+            let started = Instant::now();
+            plugin.process(&mut buffer, &mut aux, &mut context);
+            started.elapsed()
+        });
+        times.push(elapsed);
+        redesigns.push(plugin.redesigns().wrapping_sub(before));
+        assert!(
+            buffer
+                .as_slice()
+                .iter()
+                .flat_map(|c| c.iter())
+                .all(|s| s.is_finite()),
+            "block {block}"
+        );
+    }
+    DynamicRun { times, redesigns }
+}
+
+impl DynamicRun {
+    /// Prints the times and the count distribution after `warmup` blocks, asserts no block
+    /// after it re-designs more than [`REDESIGNS_MAX`] times, and the time limits: a release
+    /// build off CI average < budget / 10, p99 < budget / 2 (on CI the stress run's margins); a
+    /// debug build reports its times only. Returns the counts after the warm-up.
+    fn check(&self, name: &str, warmup: usize) -> &[u64] {
+        let budget = Duration::from_secs_f32(BLOCK as f32 / SAMPLE_RATE);
+        let blocks = self.times.len();
+        let total: Duration = self.times.iter().sum();
+        let mut sorted = self.times.clone();
+        sorted.sort_unstable();
+        let p99 = sorted[((sorted.len() - 1) as f64 * 0.99) as usize];
+        let max = sorted[sorted.len() - 1];
+        let avg = total / blocks as u32;
+        let counted = self
+            .redesigns
+            .get(warmup..)
+            .expect("warm-up inside the run");
+        let lo = counted.iter().copied().min().expect("blocks");
+        let hi = counted.iter().copied().max().expect("blocks");
+        let mean = counted.iter().sum::<u64>() as f64 / counted.len() as f64;
+        let at_max = counted.iter().filter(|&&n| n == REDESIGNS_MAX).count();
+        let at_min = counted.iter().filter(|&&n| n == REDESIGNS_MIN).count();
+        let mut deciles = counted.to_vec();
+        deciles.sort_unstable();
+        let dec: Vec<u64> = (0..=10)
+            .map(|d| deciles[(deciles.len() - 1) * d / 10])
+            .collect();
+        eprintln!(
+            "{name} ({}): {blocks} blocks of {BLOCK} @ {SAMPLE_RATE} Hz, {BANDS} dynamic bands: \
+             avg {:.1} us, p99 {:.1} us, max {:.1} us (budget {:.1} us); re-designs per block \
+             after {warmup} warm-up blocks: min {lo}, max {hi}, mean {mean:.2}, deciles {dec:?}, \
+             {at_min} blocks at {REDESIGNS_MIN}, {at_max} at {REDESIGNS_MAX}, first blocks {:?}",
+            alloc_guard::PROFILE,
+            avg.as_secs_f64() * 1e6,
+            p99.as_secs_f64() * 1e6,
+            max.as_secs_f64() * 1e6,
+            budget.as_secs_f64() * 1e6,
+            &self.redesigns[..warmup.min(blocks)],
+        );
+        for (i, &n) in counted.iter().enumerate() {
+            assert!(
+                n <= REDESIGNS_MAX,
+                "{name}: block {}: {n} re-designs",
+                i + warmup
+            );
+        }
+        if cfg!(not(debug_assertions)) {
+            let ci = std::env::var_os("CI").is_some();
+            let (margin, p99_margin): (u32, u32) = if ci { (2, 1) } else { (10, 2) };
+            assert!(
+                avg * margin < budget,
+                "{name}: average block {avg:?} is not under 1 / {margin} of the {budget:?} budget"
+            );
+            assert!(
+                p99 * p99_margin < budget,
+                "{name}: p99 block {p99:?} is not under 1 / {p99_margin} of the {budget:?} budget"
+            );
+        }
+        counted
+    }
+}
+
+/// The gain shapes Case I cycles: Bell, Low Shelf, High Shelf, Tilt Shelf, Even Tilt.
+const GAIN_SHAPES: [f32; 5] = [0.0, 1.0, 3.0, 7.0, 8.0];
+/// Blocks before the count is asserted: the 10 ms fade-in from Off (7.5 blocks) and the first
+/// attack.
+const DYNAMIC_WARMUP: usize = 40;
+
+/// Case I's mean re-designs per block after the warm-up lies in this range (measured 2.29;
+/// 3.08 with stride 1, 96.30 without the skip): the skip leaves a slowly moving band
+/// un-designed for ticks at a time, and a block may design nothing at all (measured min 0).
+const CASE_I_MEAN: std::ops::Range<f64> = 1.5..2.75;
+
+/// Case I (#49): 24 bands of gain shapes only ([`GAIN_SHAPES`] in turn) at 96 dB/oct,
+/// 30 Hz … 12.5 kHz (×1.3), ±3 dB, all Dynamic with Free detectors, odd bands on a manual
+/// threshold of −35 dBFS with Range −30 dB, even bands on Auto with Range +30 dB, attack and
+/// release 100 %. Band n's Free detector hears 0.95 … 1.06 × 1 kHz · 1.12^(n−1), and the input is
+/// one tone per band at that frequency: on the manual bands rising from −42 to −18 dBFS over the
+/// 10 s, on the Auto bands falling from −18 to −42 dBFS, so every detector's level keeps
+/// changing inside the law's 1:1 region (the Auto threshold's estimate falls slower than the
+/// level) and no move settles. The detectors sit at 1 kHz and up because a detector's hold is a
+/// period of its lowest frequency: below a few hundred Hz a held level lets a move settle for
+/// whole blocks. After the warm-up no block re-designs more than 96 times (measured max 48,
+/// deciles 0 0 0 1 1 1 2 2 3 5 48) and the mean is [`CASE_I_MEAN`]'s: with the skip on there is
+/// no per-block floor.
+/// Times: see [`DynamicRun::check`].
+#[test]
+fn case_i_24_moving_dynamic_bands_fit_the_budget() {
+    let mut plugin = activated();
+    let _consumers = take_consumers(plugin.analyzer_consumers()).expect("activate published them");
+    let params = HostParams::of(&plugin);
+    let mut hz = [0.0f64; BANDS];
+    for n in 1..=BANDS {
+        let f = 30.0 * 1.3f64.powi(n as i32 - 1);
+        let det = 1000.0 * 1.12f64.powi(n as i32 - 1);
+        hz[n - 1] = det;
+        params.set(&format!("band_used_{n}"), 1.0);
+        params.set(&format!("band_shape_{n}"), GAIN_SHAPES[(n - 1) % 5]);
+        params.set(&format!("band_slope_{n}"), 9.0);
+        params.set(&format!("band_freq_{n}"), (f as f32).log2());
+        params.set(
+            &format!("band_gain_{n}"),
+            if n % 2 == 0 { 3.0 } else { -3.0 },
+        );
+        params.set(&format!("band_dyn_{n}"), 1.0);
+        params.set(&format!("band_auto_{n}"), f32::from(u8::from(n % 2 == 0)));
+        params.set(&format!("band_threshold_{n}"), -35.0);
+        params.set(
+            &format!("band_range_{n}"),
+            if n % 2 == 0 { 30.0 } else { -30.0 },
+        );
+        params.set(&format!("band_det_free_{n}"), 1.0);
+        params.set(&format!("band_det_low_{n}"), (det * 0.95).log2() as f32);
+        params.set(&format!("band_det_high_{n}"), (det * 1.06).log2() as f32);
+        params.set(&format!("band_attack_{n}"), 100.0);
+        params.set(&format!("band_release_{n}"), 100.0);
+    }
+    let run = timed_dynamic_run(&mut plugin, |buffer, from| {
+        tones(buffer, from, &hz, |k, t| {
+            let ramp = t / SECONDS as f64;
+            let db = if k % 2 == 0 {
+                -42.0 + 24.0 * ramp
+            } else {
+                -18.0 - 24.0 * ramp
+            };
+            10f64.powf(db / 20.0)
+        });
+    });
+    let counted = run.check("Case I", DYNAMIC_WARMUP);
+    let mean = counted.iter().sum::<u64>() as f64 / counted.len() as f64;
+    assert!(CASE_I_MEAN.contains(&mean), "Case I: mean {mean:.2}");
+}
+
+/// Case II (the worst: the onset bound limiting the attack): 24 Bells at 96 dB/oct,
+/// 12 Hz … 70 Hz (×1.08), Q 10 … 38 (×1.06), all boosting (+3 dB, Range +30 dB), attack 0 %,
+/// release 50 %, manual threshold −57 dBFS, on their own detectors. The input is one tone per
+/// band at its frequency, its level swinging between −51 and −33 dBFS on a 0.7 Hz sine (a
+/// different phase per band). A boost that grows slows its own design's poles, so while a
+/// band's move grows the onset bound designs each tick twice, and these slow designs keep the
+/// designed move trailing by more than the skip on most ticks. After the warm-up every block
+/// re-designs at least [`CASE_II_FLOOR`] times, at most twice per band and tick (≤ 96); the
+/// ceiling is reached in more than a fifth of the blocks and the mean is above 75 (measured
+/// 2078 of 7460, mean 78.47; without the fallbacks 2083 at 192, mean 159.93).
+/// Times: see [`DynamicRun::check`].
+#[test]
+fn case_ii_24_bounded_boosts_fit_the_budget() {
+    let mut plugin = activated();
+    let _consumers = take_consumers(plugin.analyzer_consumers()).expect("activate published them");
+    let params = HostParams::of(&plugin);
+    let mut hz = [0.0f64; BANDS];
+    for n in 1..=BANDS {
+        let f = 12.0 * 1.08f64.powi(n as i32 - 1);
+        hz[n - 1] = f;
+        let q = 10.0 * 1.06f64.powi(n as i32 - 1);
+        params.set(&format!("band_used_{n}"), 1.0);
+        params.set(&format!("band_shape_{n}"), 0.0);
+        params.set(&format!("band_slope_{n}"), 9.0);
+        params.set(&format!("band_freq_{n}"), (f as f32).log2());
+        params.set(&format!("band_q_{n}"), q_to_normalized(q) as f32);
+        params.set(&format!("band_gain_{n}"), 3.0);
+        params.set(&format!("band_dyn_{n}"), 1.0);
+        params.set(&format!("band_auto_{n}"), 0.0);
+        params.set(&format!("band_threshold_{n}"), -57.0);
+        params.set(&format!("band_range_{n}"), 30.0);
+        params.set(&format!("band_attack_{n}"), 0.0);
+        params.set(&format!("band_release_{n}"), 50.0);
+    }
+    let run = timed_dynamic_run(&mut plugin, |buffer, from| {
+        tones(buffer, from, &hz, |k, t| {
+            let db = -42.0 + 9.0 * (std::f64::consts::TAU * (0.7 * t + k as f64 / 5.0)).sin();
+            10f64.powf(db / 20.0)
+        });
+    });
+    let counted = run.check("Case II", DYNAMIC_WARMUP);
+    for (i, &n) in counted.iter().enumerate() {
+        assert!(
+            n >= CASE_II_FLOOR,
+            "Case II: block {}: {n} re-designs",
+            i + DYNAMIC_WARMUP
+        );
+    }
+    let at_max = counted.iter().filter(|&&n| n == REDESIGNS_MAX).count();
+    let total: u64 = counted.iter().sum();
+    assert!(
+        at_max * 5 > counted.len(),
+        "Case II: {at_max} of {} blocks at the ceiling",
+        counted.len()
+    );
+    assert!(
+        total > 75 * counted.len() as u64,
+        "Case II: mean {} re-designs per block",
+        total as f64 / counted.len() as f64
+    );
+}
+
+/// Case II's per-block floor as measured (min 44; 89 with stride 1, 100 without the skip): the
+/// skip lets a band that came within 0.05 dB of its move rest a tick.
+const CASE_II_FLOOR: u64 = 44;
+
+/// The re-design counter itself: a static instance (24 Bells, no Dynamic) designs nothing per
+/// block once settled; one dynamic Bell boosting at 12 Hz, Q 10, 96 dB/oct, attack 0 %, under
+/// a steady tone far over its threshold, re-designs twice per tick while the onset bound
+/// limits its attack: after Dynamic turns on (the band was already on, so nothing fades in),
+/// blocks 0 and 1 design nothing (no level yet, then a first move under the skip's 0.05 dB)
+/// and blocks 2 – 101 exactly 4 each: two re-design ticks (stride 2) of two designs
+/// (measured; without the fallbacks block 1 counted 4 and the others 8).
+#[test]
+fn the_redesign_counter_counts_both_designs_of_a_bounded_tick() {
+    let mut plugin = activated();
+    let _consumers = take_consumers(plugin.analyzer_consumers()).expect("activate published them");
+    let params = HostParams::of(&plugin);
+    for n in 1..=BANDS {
+        params.set(&format!("band_used_{n}"), 1.0);
+        params.set(&format!("band_shape_{n}"), 0.0);
+        params.set(&format!("band_slope_{n}"), 9.0);
+        params.set(&format!("band_freq_{n}"), (100.0f32 * n as f32).log2());
+        params.set(&format!("band_gain_{n}"), 3.0);
+    }
+    params.set("band_freq_1", 12.0f32.log2());
+    params.set("band_q_1", q_to_normalized(10.0) as f32);
+    let still = timed_dynamic_run_for(&mut plugin, 100, |buffer, from| {
+        tones(buffer, from, &[12.0], |_, _| 0.1);
+    });
+    assert!(still.iter().all(|&n| n == 0), "{still:?}");
+    params.set("band_dyn_1", 1.0);
+    params.set("band_auto_1", 0.0);
+    params.set("band_threshold_1", -60.0);
+    params.set("band_range_1", 30.0);
+    params.set("band_attack_1", 0.0);
+    let moving = timed_dynamic_run_for(&mut plugin, 300, |buffer, from| {
+        tones(buffer, from, &[12.0], |_, _| 0.1);
+    });
+    assert_eq!(moving[..2], [0, 0], "{moving:?}");
+    assert!(
+        moving[2..102].iter().all(|&n| n == 4),
+        "{:?}",
+        &moving[..102]
     );
 }
 

@@ -15,9 +15,14 @@
 //! notifies the UI once; a block that changes nothing (every band static, or settled) neither
 //! stores nor notifies. The UI's read puts an `Acquire` fence first ([`DynamicsSlots::read`]).
 //!
+//! **Sequence.** Every publication (each `process` call, split sub-blocks included, and
+//! `deactivate`) advances a block sequence number ([`DynamicsSlots::sequence`]), changed fields
+//! or not, so the editor can tell a report the audio thread keeps confirming from one it stopped
+//! updating (the host stopped calling `process` without `deactivate`: the backend's stale rule).
+//!
 //! **Real-time.** No lock, allocation, system call, log or panic: per block 24 × 3 relaxed loads,
-//! a relaxed store per changed field, at most one fence and one relaxed store (the notify).
-//! Nothing runs per sample.
+//! a relaxed store per changed field, one relaxed load and store (the sequence), at most one
+//! fence and one relaxed store (the notify). Nothing runs per sample.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
@@ -44,6 +49,8 @@ fn field_bits(v: f64) -> u64 {
 pub struct DynamicsSlots {
     /// Per band: move, level, threshold (f64 bits), or [`NONE`].
     bands: [[AtomicU64; 3]; MAX_BANDS],
+    /// Publications so far (wraps).
+    sequence: AtomicU64,
 }
 
 impl Default for DynamicsSlots {
@@ -51,6 +58,7 @@ impl Default for DynamicsSlots {
     fn default() -> Self {
         Self {
             bands: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(NONE))),
+            sequence: AtomicU64::new(0),
         }
     }
 }
@@ -76,6 +84,13 @@ impl DynamicsSlots {
             level_dbfs: f64::from_bits(l),
             threshold_dbfs: f64::from_bits(t),
         })
+    }
+
+    /// The block sequence number: advanced by every publication, so it stands still only while
+    /// the audio thread publishes nothing. UI thread; relaxed (only its change matters).
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.sequence.load(Ordering::Relaxed)
     }
 
     /// Stores `value` in band `band`'s slots, each field only if it changed. Returns whether
@@ -126,9 +141,15 @@ impl DynamicsTap {
     }
 
     /// Publishes `state(i)` for every band slot `i` (the engine's `dynamic_state`, read after
-    /// the block's last pass), `None` as `None`. At most one fence and one `notify()`, only
-    /// when a field changed.
+    /// the block's last pass), `None` as `None`, and advances the sequence. At most one fence
+    /// and one `notify()`, only when a field changed.
     pub fn publish(&self, state: impl Fn(usize) -> Option<DynamicReadout>) {
+        // The single writer: a load and a store, no read-modify-write needed.
+        let seq = &self.shared.sequence;
+        seq.store(
+            seq.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
         let mut changed = false;
         for (i, band) in self.shared.bands.iter().enumerate() {
             changed |= self.shared.store(band, state(i));
@@ -180,6 +201,19 @@ mod tests {
         tap.publish(|i| (i == 23).then_some(z));
         assert_eq!(slots.read(0), None);
         assert_eq!(slots.read(23), Some(live(z)));
+    }
+
+    // Every publication advances the sequence by one, a publication that changes nothing too.
+    #[test]
+    fn every_publication_advances_the_sequence() {
+        let tap = DynamicsTap::new(PollSubNotifier::new());
+        let slots = tap.shared();
+        assert_eq!(slots.sequence(), 0);
+        tap.publish(|_| None);
+        assert_eq!(slots.sequence(), 1, "nothing changed, still a publication");
+        tap.publish(|i| (i == 3).then(|| readout(-1.0, -20.0, -30.0)));
+        tap.publish(|i| (i == 3).then(|| readout(-1.0, -20.0, -30.0)));
+        assert_eq!(slots.sequence(), 3);
     }
 
     // An engine value with the sentinel's bits reads as the canonical NaN, never as `None`;
