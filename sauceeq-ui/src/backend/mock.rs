@@ -5,11 +5,11 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use sauceeq_dsp::band::BandId;
+use sauceeq_dsp::band::{BandId, MAX_BANDS};
 
 use super::{
-    AbSlots, DisplaySwitches, EqSnapshot, ParamBackend, ParamId, ParamValue, PendingSwitch,
-    PresetNamePort, SetOutcome,
+    AbSlots, DisplaySwitches, DynamicsLive, EqSnapshot, ParamBackend, ParamId, ParamValue,
+    PendingSwitch, PresetNamePort, SetOutcome,
 };
 use crate::window::{PhysicalSize, Scaling, UiSize, WindowState};
 
@@ -68,6 +68,9 @@ struct Inner {
     steps: Vec<Scaling>,
     /// Every [`ParamBackend::slope_drag_began`], in order (not a [`Call`]: no host call).
     slope_drags: Vec<BandId>,
+    /// [`ParamBackend::dynamics_live`] per band, indexed by `BandId::index`: `None` unless a test
+    /// plays the audio thread's values ([`MockBackend::set_dynamics_live`]).
+    dynamics_live: [Option<DynamicsLive>; MAX_BANDS],
 }
 
 /// Recording backend. Cloning shares the same state (`Arc<Mutex<_>>`), so a
@@ -131,6 +134,7 @@ impl MockBackend {
                 gain_q: false,
                 steps: Vec::new(),
                 slope_drags: Vec::new(),
+                dynamics_live: [None; MAX_BANDS],
             })),
         }
     }
@@ -182,6 +186,13 @@ impl MockBackend {
     /// [`ParamBackend::output_channels`] reports from now on.
     pub fn set_output_channels(&self, channels: usize) {
         self.lock().output_channels = channels;
+    }
+
+    /// Plays the audio thread publishing `band`'s live dynamics values (`None`: static, nothing
+    /// published): what [`ParamBackend::dynamics_live`] reports for it from now on. No call
+    /// logged, no generation bump.
+    pub fn set_dynamics_live(&self, band: BandId, value: Option<DynamicsLive>) {
+        self.lock().dynamics_live[band.index()] = value;
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -338,6 +349,10 @@ impl ParamBackend for MockBackend {
 
     fn slope_drag_began(&self, band: BandId) {
         self.lock().slope_drags.push(band);
+    }
+
+    fn dynamics_live(&self, band: BandId) -> Option<DynamicsLive> {
+        self.lock().dynamics_live[band.index()]
     }
 
     fn window_state(&self) -> WindowState {
@@ -759,6 +774,36 @@ mod tests {
         assert_eq!(m.calls(), [Call::Begin(freq(0)), Call::End(freq(0))]);
         assert_eq!((m.newest_set(), m.gain_q()), (set, false));
         m.assert_bracketed();
+    }
+
+    /// The live-values port: `None` for every band of a fresh mock; each band reports what
+    /// `set_dynamics_live` stored for it and no other band's; nothing reaches the host.
+    #[test]
+    fn dynamics_live_is_none_until_set_per_band() {
+        let m = MockBackend::default();
+        let band = |i: u8| BandId::new(i).expect("id");
+        assert!((0..24).all(|i| m.dynamics_live(band(i)).is_none()));
+        let b3 = DynamicsLive {
+            move_db: -4.5,
+            level_dbfs: -18.0,
+            threshold_dbfs: -30.0,
+        };
+        let b24 = DynamicsLive {
+            move_db: 2.0,
+            level_dbfs: -6.0,
+            threshold_dbfs: -12.5,
+        };
+        m.set_dynamics_live(band(2), Some(b3));
+        m.set_dynamics_live(band(23), Some(b24));
+        assert_eq!(m.clone().dynamics_live(band(2)), Some(b3));
+        assert_eq!(m.dynamics_live(band(23)), Some(b24));
+        let mut others = (0..24).filter(|i| ![2, 23].contains(i));
+        assert!(others.all(|i| m.dynamics_live(band(i)).is_none()));
+        m.set_dynamics_live(band(2), None);
+        assert_eq!(m.dynamics_live(band(2)), None, "cleared");
+        assert_eq!(m.dynamics_live(band(23)), Some(b24));
+        assert_eq!(m.calls(), [], "no host call");
+        assert_eq!(m.generation(), 0, "no generation bump");
     }
 
     #[test]

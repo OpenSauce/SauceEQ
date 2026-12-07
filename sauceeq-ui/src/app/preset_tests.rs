@@ -4844,3 +4844,68 @@ mod confirm {
         }
     }
 }
+
+/// A load writes the preset's dynamics (#48): a static preset switches a dynamic band off inside
+/// the load's one bracketed set of host writes and one undo state, which Undo takes back whole;
+/// a preset holding a dynamic band switches it on with its values.
+mod dynamics_load {
+    use super::*;
+    use crate::backend::ParamValue;
+    use crate::backend::params::BandDynamics;
+    use crate::preset::tests::dynamics_section::{band3_dynamics, dynamic_preset};
+
+    const DYN: &str = "Dyn";
+
+    #[test]
+    fn a_load_writes_the_presets_dynamics_in_its_one_gesture() {
+        let b3 = BandId::new(2).expect("band id");
+        let dynamic = ParamId::Band(b3, BandParam::Dynamic);
+        let temp = stocked();
+        temp.store.save(DYN, &dynamic_preset()).expect("save");
+        // The start with band 3 a dynamic Bell (`Low` uses band 1 only).
+        let mut first = start();
+        first.bands[2] = BandSlot {
+            used: true,
+            params: BandParams::default_for(Shape::Bell),
+            solo: false,
+        };
+        first.dynamics[2] = band3_dynamics();
+        let mock = Arc::new(MockBackend::new(first.clone()));
+        let backend: Arc<dyn ParamBackend> = mock.clone();
+        let mut app = SauceApp::new(backend).with_presets(temp.store.clone());
+        mock.clear_calls();
+        // Where `call` is in the log, after the log's first `from` calls.
+        let at = |call: Call, from: usize| {
+            let calls = mock.calls();
+            let i = calls[from..].iter().position(|&c| c == call);
+            i.map(|i| i + from)
+                .unwrap_or_else(|| panic!("{call:?} in {calls:?}"))
+        };
+
+        let before = mock.newest_set();
+        app.load_named(LOW);
+        let off = at(Call::Set(dynamic, ParamValue::Bool(false)), 0);
+        assert!(at(Call::Begin(dynamic), 0) < off && off < at(Call::End(dynamic), 0));
+        assert_eq!(mock.newest_set(), before + 1, "one bracketed set");
+        mock.assert_bracketed();
+        assert_eq!(app.state.undo.past.len(), 1, "one undo state");
+        assert_eq!(app.state.snapshot.dynamics[2], BandDynamics::default());
+        assert_eq!(mock.snapshot(), app.state.snapshot);
+
+        app.update(Message::Undo);
+        assert_eq!(app.state.snapshot, first, "Undo: band 3 dynamic again");
+        assert_eq!(mock.snapshot().dynamics[2], band3_dynamics());
+        assert!(app.state.undo.past.is_empty());
+
+        app.update(Message::Redo);
+        assert_eq!(mock.snapshot().dynamics[2], BandDynamics::default());
+        let from = mock.calls().len();
+        app.load_named(DYN);
+        let on = at(Call::Set(dynamic, ParamValue::Bool(true)), from);
+        assert!(at(Call::Begin(dynamic), from) < on && on < at(Call::End(dynamic), from));
+        assert_eq!(app.state.snapshot.dynamics[2], band3_dynamics());
+        assert_eq!(mock.snapshot(), app.state.snapshot);
+        assert!(holds(&temp, &app, DYN));
+        mock.assert_bracketed();
+    }
+}

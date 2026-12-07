@@ -250,13 +250,23 @@ impl EqState {
     /// Selection is left to the caller.
     // A 25th band is refused silently; provisional.
     pub fn create_band(&mut self, params: BandParams) -> Option<BandId> {
+        // A new band is static, even in a slot a deleted dynamic band left.
+        self.create_band_with(params, BandDynamics::default())
+    }
+
+    /// [`EqState::create_band`] with `dynamics` (clamped, [`BandDynamics::clamp`]) instead of
+    /// the static default: a pasted band carries its copy's dynamics.
+    pub fn create_band_with(
+        &mut self,
+        params: BandParams,
+        dynamics: BandDynamics,
+    ) -> Option<BandId> {
         let band = self.next_free_band()?;
         let slot = self.snapshot.band_mut(band);
         slot.used = true;
         slot.params = params.clamp();
         slot.solo = false;
-        // A new band is static, even in a slot a deleted dynamic band left.
-        self.snapshot.dynamics[band.index()] = BandDynamics::default();
+        self.snapshot.dynamics[band.index()] = dynamics.clamp();
         Some(band)
     }
 

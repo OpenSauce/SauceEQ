@@ -194,7 +194,11 @@ pub enum BackgroundClick {
 pub enum Action {
     /// Create a band (lowest free number) as one gesture; `select` makes it the only selection,
     /// otherwise nothing else changes (a single click adds it unselected).
-    CreateBand { params: BandParams, select: bool },
+    CreateBand {
+        params: BandParams,
+        dynamics: crate::backend::params::BandDynamics,
+        select: bool,
+    },
     /// [`EqState::select_only`].
     SelectOnly(BandId),
     /// [`EqState::toggle_select`].
@@ -951,6 +955,7 @@ fn curve_drag(
     m.last_press_created = Some(band);
     let mut actions = vec![Action::CreateBand {
         params,
+        dynamics: crate::backend::params::BandDynamics::default(),
         select: true,
     }];
     actions.extend(start);
@@ -1002,7 +1007,11 @@ fn create_action(eq: &EqState, params: BandParams, select: bool) -> Vec<Action> 
     if eq.next_free_band().is_none() {
         return Vec::new();
     }
-    vec![Action::CreateBand { params, select }]
+    vec![Action::CreateBand {
+        params,
+        dynamics: crate::backend::params::BandDynamics::default(),
+        select,
+    }]
 }
 
 /// Carries out `actions` in order. Each creation reaches the host as one gesture (begin every
@@ -1014,9 +1023,13 @@ pub fn apply(actions: &[Action], eq: &mut EqState, backend: &dyn ParamBackend) {
     let mut open: Vec<ParamId> = Vec::new();
     for action in actions.iter().cloned() {
         match action {
-            Action::CreateBand { params, select } => {
+            Action::CreateBand {
+                params,
+                dynamics,
+                select,
+            } => {
                 let before = eq.snapshot.clone();
-                if let Some(band) = eq.create_band(params) {
+                if let Some(band) = eq.create_band_with(params, dynamics) {
                     apply_snapshot_through(backend, &before, &eq.snapshot);
                     if select {
                         eq.select_only(band);

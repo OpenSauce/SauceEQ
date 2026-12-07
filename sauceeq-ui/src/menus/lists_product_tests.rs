@@ -1909,7 +1909,7 @@ mod b {
             assert_eq!(labels, want);
             let paste = index(&rows, items::PASTE);
             assert_eq!(rows[paste].command(), None, "Paste disabled before a Copy");
-            let copied = items::band_rows(&eq, band, &[bell()]);
+            let copied = items::band_rows(&eq, band, &[bell().into()]);
             assert_eq!(
                 copied[paste].command(),
                 Some(Command::Paste),
@@ -2026,7 +2026,7 @@ mod b {
             );
             let paste = index(&rows, items::PASTE);
             assert_eq!(rows[paste].command(), None, "before a Copy");
-            let copied = items::background_rows(&eq, &[bell()]);
+            let copied = items::background_rows(&eq, &[bell().into()]);
             assert_eq!(
                 copied[paste].command(),
                 Some(Command::Paste),
@@ -2062,7 +2062,7 @@ mod b {
                 enabled.is_empty(),
                 "all disabled before a Copy: {enabled:?}"
             );
-            let copied = items::background_rows(&none, &[bell()]);
+            let copied = items::background_rows(&none, &[bell().into()]);
             let enabled: Vec<_> = copied.iter().filter_map(Row::command).collect();
             assert_eq!(enabled, [Command::Paste], "only Paste after a Copy");
             for (mode, p) in MODES {

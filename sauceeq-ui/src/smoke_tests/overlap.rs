@@ -341,10 +341,13 @@ fn row_34_4a_ctrl_c_during_a_held_bypass_copies_the_band_enabled() {
     copy(&mut rig);
     let copied = rig.app.clipboard.bands();
     assert_eq!(copied.len(), 1, "one band copied");
-    assert!(copied[0].enabled, "the band from before the press: enabled");
+    assert!(
+        copied[0].params.enabled,
+        "the band from before the press: enabled"
+    );
     assert_eq!(
         copied[0],
-        BandParams::default(),
+        crate::clipboard::CopiedBand::from(BandParams::default()),
         "its values before the press"
     );
     rig.release();
@@ -372,10 +375,10 @@ fn row_34_4b_ctrl_c_during_a_dot_drag_copies_the_values_before_it() {
     copy(&mut rig);
     let copied = rig.app.clipboard.bands();
     assert_eq!(copied.len(), 1, "the selected band");
-    assert_eq!(copied[0].freq_hz, 1000.0);
-    assert_eq!(copied[0].gain_db, 6.0);
-    assert_eq!(copied[0].q, before.q, "Q as before");
-    assert_eq!(copied[0], before);
+    assert_eq!(copied[0].params.freq_hz, 1000.0);
+    assert_eq!(copied[0].params.gain_db, 6.0);
+    assert_eq!(copied[0].params.q, before.q, "Q as before");
+    assert_eq!(copied[0], crate::clipboard::CopiedBand::from(before));
     assert_eq!(rig.only(), moved, "the drag is untouched");
     let calls = rig.mock.calls().len();
     rig.move_to(x + 50.0, y - 30.0);
@@ -386,7 +389,11 @@ fn row_34_4b_ctrl_c_during_a_dot_drag_copies_the_values_before_it() {
     assert_eq!(undo_depth(&rig), 1, "one undo state");
     // (d) Nothing held: the live values.
     copy(&mut rig);
-    assert_eq!(rig.app.clipboard.bands(), [rig.only()], "the live values");
+    assert_eq!(
+        rig.app.clipboard.bands(),
+        [crate::clipboard::CopiedBand::from(rig.only())],
+        "the live values"
+    );
 }
 
 #[test]
@@ -397,7 +404,12 @@ fn row_34_4c_ctrl_c_during_a_creation_drag_copies_nothing_new() {
     click_dot(&mut rig, on);
     copy(&mut rig);
     let first = rig.app.clipboard.bands();
-    assert_eq!(first, [rig.app.state().snapshot.band(b1).params]);
+    assert_eq!(
+        first,
+        [crate::clipboard::CopiedBand::from(
+            rig.app.state().snapshot.band(b1).params
+        )]
+    );
     let (x, y) = rig.spot(1000.0, 0.0);
     rig.move_to(x, y);
     rig.press();

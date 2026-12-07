@@ -22,11 +22,12 @@
 // background menu: Select All,
 // Disable All, Flip gain, Cut, Copy, Paste, Delete All.
 
-use sauceeq_dsp::band::{BandId, BandParams, Shape, Slope};
+use sauceeq_dsp::band::{BandId, Shape, Slope};
 use sauceeq_dsp::units::format::format_slope;
 
 use super::Target;
 use crate::backend::DisplaySwitch;
+use crate::clipboard::CopiedBand;
 use crate::graph::draw::analyzer::AnalyzerStyle;
 use crate::menus::{Item, help, shape, slope, window_size};
 use crate::model::EqState;
@@ -204,7 +205,7 @@ impl Row {
 pub fn rows_for(
     eq: &EqState,
     target: Target,
-    clipboard: &[BandParams],
+    clipboard: &[CopiedBand],
     style: AnalyzerStyle,
 ) -> Vec<Row> {
     match target {
@@ -254,7 +255,7 @@ pub fn analyzer_colours_rows(current: AnalyzerStyle) -> Vec<Row> {
 
 /// The band menu of `band` (module docs), the clipboard holding `clipboard`.
 #[must_use]
-pub fn band_rows(eq: &EqState, band: BandId, clipboard: &[BandParams]) -> Vec<Row> {
+pub fn band_rows(eq: &EqState, band: BandId, clipboard: &[CopiedBand]) -> Vec<Row> {
     let p = eq.snapshot.band(band).params;
     let bypass = if p.enabled { BYPASS } else { ENABLE };
     let mut rows = vec![Row::action(bypass, Command::Bypass, true)];
@@ -292,7 +293,7 @@ pub fn band_rows(eq: &EqState, band: BandId, clipboard: &[BandParams]) -> Vec<Ro
 
 /// The background menu (module docs), the clipboard holding `clipboard`.
 #[must_use]
-pub fn background_rows(eq: &EqState, clipboard: &[BandParams]) -> Vec<Row> {
+pub fn background_rows(eq: &EqState, clipboard: &[CopiedBand]) -> Vec<Row> {
     let used = eq.used_bands();
     let any = !used.is_empty();
     let enabled = |b: &BandId| eq.snapshot.band(*b).params.enabled;
@@ -331,7 +332,7 @@ fn checked(label: String, command: Command, current: bool) -> Row {
 // while nothing was copied and enabled after a Copy, in the background menu and in another band's
 // menu. INFERRED (24 bands is unmeasured): dim too with every band used,
 // as nothing could be pasted.
-fn can_paste(eq: &EqState, clipboard: &[BandParams]) -> bool {
+fn can_paste(eq: &EqState, clipboard: &[CopiedBand]) -> bool {
     !clipboard.is_empty() && eq.next_free_band().is_some()
 }
 
@@ -339,7 +340,7 @@ fn can_paste(eq: &EqState, clipboard: &[BandParams]) -> bool {
 /// (`cut_copy`, enabled when `enabled`), then "Paste" ([`can_paste`]).
 fn clipboard_rows(
     eq: &EqState,
-    clipboard: &[BandParams],
+    clipboard: &[CopiedBand],
     cut_copy: [(&str, Command); 2],
     enabled: bool,
 ) -> [Row; 3] {

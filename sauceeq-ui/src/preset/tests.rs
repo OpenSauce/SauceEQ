@@ -106,6 +106,7 @@ fn full_preset() -> Preset {
     });
     Preset {
         bands,
+        dynamics: [crate::backend::params::BandDynamics::default(); MAX_BANDS],
         gain_db: f64::NEG_INFINITY,
         gain_scale: 1.234_567_890_123_4,
         auto_gain: true,
@@ -1819,8 +1820,8 @@ mod file_acts {
     }
 }
 
-// A preset holds no dynamics yet: loading one leaves every band static at the dynamics
-// defaults, also a band whose slot the preset uses and a band that was dynamic.
+// A preset band at the dynamics defaults (a file without the section) and every unused slot load
+// static at the defaults, also where a band was dynamic before.
 #[test]
 fn apply_resets_every_bands_dynamics() {
     use crate::backend::params::BandDynamics;
@@ -1838,4 +1839,226 @@ fn apply_resets_every_bands_dynamics() {
     p.apply(&mut s);
     assert!(s.dynamics.iter().all(|&d| d == BandDynamics::default()));
     assert!(s.bands[2].used);
+}
+
+/// A preset holds each used band's dynamics: the file's optional `dynamics` section (still
+/// format 1), what SauceEQ 0.1 … 0.5 read of it, and `Preset::{of, is_in}`.
+pub(crate) mod dynamics_section {
+    use sauceeq_dsp::band::{BandParams, Shape};
+
+    use super::super::{Preset, file, frozen_v1};
+    use super::full_preset;
+    use crate::backend::EqSnapshot;
+    use crate::backend::params::BandDynamics;
+
+    /// Band 3's dynamics in [`dynamic_preset`]: on, Auto off, range +9 dB, threshold −50 dBFS,
+    /// attack 10 %, release 90 %, Free on at 300 Hz … 3 kHz.
+    pub(crate) fn band3_dynamics() -> BandDynamics {
+        BandDynamics {
+            on: true,
+            auto: false,
+            range_db: 9.0,
+            threshold_db: -50.0,
+            attack_pct: 10.0,
+            release_pct: 90.0,
+            free: true,
+            low_hz: 300.0,
+            high_hz: 3000.0,
+        }
+    }
+
+    /// Band 3 a Bell at 1 kHz, +4 dB, Q 2, dynamic ([`band3_dynamics`]); band 5 a High Shelf
+    /// at 8 kHz, −2.5 dB, Q 0.7, static; the output at its defaults.
+    pub(crate) fn dynamic_preset() -> Preset {
+        let mut p = Preset::default();
+        p.bands[2] = Some(BandParams {
+            freq_hz: 1000.0,
+            gain_db: 4.0,
+            q: 2.0,
+            ..BandParams::default_for(Shape::Bell)
+        });
+        p.dynamics[2] = band3_dynamics();
+        p.bands[4] = Some(BandParams {
+            freq_hz: 8000.0,
+            gain_db: -2.5,
+            q: 0.7,
+            ..BandParams::default_for(Shape::HighShelf)
+        });
+        p
+    }
+
+    /// FNV-1a (64 bit) of `text`: a pin of a long text without holding it.
+    fn fnv1a(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// The length and [`fnv1a`] of `file::write(&full_preset())` before presets held dynamics
+    /// (measured on the 48a head, 527a199): a static preset's text is unchanged.
+    const STATIC_TEXT: (usize, u64) = (4525, 0xc7be_dae3_7f81_f90e);
+
+    // (1) A dynamic band and a static one: exactly equal after write → read; only band 3's
+    // entry holds a section, with the nine keys.
+    #[test]
+    fn a_dynamic_band_round_trips_and_only_it_holds_the_section() {
+        let p = dynamic_preset();
+        let text = file::write(&p);
+        assert_eq!(text.matches("\"dynamics\"").count(), 1, "{text}");
+        let at = |key: &str| text.find(key).unwrap_or_else(|| panic!("{key} in {text}"));
+        assert!(at("\"band\": 3") < at("\"dynamics\"") && at("\"dynamics\"") < at("\"band\": 5"));
+        for key in [
+            "\"on\": true",
+            "\"auto\": false",
+            "\"range_db\": 9.0",
+            "\"threshold_dbfs\": -50.0",
+            "\"attack_pct\": 10.0",
+            "\"release_pct\": 90.0",
+            "\"free\": true",
+            "\"low_hz\": 300.0",
+            "\"high_hz\": 3000.0",
+        ] {
+            at(key);
+        }
+        assert!(text.contains("\"format\": 1"), "still format 1");
+        assert_eq!(file::read(&text), Ok(p));
+    }
+
+    // (2) Dynamic off keeps its values: band 5 off with range +12 dB holds a section too.
+    #[test]
+    fn a_band_with_dynamics_off_but_changed_round_trips() {
+        let mut p = dynamic_preset();
+        p.dynamics[4] = BandDynamics {
+            range_db: 12.0,
+            ..BandDynamics::default()
+        };
+        let text = file::write(&p);
+        assert_eq!(text.matches("\"dynamics\"").count(), 2, "{text}");
+        let read = file::read(&text).expect("reads");
+        assert!(!read.dynamics[4].on);
+        assert_eq!(read.dynamics[4].range_db, 12.0);
+        assert_eq!(read, p);
+    }
+
+    // (3) A static preset's text is today's (pinned), also with dynamics a host round trip moved
+    // within its storage precision; that text reads every band static at the defaults.
+    #[test]
+    fn a_static_presets_text_is_unchanged_and_reads_static() {
+        let full = full_preset();
+        let text = file::write(&full);
+        assert_eq!((text.len(), fnv1a(&text)), STATIC_TEXT, "today's text");
+        assert!(!text.contains("dynamics"));
+        let mut nudged = full.clone();
+        nudged.dynamics = [BandDynamics {
+            threshold_db: -30.000_05,
+            low_hz: 100.000_05,
+            high_hz: 9_999.995,
+            ..BandDynamics::default()
+        }; 24];
+        assert_eq!(file::write(&nudged), text, "within the storage precision");
+        let read = file::read(&text).expect("reads");
+        let defaults = BandDynamics {
+            on: false,
+            auto: true,
+            range_db: -6.0,
+            threshold_db: -30.0,
+            attack_pct: 50.0,
+            release_pct: 50.0,
+            free: false,
+            low_hz: 100.0,
+            high_hz: 10_000.0,
+        };
+        assert!(read.bands.iter().all(Option::is_some), "24 bands");
+        assert_eq!(read.dynamics, [defaults; 24]);
+    }
+
+    /// A format-1 band entry of number `band` (Bell 1 kHz, 0 dB, Q 1) with `dynamics` after it.
+    fn entry(band: u8, dynamics: &str) -> String {
+        format!(
+            r#"{{ "band": {band}, "shape": "bell", "freq_hz": 1000.0, "gain_db": 0.0, "q": 1.0, "enabled": true{dynamics} }}"#
+        )
+    }
+
+    // (4) A section's missing keys take their defaults; its values are clamped.
+    #[test]
+    fn a_partial_section_takes_defaults_and_values_clamp() {
+        let text = format!(
+            r#"{{ "format": 1, "bands": [ {}, {}, {} ] }}"#,
+            entry(3, r#", "dynamics": { "on": true }"#),
+            entry(4, r#", "dynamics": { "range_db": 40.0, "low_hz": 5.0 }"#),
+            entry(6, ""),
+        );
+        let read = file::read(&text).expect("reads");
+        let defaults = BandDynamics {
+            on: false,
+            auto: true,
+            range_db: -6.0,
+            threshold_db: -30.0,
+            attack_pct: 50.0,
+            release_pct: 50.0,
+            free: false,
+            low_hz: 100.0,
+            high_hz: 10_000.0,
+        };
+        let on = BandDynamics {
+            on: true,
+            ..defaults
+        };
+        assert_eq!(read.dynamics[2], on, "only \"on\" given");
+        let clamped = BandDynamics {
+            range_db: 30.0,
+            low_hz: 10.0,
+            ..defaults
+        };
+        assert_eq!(read.dynamics[3], clamped, "range 40 → 30, low 5 Hz → 10 Hz");
+        assert_eq!(read.dynamics[5], defaults, "no section: static");
+    }
+
+    // (5) The reader of SauceEQ 0.1 … 0.5 (frozen) opens a file with a section and reads the
+    // bands as written; it refuses a format it does not know.
+    #[test]
+    fn the_frozen_reader_opens_a_file_with_dynamics() {
+        let text = file::write(&dynamic_preset());
+        let bands = frozen_v1::bands(&text).expect("0.1 … 0.5 open it");
+        assert_eq!(
+            bands,
+            [
+                (3, Shape::Bell, 1000.0, 4.0, 2.0),
+                (5, Shape::HighShelf, 8000.0, -2.5, 0.7)
+            ]
+        );
+        assert!(frozen_v1::bands(r#"{ "format": 2 }"#).is_err());
+    }
+
+    // (6) `is_in` compares each used band's dynamics within the host's storage precision (range:
+    // 1e-4 dB), never an unused slot's; `of` takes a used slot's dynamics, the default for an
+    // unused one.
+    #[test]
+    fn is_in_and_of_see_the_used_bands_dynamics() {
+        let p = dynamic_preset();
+        let mut s = EqSnapshot::default();
+        s.dynamics[10] = band3_dynamics();
+        p.apply(&mut s);
+        assert_eq!(s.dynamics[2], band3_dynamics());
+        assert!(p.is_in(&s));
+        for (delta, holds) in [(2e-4, false), (0.5e-4, true)] {
+            let mut moved = s.clone();
+            moved.dynamics[2].range_db += delta;
+            assert_eq!(p.is_in(&moved), holds, "range moved by {delta}");
+        }
+        let mut unused = s.clone();
+        unused.dynamics[10].on = true;
+        assert!(
+            p.is_in(&unused),
+            "an unused slot's dynamics are no preset's"
+        );
+        let of = Preset::of(&unused);
+        assert_eq!(of.dynamics[2], band3_dynamics());
+        assert_eq!(
+            of.dynamics[10],
+            BandDynamics::default(),
+            "unused: the default"
+        );
+        assert_eq!(of, p);
+    }
 }

@@ -35,6 +35,18 @@ pub trait PresetNamePort: Send + Sync + 'static {
     fn set_preset_name(&self, name: Option<&str>);
 }
 
+/// One dynamic band's live values, as the audio thread last published them
+/// ([`ParamBackend::dynamics_live`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicsLive {
+    /// How far the band's gain has moved from its static value now, in dB (0 at rest).
+    pub move_db: f64,
+    /// The detector's level now, in dBFS.
+    pub level_dbfs: f64,
+    /// The threshold in use now, in dBFS: the manual one, or Auto's.
+    pub threshold_dbfs: f64,
+}
+
 /// The UI's view of the host.
 ///
 /// Implemented by the plugin's `PluginBackend` (M7) and by [`MockBackend`].
@@ -61,6 +73,13 @@ pub trait ParamBackend: Send + Sync + 'static {
     /// no undo state. Default: nothing.
     fn slope_drag_began(&self, band: BandId) {
         let _ = band;
+    }
+    /// `band`'s live dynamics values ([`DynamicsLive`]); `None` while the band is static, unused,
+    /// or no audio has run it yet. UI thread; read each frame, no host parameter, no gesture, no
+    /// generation bump. Default: `None` (a backend without live values).
+    fn dynamics_live(&self, band: BandId) -> Option<DynamicsLive> {
+        let _ = band;
+        None
     }
     /// The window's size (UI units), scaling and system scale now (`crate::window`):
     /// the instance's model, which every resize, reopen and choice goes
