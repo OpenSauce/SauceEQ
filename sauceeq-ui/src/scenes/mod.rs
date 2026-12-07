@@ -11,6 +11,7 @@
 //! the harness renders instead.
 
 pub mod bar_states;
+pub mod box_field;
 pub mod box_picker;
 pub mod box_states;
 #[cfg(all(test, feature = "render"))]
@@ -187,6 +188,9 @@ pub enum Step {
     /// A left press on this setting's value in the open analyzer drawer: its choice list opens
     /// (`crate::menus::analyzer`; `analyzer-list-open`).
     AnalyzerList(crate::hoverpanel::controls::Setting),
+    /// A double-click on this value of this band's box, the band hovered: the value's typed
+    /// field opens on the box, its whole text selected (`box-field-open`).
+    BoxEntry(BandId, crate::param_display::layout::Field),
     /// A click on the shape button of this band's box, the band hovered: its shape picker opens
     /// (`crate::param_display::picker`; `box-picker-open`).
     BoxPicker(BandId),
@@ -713,6 +717,12 @@ impl Scene {
                     for event in [press, InputEvent::Release { button, pos, mods }] {
                         app.update(Message::Interaction { event, size });
                     }
+                    continue;
+                }
+                Step::BoxEntry(band, field) => {
+                    app.state_mut().hover = Some(Hover::band(band));
+                    let event = crate::param_display::Event::Entry { band, field };
+                    app.update(Message::ParamDisplay(event));
                     continue;
                 }
                 Step::BoxPicker(band) => {
@@ -2196,6 +2206,7 @@ pub fn all() -> Vec<Scene> {
         bar_states::ld_button_pointed_at(),
         box_states::box_states(),
         box_picker::box_picker_open(),
+        box_field::box_field_open(),
         preset_save_field_open(),
         preset_list_open(),
         preset_list_open_none_saved(),

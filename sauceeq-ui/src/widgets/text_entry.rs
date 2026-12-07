@@ -544,7 +544,14 @@ pub struct TextEntry<'a, K, Message> {
     /// `cfg!(target_os = "macos")`; a test overrides it to drive the macOS rule
     /// on any OS.
     macos: bool,
+    /// Corners whose radius the host sets instead of the kind's (a box field's corner at the
+    /// box's rounded outline): each `Some` replaces that corner's radius.
+    corners: Corners,
 }
+
+/// Per-corner radii a host sets ([`TextEntry::corners`]): top-left, top-right, bottom-right,
+/// bottom-left; `None` keeps the kind's radius there.
+pub type Corners = [Option<f32>; 4];
 
 impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> {
     /// An open entry on `field` (open generation `generation`, from the
@@ -580,6 +587,7 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> 
             on_event: Box::new(on_event),
             kind: FieldKind::Knob,
             macos: cfg!(target_os = "macos"),
+            corners: [None; 4],
         }
         .kind(FieldKind::Knob)
         .padding(FieldKind::Knob.look().padding(VALUE_LINE_HEIGHT))
@@ -596,6 +604,13 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> 
             .size(look.text_px)
             .font(look.font)
             .align_x(look.align());
+        self
+    }
+
+    /// Corner radii the host sets instead of the kind's ([`Corners`]; default none).
+    #[must_use]
+    pub fn corners(mut self, corners: Corners) -> Self {
+        self.corners = corners;
         self
     }
 
@@ -713,7 +728,20 @@ impl<'a, K: Copy + Eq + 'static, Message: Clone + 'a> TextEntry<'a, K, Message> 
             ..renderer::Quad::default()
         };
         renderer.with_layer(bounds, |renderer| {
-            let block = quad(bounds, corner_radius(&look, bounds));
+            let r = corner_radius(&look, bounds);
+            let [tl, tr, br, bl] = self.corners.map(|c| c.unwrap_or(r));
+            let block = renderer::Quad {
+                border: Border {
+                    radius: iced::border::Radius {
+                        top_left: tl,
+                        top_right: tr,
+                        bottom_right: br,
+                        bottom_left: bl,
+                    },
+                    ..Border::default()
+                },
+                ..quad(bounds, r)
+            };
             renderer.fill_quad(block, Background::Color(look.well()));
             if let Some(s) = placed.selection {
                 let select = Background::Color(palette.entry_selection);

@@ -38,6 +38,7 @@ pub(crate) mod band_clipboard;
 mod bar_depth;
 mod bar_look;
 mod box_picker;
+mod box_typed_entry;
 mod bypass_view;
 pub(crate) mod context_menu;
 mod curve_drag;

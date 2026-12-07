@@ -463,7 +463,45 @@ pub struct HoverBox {
     /// Where a click on its shape button opens the shape picker
     /// (`param_display::picker::place`).
     pub picker: BoxPicker,
+    /// Where its values' typed fields open (`entry::Place::Box`).
+    pub field: BoxField,
 }
+
+/// Where a box value's typed field lies on the placed box ([`HoverBox::field`]): one size for every value, the frequency's and Q's top-left from the box's top-left,
+/// the gain's (and a cut's slope, in the gain's place) from the box's top-right corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxField {
+    /// Every field's size, px.
+    pub size: Size,
+    /// The frequency field's top-left from the box's top-left.
+    pub freq: Vector,
+    /// The gain or slope field's top-left from the box's top-right corner (x ≤ 0).
+    pub gain: Vector,
+    /// The Q field's top-left from the box's top-left.
+    pub q: Vector,
+    /// The corner radius of a field corner that meets the box's rounded outline (the field kept
+    /// inside the outline there).
+    pub outline_corner: f32,
+}
+
+/// The box fields' size, px: `--sz-field-w` × `--sz-box-field-h`.
+pub const BOX_FIELD_SIZE: Size = Size::new(68.0, 17.0);
+/// The frequency field at box 2, 1.
+pub const BOX_FIELD_FREQ: Vector = Vector::new(2.0, 1.0);
+/// The gain / slope field at box w − 70, 1 (56, 1 at w 126).
+pub const BOX_FIELD_GAIN: Vector = Vector::new(-70.0, 1.0);
+/// The Q field at box 2, 16.
+pub const BOX_FIELD_Q: Vector = Vector::new(2.0, 16.0);
+/// A row-1 field's corner at the box's outline: the smallest radius that keeps the field inside
+/// the box's 12 px outline corner from its 2, 1 inset — the corner circle tangent to the
+/// outline's, √((12 − 2 − r)² + (12 − 1 − r)²) = 12 − r → r = 7 — where its own 5 px corner
+/// (`--r-box-btn`) would pass the outline by 0.81 px (provisional, the clip's look).
+pub const BOX_FIELD_OUTLINE_CORNER: f32 = 7.0;
+const _: () = assert!(BOX_FIELD_SIZE.width == 68.0 && BOX_FIELD_SIZE.height == 17.0);
+const _: () = assert!(BOX_FIELD_FREQ.x == 2.0 && BOX_FIELD_FREQ.y == 1.0);
+const _: () = assert!(BOX_FIELD_GAIN.x == -70.0 && BOX_FIELD_GAIN.y == 1.0);
+const _: () = assert!(BOX_FIELD_Q.x == 2.0 && BOX_FIELD_Q.y == 16.0);
+const _: () = assert!(BOX_FIELD_OUTLINE_CORNER == 7.0);
 
 /// Where a layout's box opens its shape picker ([`HoverBox::picker`]): above the box only when
 /// the box is above its node and the picker's top row there is ≥ `min_top`; otherwise
@@ -848,6 +886,14 @@ impl Regions {
             picker: BoxPicker {
                 rows_apart: param_box::PICK_OFF + 1.0,
                 min_top: BAR_HEIGHT + param_box::PICK_OFF,
+            },
+            // The box's typed fields: 68 × 17 at box 2, 1 · w − 70, 1 · 2, 16.
+            field: BoxField {
+                size: BOX_FIELD_SIZE,
+                freq: BOX_FIELD_FREQ,
+                gain: BOX_FIELD_GAIN,
+                q: BOX_FIELD_Q,
+                outline_corner: BOX_FIELD_OUTLINE_CORNER,
             },
         },
         // The menus and lists: part b gives the product the list form:

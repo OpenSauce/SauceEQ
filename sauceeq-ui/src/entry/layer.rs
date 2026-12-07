@@ -37,12 +37,12 @@ use iced::keyboard::{self, key};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
 use iced::{Element, Event as IcedEvent, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
 
-use super::{Event, Open, rect, size};
+use super::{Event, Open, Place as FieldPlace, rect, size_at};
 use crate::app::Message;
 use crate::model::EqState;
 use crate::regions::Regions;
 use crate::widgets::entry_logic::FieldId;
-use crate::widgets::text_entry::{FieldKind, TextEntry};
+use crate::widgets::text_entry::{Corners, FieldKind, TextEntry};
 
 /// Where a hosted field is drawn in a window of the given size; `None` where it has no place
 /// (its owner then closes it as stale).
@@ -159,14 +159,21 @@ pub fn view<'a>(
         // press anywhere on the box is the field's (68 × 21 and the slope
         // well on the product; the reference's 64 × 13 is one line), its text area ending the
         // kind's pad inside its right edge.
-        let box_size = size(regions, s.field());
-        let kind = match s.field() {
-            FieldId::Slope => FieldKind::Slope,
-            FieldId::Frequency | FieldId::Gain | FieldId::Q => FieldKind::Knob,
+        // A box field is the box kind, 68 × 17, its corner at the box's
+        // outline kept inside it.
+        let box_size = size_at(regions, o.place(), s.field());
+        let kind = match (o.place(), s.field()) {
+            (FieldPlace::Box, _) => FieldKind::Box,
+            (FieldPlace::Panel, FieldId::Slope) => FieldKind::Slope,
+            (FieldPlace::Panel, FieldId::Frequency | FieldId::Gain | FieldId::Q) => FieldKind::Knob,
         };
         let padding = kind.look().padding(box_size.height);
+        let corners = match o.place() {
+            FieldPlace::Box => outline_corners(regions, s.field()),
+            FieldPlace::Panel => [None; 4],
+        };
         Hosted {
-            field: field.kind(kind).width(box_size.width).padding(padding),
+            field: (field.kind(kind).width(box_size.width).padding(padding)).corners(corners),
             at: Box::new(move |window| rect(eq, o, window, regions)),
             away: Message::Entry(Event::Away),
             keys: Keys::Field,
@@ -174,6 +181,18 @@ pub fn view<'a>(
         }
     });
     host(open)
+}
+
+/// The corners of a box field for `field` that meet the box's rounded outline, at the layout's
+/// outline radius (`hover_box.field`'s `outline_corner`): the frequency field's top-left, the
+/// gain's or slope's top-right; the Q field meets none.
+fn outline_corners(regions: &Regions, field: FieldId) -> Corners {
+    let r = Some(regions.hover_box.field.outline_corner);
+    match field {
+        FieldId::Frequency => [r, None, None, None],
+        FieldId::Gain | FieldId::Slope => [None, r, None, None],
+        FieldId::Q => [None; 4],
+    }
 }
 
 /// The layer hosting `open` (none: inert), filling the window.

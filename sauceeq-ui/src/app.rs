@@ -2115,6 +2115,15 @@ impl SauceApp {
                 if actions.contains(&Action::ResetMeter) {
                     self.reset_meter();
                 }
+                // A double-click on a dot: the band's frequency field on its box.
+                let typed = actions.iter().find_map(|a| match a {
+                    Action::TypeFrequency(band) => Some(*band),
+                    _ => None,
+                });
+                if let Some(band) = typed {
+                    use crate::widgets::entry_logic::FieldId;
+                    self.open_entry(entry::Place::Box, band, FieldId::Frequency);
+                }
                 // No hover beneath the open range drop-down. What
                 // still reaches the display while it is open (the release of a button held from
                 // before it opened, `menus::range`; the pointer leaving) ends that press there,
@@ -2404,6 +2413,9 @@ impl SauceApp {
         // The parameter display follows the hover any message may have changed.
         let used = |b| self.state.snapshot.band(b).used;
         let hovered = param_display::hovered_band(&self.state);
+        // A typed field open on a box holds that box (`entry::Place::Box`).
+        let held = (self.entry.as_ref()).filter(|o| o.place() == entry::Place::Box);
+        self.param_display.pin(held.map(entry::Open::band));
         self.param_display.observe(hovered, used);
         self.refresh_drawn_range();
         // Any message may have changed the analyzer range or resolution.
@@ -3134,7 +3146,7 @@ impl SauceApp {
     /// box, closing any other menu first, and changing nothing.
     /// Every box event but a drag step ends a value drag still open (its release lost), and so
     /// does a step for a band no longer used; a double-click on a value (typed entry)
-    /// does nothing yet.
+    /// opens that value's typed field on the box (`entry::Place::Box`).
     fn on_param_display(&mut self, event: param_display::Event) {
         use param_display::Event as E;
         if !matches!(event, E::Drag { .. }) {
@@ -3252,7 +3264,18 @@ impl SauceApp {
                 let (eq, backend) = (&mut self.state, self.backend.as_ref());
                 return (self.undo).apply_from(Owner::OneShot, notch, &actions, eq, backend);
             }
-            E::Over(_) | E::Entry { .. } | E::SoloRelease | E::DragEnd => return,
+            // A double-click on a value opens that value's typed field on the box.
+            E::Entry { field, .. } => {
+                use crate::widgets::entry_logic::FieldId;
+                let field = match field {
+                    param_display::layout::Field::Freq => FieldId::Frequency,
+                    param_display::layout::Field::Gain => FieldId::Gain,
+                    param_display::layout::Field::Q => FieldId::Q,
+                    param_display::layout::Field::Slope => FieldId::Slope,
+                };
+                return self.open_entry(entry::Place::Box, band, field);
+            }
+            E::Over(_) | E::SoloRelease | E::DragEnd => return,
         };
         let backend = self.backend.as_ref();
         self.undo.apply(owner, &actions, &mut self.state, backend);
@@ -3526,14 +3549,21 @@ impl SauceApp {
             entry::Event::Field(event) => entry::handle(open, &self.state, &event),
             entry::Event::Away => entry::away(open, &self.state),
         };
-        let band = open.band();
+        let (band, place) = (open.band(), open.place());
         let (owner, actions) = match handled.apply {
             Some(entry::Apply::Knob(knob, value)) => {
                 let (window, range) = (self.window, self.state.snapshot.display_range);
                 let layout =
                     graph::layout::Layout::new(window, self.regions, range, self.state.view);
-                let actions =
-                    panel::gesture::typed(&mut self.panel, &self.state, &layout, knob, value);
+                let (g, eq) = (&mut self.panel, &self.state);
+                let actions = match place {
+                    entry::Place::Panel => panel::gesture::typed(g, eq, &layout, knob, value),
+                    // The box's band, with the selection when it is selected.
+                    entry::Place::Box => {
+                        let bands = entry::bands(eq, place, band);
+                        panel::gesture::typed_on(g, eq, &layout, knob, value, &bands)
+                    }
+                };
                 (Owner::Panel, actions)
             }
             Some(entry::Apply::Slope(slope)) => {

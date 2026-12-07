@@ -742,6 +742,8 @@ fn scenes_with_a_box() {
         "paramdisplay-clamped-right",
         // Part d1's new scene: the box with its shape picker open.
         "box-picker-open",
+        // The box with its gain's typed field open.
+        "box-field-open",
     ];
     assert_eq!(with_box, expected);
 }
@@ -2365,6 +2367,8 @@ mod b3 {
         assert!(rig.app.menus().open().is_some());
         let slope = rig.app.state().snapshot.bands[0].params.slope;
         let calls = rig.mock.calls().len();
+        // A separate click, not the second of a double-click (which opens the slope's field).
+        crate::smoke_tests::past_double_click_window();
         let [press, release] = rig.click(value);
         assert_eq!(
             rig.app.menus().open(),
@@ -4777,6 +4781,8 @@ mod c3 {
                 is(&rig, &img, &p, top, closed, "Escape before it is drawn");
 
                 // Open: the press tint (from the well) until the menu is drawn, then engaged.
+                // A separate click, not the second of a double-click (which opens a field).
+                crate::smoke_tests::past_double_click_window();
                 rig.click(from);
                 let opened = Instant::now();
                 let spot = menu_px(&rig);
