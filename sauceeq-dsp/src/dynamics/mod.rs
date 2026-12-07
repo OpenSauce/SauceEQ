@@ -1,4 +1,5 @@
-//! Dynamic bands: the level detector, the gain law and the gain smoother's interface.
+//! Dynamic bands: the level detector, the gain law, the gain smoother, its times and the Auto
+//! threshold.
 //!
 //! A dynamic band moves its own gain by `g` dB, worked out once per control chunk
 //! ([`crate::process::CHUNK`] samples):
@@ -8,15 +9,17 @@
 //!    peak over one period of the lowest frequency the filter passes;
 //! 2. [`law::gain_db`] turns that level, the threshold and the range into a target move (1 : 1
 //!    above the threshold up to the range, a soft knee below it, Depth on the finished move);
-//! 3. [`GainSmoother::step`] follows the target with the attack / release times.
+//! 3. [`GainSmoother::step`] follows the target with the attack / release times
+//!    ([`time::smoother_times`]); in Auto the threshold is [`auto::AutoThreshold`]'s.
 //!
 //! Shapes that can be dynamic are the gain shapes ([`supports`]); the move adds to the band's
 //! gain, so a tilt's move is a tilt. Other shapes keep the settings and ignore them.
 //!
 //! Real-time rules: everything a processor calls per sample or per chunk
 //! ([`detector::Detector::process`], [`detector::Detector::level_db`],
-//! [`detector::Detector::configure`], [`law::gain_db`], [`GainSmoother::step`]) allocates
-//! nothing, takes no lock and has no panic path.
+//! [`detector::Detector::configure`], [`law::gain_db`], [`GainSmoother::step`],
+//! [`time::smoother_times`], [`auto::AutoThreshold::step`], [`auto::effective_threshold_db`])
+//! allocates nothing, takes no lock and has no panic path.
 #![deny(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -24,8 +27,10 @@
     clippy::panic
 )]
 
+pub mod auto;
 pub mod detector;
 pub mod law;
+pub mod time;
 
 use crate::band::Shape;
 
@@ -110,40 +115,98 @@ impl SmootherTimes {
     };
 }
 
+/// Below this distance (dB) from its target the smoother lands on the target exactly, so a
+/// released band returns to exactly 0.0.
+pub const SNAP_DB: f64 = 1e-3;
+
 /// The dynamic gain smoother: one per dynamic band, stepped once per control chunk.
 ///
-/// **The interface is fixed here; the timing body is filled in later.** A processor calls
-/// [`GainSmoother::step`] once per chunk with the law's target move ([`law::gain_db`], in dB)
-/// and the chunk's [`SmootherTimes`], and applies the returned move. `dt_s` is the chunk's
-/// duration in seconds (`CHUNK / fs`). [`GainSmoother::reset`] clears every stage (bypass,
-/// `reset()`, a sample-rate change, non-finite input, a band turned off).
+/// A processor calls [`GainSmoother::step`] once per chunk with the law's target move
+/// ([`law::gain_db`], in dB), the chunk's [`SmootherTimes`] and the chunk's duration `dt_s`
+/// (`CHUNK / fs`), and applies the returned move. [`GainSmoother::reset`] clears every stage
+/// (bypass, `reset()`, a sample-rate change, non-finite input, a band turned off).
 ///
-/// The present body is an **instant follower**: `step` returns `target_db` unchanged and
-/// ignores the times, which is what tests that pin the law, the detector or the processor's
-/// wiring without timing need.
+/// - While the move grows (|target| > |g|) `g` follows the target with one pole (`attack_s`)
+///   and the release's inner stage is set to `g`.
+/// - While it shrinks (|target| ≤ |g|) two poles in series: the inner stage `s1` follows the
+///   target (`release_fast_s`), `g` follows `s1` (`release_slow_s`).
+/// - Within [`SNAP_DB`] of the target both land on it exactly.
+///
+/// Each pole is `exp(−dt/τ)`, so the times do not depend on the sample rate; the poles are
+/// recomputed only when the times or `dt_s` change.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GainSmoother {
-    /// The current move in dB.
+    /// The current move in dB (the release's outer stage).
     g_db: f64,
+    /// The release's inner stage in dB.
+    s1_db: f64,
+    /// The bits of `(attack_s, release_slow_s, release_fast_s, dt_s)` the poles were made for.
+    key: [u64; 4],
+    /// Whether `key` and the poles are valid.
+    cached: bool,
+    /// Poles `exp(−dt/τ)` for the attack, the slow and the fast release stage.
+    c_attack: f64,
+    c_slow: f64,
+    c_fast: f64,
+}
+
+/// The one-pole coefficient `exp(−dt/τ)`, 0 … 1; τ ≤ 0 or NaN (and a NaN result) give 0, i.e.
+/// "land this step".
+fn pole(dt_s: f64, tau_s: f64) -> f64 {
+    if tau_s.is_nan() || tau_s <= 0.0 {
+        return 0.0;
+    }
+    let c = (-dt_s / tau_s).exp();
+    if c.is_nan() { 0.0 } else { c.clamp(0.0, 1.0) }
 }
 
 impl GainSmoother {
     /// A smoother at rest (move 0 dB).
     pub const fn new() -> GainSmoother {
-        GainSmoother { g_db: 0.0 }
+        GainSmoother {
+            g_db: 0.0,
+            s1_db: 0.0,
+            key: [0; 4],
+            cached: false,
+            c_attack: 0.0,
+            c_slow: 0.0,
+            c_fast: 0.0,
+        }
     }
 
     /// One control step: follow `target_db` with `times` over `dt_s` seconds and return the
     /// new move in dB. A non-finite target is treated as 0 (no move), so the result is always
     /// finite.
     pub fn step(&mut self, target_db: f64, times: SmootherTimes, dt_s: f64) -> f64 {
-        // Instant follower: the times and the step length are part of the interface only.
-        let _ = (times, dt_s);
-        self.g_db = if target_db.is_finite() {
+        let target = if target_db.is_finite() {
             target_db
         } else {
             0.0
         };
+        let key = [
+            times.attack_s.to_bits(),
+            times.release_slow_s.to_bits(),
+            times.release_fast_s.to_bits(),
+            dt_s.to_bits(),
+        ];
+        if !self.cached || key != self.key {
+            self.c_attack = pole(dt_s, times.attack_s);
+            self.c_slow = pole(dt_s, times.release_slow_s);
+            self.c_fast = pole(dt_s, times.release_fast_s);
+            self.key = key;
+            self.cached = true;
+        }
+        if target.abs() > self.g_db.abs() {
+            self.g_db = target + (self.g_db - target) * self.c_attack;
+            self.s1_db = self.g_db;
+        } else {
+            self.s1_db = target + (self.s1_db - target) * self.c_fast;
+            self.g_db = self.s1_db + (self.g_db - self.s1_db) * self.c_slow;
+        }
+        if (self.g_db - target).abs() < SNAP_DB {
+            self.g_db = target;
+            self.s1_db = target;
+        }
         self.g_db
     }
 
@@ -189,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn stub_smoother_follows_instantly_and_resets() {
+    fn instant_times_land_at_once_and_reset_clears() {
         let mut s = GainSmoother::new();
         assert_eq!(s.step(-7.5, SmootherTimes::INSTANT, 16.0 / 48_000.0), -7.5);
         assert_eq!(s.gain_db(), -7.5);
@@ -197,5 +260,7 @@ mod tests {
         s.step(3.0, SmootherTimes::INSTANT, 1e-3);
         s.reset();
         assert_eq!(s.gain_db(), 0.0);
+        assert_eq!(s, GainSmoother::default());
+        assert_eq!(GainSmoother::new(), GainSmoother::default());
     }
 }
