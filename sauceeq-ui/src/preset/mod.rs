@@ -18,7 +18,7 @@ pub(crate) mod tests;
 
 use sauceeq_dsp::band::{BandParams, MAX_BANDS, SLOPE_STEP_TOLERANCE, Slope};
 
-use crate::backend::params::{GAIN_SCALE_MAX, GAIN_SCALE_MIN};
+use crate::backend::params::{BandDynamics, GAIN_SCALE_MAX, GAIN_SCALE_MIN};
 use crate::backend::{BandSlot, EqSnapshot, OutputState};
 pub use store::{Entry, Listing, Store};
 
@@ -80,6 +80,34 @@ pub fn stored_slope_same(a: Slope, b: Slope) -> bool {
     }
 }
 
+/// Whether two bands' dynamics are the same stored values: the three switches exactly, range,
+/// threshold, attack and release within [`STORED_GAIN_ABS`], the Free corners within
+/// [`STORED_FREQ_Q_REL`] (relative) — the host's f32 storage of each, as for the band's own.
+#[must_use]
+pub fn stored_dynamics_same(a: &BandDynamics, b: &BandDynamics) -> bool {
+    let rel = |x: f64, y: f64| x == y || (x - y).abs() <= STORED_FREQ_Q_REL * x.abs().max(y.abs());
+    let abs = |x: f64, y: f64| x == y || (x - y).abs() <= STORED_GAIN_ABS;
+    // Exhaustive destructuring: a field added fails to compile here until compared.
+    let BandDynamics {
+        on,
+        auto,
+        range_db,
+        threshold_db,
+        attack_pct,
+        release_pct,
+        free,
+        low_hz,
+        high_hz,
+    } = *a;
+    (on, auto, free) == (b.on, b.auto, b.free)
+        && abs(range_db, b.range_db)
+        && abs(threshold_db, b.threshold_db)
+        && abs(attack_pct, b.attack_pct)
+        && abs(release_pct, b.release_pct)
+        && rel(low_hz, b.low_hz)
+        && rel(high_hz, b.high_hz)
+}
+
 impl Preset {
     /// The preset fields of `snapshot`: used slots with their parameters, the output's four.
     #[must_use]
@@ -119,9 +147,11 @@ impl Preset {
     }
 
     /// Writes the preset into `snapshot`: each used slot takes its parameters, each unused one
-    /// [`BandSlot::default`], no slot soloed; the output's four. Bypass, metering, the analyzer,
-    /// the display range and the piano switch stay.
+    /// [`BandSlot::default`], no slot soloed; every slot's dynamics [`BandDynamics::default`]
+    /// (static: a preset holds no dynamics yet); the output's four. Bypass, metering, the
+    /// analyzer, the display range and the piano switch stay.
     pub fn apply(&self, snapshot: &mut EqSnapshot) {
+        snapshot.dynamics = [BandDynamics::default(); MAX_BANDS];
         for (slot, params) in snapshot.bands.iter_mut().zip(&self.bands) {
             *slot = match params {
                 Some(params) => BandSlot {

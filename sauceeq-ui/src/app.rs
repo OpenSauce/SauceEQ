@@ -1189,8 +1189,18 @@ fn host_value_same(p: ParamId, a: &EqSnapshot, b: &EqSnapshot) -> bool {
         {
             true
         }
-        ParamId::Band(_, BandParam::Freq | BandParam::Q) => within(&rel),
-        ParamId::Band(_, BandParam::Gain)
+        ParamId::Band(
+            _,
+            BandParam::Freq | BandParam::Q | BandParam::DetLow | BandParam::DetHigh,
+        ) => within(&rel),
+        ParamId::Band(
+            _,
+            BandParam::Gain
+            | BandParam::Range
+            | BandParam::Threshold
+            | BandParam::Attack
+            | BandParam::Release,
+        )
         | ParamId::Output(OutputParam::Gain | OutputParam::GainScale) => within(&abs),
         ParamId::Band(_, BandParam::Slope) => match (a.get(p), b.get(p)) {
             (ParamValue::Slope(x), ParamValue::Slope(y)) => stored_slope_same(x, y),

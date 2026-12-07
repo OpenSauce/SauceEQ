@@ -1569,7 +1569,7 @@ mod tests {
             ("band_gain_1", ParamValue::F32(4.0)),
         ]);
         <SauceEq as Plugin>::filter_state(&mut old);
-        assert_eq!(old.params.len(), 173);
+        assert_eq!(old.params.len(), 389);
         assert!(matches!(old.params["bypass"], ParamValue::Bool(true)));
         assert!(matches!(old.params["band_gain_2"], ParamValue::F32(v) if v == 0.0));
         assert!(matches!(old.params["gain_scale"], ParamValue::F32(v) if v == 1.0));
@@ -1586,7 +1586,7 @@ mod tests {
             ("auto_gain", ParamValue::Bool(true)),
         ]);
         <SauceEq as Plugin>::filter_state(&mut current);
-        assert_eq!(current.params.len(), 173);
+        assert_eq!(current.params.len(), 389);
         assert!(matches!(current.params["gain_scale"], ParamValue::F32(v) if v == 0.5));
         assert!(matches!(
             current.params["phase_invert"],

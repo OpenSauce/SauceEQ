@@ -1818,3 +1818,24 @@ mod file_acts {
         assert_eq!(file_names(t.store.dir()), ["Drum.json"]);
     }
 }
+
+// A preset holds no dynamics yet: loading one leaves every band static at the dynamics
+// defaults, also a band whose slot the preset uses and a band that was dynamic.
+#[test]
+fn apply_resets_every_bands_dynamics() {
+    use crate::backend::params::BandDynamics;
+    let mut s = crate::backend::EqSnapshot::default();
+    s.dynamics[2] = BandDynamics {
+        on: true,
+        auto: false,
+        range_db: 9.0,
+        free: true,
+        ..BandDynamics::default()
+    };
+    s.dynamics[7].threshold_db = -50.0;
+    let mut p = Preset::default();
+    p.bands[2] = Some(BandParams::default());
+    p.apply(&mut s);
+    assert!(s.dynamics.iter().all(|&d| d == BandDynamics::default()));
+    assert!(s.bands[2].used);
+}

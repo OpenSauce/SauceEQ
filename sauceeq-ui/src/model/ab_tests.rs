@@ -935,3 +935,88 @@ fn a_new_state_has_a_live_and_b_at_defaults() {
     assert_eq!(eq.ab.active, SlotLetter::A);
     assert_eq!(eq.ab.other, EqSnapshot::default());
 }
+
+/// Band 3's dynamics in the dynamics tests: on, range +9 dB, Auto off, Free on.
+fn dynamic_band3() -> crate::backend::params::BandDynamics {
+    crate::backend::params::BandDynamics {
+        on: true,
+        auto: false,
+        range_db: 9.0,
+        free: true,
+        ..Default::default()
+    }
+}
+
+// A band's dynamics are part of a slot: a switch from a live slot whose band 3 is dynamic
+// into the default slot sends band 3's Dynamic off and the other changed settings at their
+// defaults, and the entered snapshot has band 3 static; switching back sends them back; the
+// Undo of a switch brings them back in one step.
+#[test]
+fn a_switch_sends_and_restores_band_dynamics() {
+    use crate::backend::params::BandDynamics;
+    let mut live = with_band(EqSnapshot::default(), 3, bell(1000.0, 4.0, 1.5));
+    live.dynamics[2] = dynamic_band3();
+    let dynamics_of = |sent: &[(ParamId, ParamValue)]| -> Vec<(BandParam, ParamValue)> {
+        sent.iter()
+            .filter_map(|&(p, v)| match p {
+                ParamId::Band(band, bp) if band == b(2) && BandParam::ALL[8..].contains(&bp) => {
+                    Some((bp, v))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let off = [
+        (BandParam::Dynamic, ParamValue::Bool(false)),
+        (BandParam::Auto, ParamValue::Bool(true)),
+        (BandParam::Range, ParamValue::Float(-6.0)),
+        (BandParam::DetFree, ParamValue::Bool(false)),
+    ];
+    let on = [
+        (BandParam::Dynamic, ParamValue::Bool(true)),
+        (BandParam::Auto, ParamValue::Bool(false)),
+        (BandParam::Range, ParamValue::Float(9.0)),
+        (BandParam::DetFree, ParamValue::Bool(true)),
+    ];
+    let mut eq = EqState::new(live.clone());
+    assert_eq!(dynamics_of(&eq.switch_slot()), off);
+    assert_eq!(
+        eq.snapshot.dynamics[2],
+        BandDynamics::default(),
+        "entered B: static"
+    );
+    assert_eq!(eq.ab.other.dynamics[2], dynamic_band3(), "A keeps them");
+    assert_eq!(dynamics_of(&eq.switch_slot()), on);
+    assert_eq!(eq.snapshot, live, "back in A: as it was");
+
+    let mut eq = EqState::new(live.clone());
+    let _ = eq.switch_slot();
+    let past = eq.undo.past.len();
+    let undone = eq.step_back().expect("the switch");
+    assert_eq!(dynamics_of(&undone), on);
+    assert_eq!(eq.undo.past.len(), past - 1, "one undo step");
+    assert_eq!((eq.ab.active, &eq.snapshot), (SlotLetter::A, &live));
+}
+
+// `slots_equal` compares a used band's dynamics at the host's storage precision (range within
+// 1e-4 dB) and the switches exactly; an unused band's dynamics never count.
+#[test]
+fn slots_equal_compares_a_used_bands_dynamics() {
+    let a = a0();
+    let with = |change: fn(&mut crate::backend::params::BandDynamics), band: usize| {
+        let mut x = a.clone();
+        change(&mut x.dynamics[band]);
+        (slots_equal(&a, &x), slots_equal(&x, &a))
+    };
+    assert_eq!(with(|d| d.range_db = -6.0 + 2e-4, 0), (false, false));
+    assert_eq!(with(|d| d.range_db = -6.0 + 0.5e-4, 0), (true, true));
+    assert_eq!(with(|d| d.on = true, 0), (false, false));
+    assert_eq!(with(|d| d.low_hz = 100.002, 0), (false, false));
+    assert_eq!(with(|d| d.low_hz = 100.0005, 0), (true, true));
+    assert_eq!(
+        with(|d| *d = dynamic_band3(), 5),
+        (true, true),
+        "band 6 unused"
+    );
+    assert_eq!(with(|d| d.range_db = -6.0 + 2e-4, 5), (true, true));
+}

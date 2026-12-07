@@ -437,9 +437,10 @@ fn invert_with_settled_bypass_is_bit_exact_dry() {
 
 // The three
 // parameters are host parameters with stable ids after `bypass` (the backend
-// watches all 173, its `const _`); Auto Gain being heard adds no parameter.
+// watches all 389, its `const _`); Auto Gain being heard adds no parameter, and the nine
+// dynamics parameters per band sit after each band's Slope.
 #[test]
-fn the_173_parameter_ids_unchanged() {
+fn the_389_parameter_ids_unchanged() {
     let host = Host::new();
     let ids: Vec<String> = host
         .plugin
@@ -448,9 +449,9 @@ fn the_173_parameter_ids_unchanged() {
         .into_iter()
         .map(|(id, _, _)| id)
         .collect();
-    assert_eq!(ids.len(), 173);
+    assert_eq!(ids.len(), 389);
     assert_eq!(
-        ids[168..],
+        ids[384..],
         [
             "output_gain",
             "bypass",
@@ -524,6 +525,88 @@ fn old_state_into_a_live_instance_restores_the_defaults() {
     assert_eq!(value("gain_scale"), 1.0);
     assert_eq!(value("phase_invert"), 0.0);
     assert_eq!(value("auto_gain"), 0.0);
+}
+
+/// The plain value of every host parameter of `host`, by id.
+fn host_values(host: &Host) -> BTreeMap<String, f32> {
+    let params = host.plugin.params();
+    params
+        .param_map()
+        .into_iter()
+        .map(|(id, ptr, _)| {
+            // SAFETY: `ptr` points into `params`, alive for this call.
+            (id, unsafe { ptr.unmodulated_plain_value() })
+        })
+        .collect()
+}
+
+/// `V040_PATCH`: the session in `fixtures/state-v0.4.0.json`, as SauceEQ 0.4.0 saved it —
+/// band 1 Low Cut (shape 2) 40 Hz slope index 4; band 3 Bell (shape 0) 1 kHz +4 dB Q 1.5
+/// slope index 2; band 5 High Shelf (shape 3) 8 kHz −3 dB Q 1; output gain −2 dB, Depth 0.8,
+/// Auto Gain off, Phase invert off, Bypass off. A session from before the dynamics
+/// parameters (0.1 … 0.5 add none of them), so it names none of the nine.
+const V040_STATE: &[u8] = include_bytes!("fixtures/state-v0.4.0.json");
+
+// A session saved by 0.4.0 opens with every band static, even in a live instance whose band 3
+// is used and dynamic: the nine ids arrive at their defaults (`filter_state`), so the live
+// instance ends up exactly where a fresh one loaded with the same session does — every id
+// equal, band 3's nine at their literal defaults, the session's own values loaded (band 3
+// gain +4 dB), and the same output for the same noise.
+#[test]
+fn v040_session_into_a_live_dynamic_instance_opens_static() {
+    let (mut live, mut fresh) = (Host::new(), Host::new());
+    live.band(3, 0, 2, 1000.0, 4.0, 1.5);
+    for (id, plain) in [
+        ("band_dyn_3", 1.0),
+        ("band_range_3", 9.0),
+        ("band_threshold_3", -50.0),
+        ("band_auto_3", 0.0),
+        ("band_det_free_3", 1.0),
+        ("band_attack_3", 10.0),
+        ("band_release_3", 90.0),
+        ("band_det_low_3", 300f32.log2()),
+        ("band_det_high_3", 3000f32.log2()),
+    ] {
+        live.set(id, plain);
+    }
+    live.run(&noise(SETTLE, 41));
+    let state = || serde_json::from_slice::<PluginState>(V040_STATE).expect("fixture parses");
+    assert_eq!(state().version, "0.4.0");
+    assert!(
+        !state().params.contains_key("band_dyn_3"),
+        "a pre-dynamics session"
+    );
+    load_state(&live, state());
+    load_state(&fresh, state());
+    live.plugin.reset();
+    fresh.plugin.reset();
+    let (live_values, fresh_values) = (host_values(&live), host_values(&fresh));
+    assert_eq!(live_values.len(), 389);
+    assert_eq!(
+        live_values, fresh_values,
+        "every id as a fresh instance loads it"
+    );
+    let band3 = [
+        ("band_dyn_3", 0.0),
+        ("band_auto_3", 1.0),
+        ("band_range_3", -6.0),
+        ("band_threshold_3", -30.0),
+        ("band_attack_3", 50.0),
+        ("band_release_3", 50.0),
+        ("band_det_free_3", 0.0),
+        ("band_det_low_3", 100f32.log2()),
+        ("band_det_high_3", 10_000f32.log2()),
+    ];
+    for (id, want) in band3 {
+        assert!(
+            (live_values[id] - want).abs() <= 1e-6,
+            "{id}: {}",
+            live_values[id]
+        );
+    }
+    assert_eq!(live_values["band_gain_3"], 4.0, "the fixture loaded");
+    let x = noise(SETTLE, 42);
+    assert_eq!(bits(&live.run(&x)), bits(&fresh.run(&x)));
 }
 
 // --- Auto Gain heard -------------------------------------------------------------

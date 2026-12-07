@@ -3162,6 +3162,7 @@ dependencies = [
  "rtrb",
  "sauceeq-dsp",
  "sauceeq-ui",
+ "serde_json",
  "x11rb",
 ]
 
