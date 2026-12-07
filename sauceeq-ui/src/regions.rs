@@ -134,6 +134,9 @@ pub struct Regions {
     pub panel_top_up: f32,
     /// The left border column's clamps: at least `.0`, at most `W − .1`.
     pub panel_x_clamps: (f32, f32),
+    /// How much wider the block is while the shown band is dynamic: the right clamp moves left
+    /// by it (at most `W − .1 − panel_wing`), so the whole block stays in the window.
+    pub panel_wing: f32,
     /// The x the panel is centred on.
     pub panel_x_from: PanelXFrom,
     /// The body's press area.
@@ -808,6 +811,8 @@ impl Regions {
         // clamp 64 keeps the block 2.5 px clear of the analyzer plates (A2P-02).
         panel_top_up: 157.0,
         panel_x_clamps: (64.0, 487.0),
+        // The dynamics section: the block 793 wide, its left at most W − 46 − 793.
+        panel_wing: crate::chrome::constants::DYN_WING_W,
         panel_x_from: PanelXFrom::ShownBand,
         panel_body: PanelBody::Block,
         panel_outline: None,
@@ -1012,6 +1017,8 @@ const _: () = {
 const _: () = assert!(
     Regions::PRODUCT.panel_x_clamps.0 == 64.0 && Regions::PRODUCT.panel_x_clamps.1 == 487.0
 );
+// While dynamic the right clamp is W − 46 − 793.
+const _: () = assert!(Regions::PRODUCT.panel_x_clamps.1 + Regions::PRODUCT.panel_wing == 839.0);
 // The box's `Limits` cast the plot's `f64` edges to `f32` (`param_display::draw::limits`): exact
 // while each edge is an `f32` window size less whole px, so both layouts' placement fields are
 // whole numbers (B0's diff review, item 4; `regions/tests.rs` holds the same for both).

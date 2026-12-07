@@ -57,6 +57,8 @@ pub const DELETE: &str = "Delete";
 pub const SELECT_ALL: &str = "Select all";
 /// Background menu: bypass every band (some band is enabled).
 pub const BYPASS_ALL: &str = "Bypass all bands";
+/// Band menu: the band dynamic (a check row, checked while it is).
+pub const DYNAMIC: &str = "Dynamic";
 /// Background menu: enable every band (every band is bypassed).
 pub const ENABLE_ALL: &str = "Enable all";
 /// Background menu: every gain → −gain.
@@ -73,6 +75,9 @@ pub const DELETE_ALL: &str = "Delete all bands";
 pub enum Command {
     /// The menu's band, and the selection with it, to the opposite of the band's bypass state.
     Bypass,
+    /// The menu's band, and the selection with it, made dynamic or static: the opposite of the
+    /// band's state, as the band controls' Dynamic switch.
+    Dynamic,
     /// Gain → −gain on the menu's band, and the selection with it.
     InvertGain,
     /// This shape ([`crate::menus::choose`]).
@@ -259,6 +264,14 @@ pub fn band_rows(eq: &EqState, band: BandId, clipboard: &[CopiedBand]) -> Vec<Ro
     let p = eq.snapshot.band(band).params;
     let bypass = if p.enabled { BYPASS } else { ENABLE };
     let mut rows = vec![Row::action(bypass, Command::Bypass, true)];
+    // Checked while the band is dynamic; dimmed where the switch is: a shape without gain, or
+    // the band bypassed.
+    rows.push(Row::Action {
+        label: DYNAMIC.to_owned(),
+        command: Command::Dynamic,
+        enabled: p.shape.has_gain() && p.enabled,
+        checked: eq.snapshot.dynamics[band.index()].on,
+    });
     // A Low Cut's band menu has no Flip gain:
     // the row follows `Shape::has_gain`.
     if p.shape.has_gain() {

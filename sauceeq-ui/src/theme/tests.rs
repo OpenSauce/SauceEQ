@@ -927,6 +927,9 @@ pin_table! {
     brand_hover: BRAND_HOVER,
     brand_press: BRAND_PRESS,
     well: WELL,
+    bc_dyn_dim_on: BC_DYN_DIM_ON,
+    dyn_span_op: DYN_SPAN_OP,
+    dyn_det_op: DYN_DET_OP,
     band_curve_alpha: BAND_CURVE_ALPHA,
     node_stem_alpha: NODE_STEM_ALPHA,
     fill_selected: FILL_SELECTED,
@@ -1031,7 +1034,7 @@ fn theme_both_palettes_hold_todays_values() {
 
 /// The fields the colour roles fill with a light value (the roles, the band colours and the
 /// derived roles they re-point): `LIGHT` sets each, the rest are the dark palette's (`..DARK`).
-const LIGHT_FILLED: [&str; 111] = [
+const LIGHT_FILLED: [&str; 114] = [
     "display_bg_stops",
     "display_bg_top",
     "display_bg_mid",
@@ -1145,6 +1148,10 @@ const LIGHT_FILLED: [&str; 111] = [
     "brand_press",
     // The lists' wells.
     "well",
+    // The dynamic band's role and opacities.
+    "bc_dyn_dim_on",
+    "dyn_span_op",
+    "dyn_det_op",
     // The lasso's interior opacity.
     "lasso_fill_op",
     // The solo veil's opacity.
@@ -1371,15 +1378,15 @@ fn palette_tables_count_101_108_108_rows() {
     let rows = pin_rows();
     assert_eq!(
         rows.len(),
-        118,
-        "118 constant rows (each look change edits this count and its own rows)"
+        121,
+        "121 constant rows (each look change edits this count and its own rows)"
     );
     let (rows, derived) = (pin_rows(), derived_rows());
     assert_eq!(
         rows.len() + derived.len(),
-        122,
-        "122 palette fields (each look change edits this count and its own rows)"
+        125,
+        "125 palette fields (each look change edits this count and its own rows)"
     );
     let rows = name_rows();
-    assert_eq!(rows.len(), 122);
+    assert_eq!(rows.len(), 125);
 }

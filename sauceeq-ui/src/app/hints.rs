@@ -304,6 +304,11 @@ impl SauceApp {
             PanelButton::Next => Some(Hint::W131),
             PanelButton::Delete => Some(Hint::W132),
             PanelButton::Number | PanelButton::Stereo | PanelButton::Scissors => None,
+            // The dynamics section's words come with its hints.
+            PanelButton::Dynamic
+            | PanelButton::Auto
+            | PanelButton::DetectorBand
+            | PanelButton::DetectorFree => None,
         };
         let cell = cells.iter().find(|(b, _)| *b == button);
         Some(

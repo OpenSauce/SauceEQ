@@ -227,6 +227,11 @@ pub enum Action {
     ContinueGesture(Vec<ParamId>),
     /// Gives a band these values inside the open gesture; changed parameters reach the host.
     SetBand(BandId, BandParams),
+    /// Gives a band these dynamics settings (clamped, `BandDynamics::clamp`) inside the open
+    /// gesture: each of the nine that differs is written and reaches the host — among those a
+    /// `BeginGesture` of this batch opened for the band, or every one with none named (a gesture
+    /// begun in an earlier batch).
+    SetDynamics(BandId, crate::backend::params::BandDynamics),
     /// Closes the gesture opened on these parameters.
     EndGesture(Vec<ParamId>),
     /// [`EqState::delete_bands`] as one host gesture (`Used` and `Enabled` false, ARCHITECTURE
@@ -1057,6 +1062,7 @@ pub fn apply(actions: &[Action], eq: &mut EqState, backend: &dyn ParamBackend) {
             // Already begun on the host: names what this batch's `SetBand`s of those bands write.
             Action::ContinueGesture(ids) => open.extend(ids),
             Action::SetBand(band, to) => set_band(eq, backend, band, &to, &open),
+            Action::SetDynamics(band, to) => set_dynamics(eq, backend, band, to, &open),
             Action::EndGesture(ids) => {
                 open.retain(|p| !ids.contains(p));
                 ids.into_iter().for_each(|p| backend.end_edit(p));
@@ -1083,6 +1089,38 @@ pub fn apply(actions: &[Action], eq: &mut EqState, backend: &dyn ParamBackend) {
             // The app opens the menu (`crate::menus::context::opening`).
             Action::ContextMenu { .. } | Action::ResetMeter | Action::TypeFrequency(_) => {}
             Action::SetView(view) => eq.view = view,
+        }
+    }
+}
+
+/// [`Action::SetDynamics`]: each of `band`'s nine dynamics ids whose value in `to` (clamped)
+/// differs from the current one is written and sent — among the ids of `band` a `BeginGesture` of
+/// this batch opened (`open`), or all nine when it opened none of them.
+fn set_dynamics(
+    eq: &mut EqState,
+    backend: &dyn ParamBackend,
+    band: BandId,
+    to: crate::backend::params::BandDynamics,
+    open: &[ParamId],
+) {
+    let to = to.clamp();
+    let named = |bp: BandParam| open.contains(&ParamId::Band(band, bp));
+    let values = [
+        (BandParam::Dynamic, ParamValue::Bool(to.on)),
+        (BandParam::Auto, ParamValue::Bool(to.auto)),
+        (BandParam::Range, ParamValue::Float(to.range_db)),
+        (BandParam::Threshold, ParamValue::Float(to.threshold_db)),
+        (BandParam::Attack, ParamValue::Float(to.attack_pct)),
+        (BandParam::Release, ParamValue::Float(to.release_pct)),
+        (BandParam::DetFree, ParamValue::Bool(to.free)),
+        (BandParam::DetLow, ParamValue::Float(to.low_hz)),
+        (BandParam::DetHigh, ParamValue::Float(to.high_hz)),
+    ];
+    let any = values.iter().any(|&(bp, _)| named(bp));
+    for (bp, new) in values.into_iter().filter(|&(bp, _)| !any || named(bp)) {
+        let p = ParamId::Band(band, bp);
+        if !eq.snapshot.get(p).same_as(new) && eq.snapshot.set(p, new) {
+            backend.set(p, new);
         }
     }
 }

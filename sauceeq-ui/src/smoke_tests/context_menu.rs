@@ -141,7 +141,7 @@ fn a_right_click_on_a_dot_opens_its_menu_through_the_app() {
 // `a_right_click_on_a_dot_opens_its_menu_through_the_app` (which stays, unedited, as
 // the look test), word for word: a right click on a Bell's dot selects it and opens its
 // menu at the pointer, the band's panel and its parameter box shown; a move over the plot while it
-// is open reaches nothing beneath. The menu is drawn over at least half of its rect, the box is
+// is open reaches nothing beneath. The menu is drawn (its block and every row), the box is
 // drawn with the menu open and after Escape closes it (form X), and closing it changes no pixel
 // outside the menu's rect and the box's rect.
 #[test]
@@ -172,14 +172,36 @@ fn a_right_click_on_a_dot_selects_it_and_opens_its_menu_through_the_app() {
     assert_eq!(open(&rig), None, "Escape");
     let closed = rig.frame();
     let closed_s0 = frame_without_the_box(&mut rig);
-    let (_, _, place) = menu(&rig, Target::Band(id), Point::new(at.0, at.1), None);
+    let (rows, laid, place) = menu(&rig, Target::Band(id), Point::new(at.0, at.1), None);
     let band = rig.app.state().snapshot.band(id).params;
     let the_box = box_rect(param_box(&rig, &band));
-    let (drawn, area) = (
-        differing_in(&with_menu, &closed, place.outer),
-        pixels_of(place.outer).count(),
-    );
-    assert!(2 * drawn >= area, "menu drawn: {drawn} of {area} px");
+    // The menu is drawn: its block (the 4 px pad round the wells and the 4 px gaps between
+    // them) changes at least half of its pixels, and every labelled row changes at least 100
+    // (its text; `Cut`, the shortest, changes 164 here). The wells may match what lies under
+    // them, so the share of the whole rect is not the measure.
+    let o = place.outer;
+    let strip =
+        |x: f32, y: f32, w: f32, h: f32| Rectangle::new(Point::new(x, y), iced::Size::new(w, h));
+    let rects = place.rows(&laid);
+    let mut block = vec![
+        strip(o.x, o.y, o.width, 4.0),
+        strip(o.x, o.y + o.height - 4.0, o.width, 4.0),
+        strip(o.x, o.y + 4.0, 4.0, o.height - 8.0),
+        strip(o.x + o.width - 4.0, o.y + 4.0, 4.0, o.height - 8.0),
+    ];
+    let gaps = (0..rows.len()).filter(|&i| rows[i].label().is_none());
+    block.extend(gaps.map(|i| strip(o.x + 4.0, rects[i].y + 2.0, o.width - 8.0, 4.0)));
+    assert_eq!(block.len(), 7, "the pad's four sides and three gaps");
+    let drawn: usize = block
+        .iter()
+        .map(|&r| differing_in(&with_menu, &closed, r))
+        .sum();
+    let area: usize = block.iter().map(|&r| pixels_of(r).count()).sum();
+    assert!(2 * drawn >= area, "the block drawn: {drawn} of {area} px");
+    for (i, row) in rows.iter().enumerate().filter(|(_, r)| r.label().is_some()) {
+        let text = differing_in(&with_menu, &closed, rects[i]);
+        assert!(text >= 100, "{:?} drawn: {text} px", row.label());
+    }
     let open_box = box_drawn(&with_menu, &with_menu_s0, the_box);
     assert!(open_box >= 20, "the box with the menu open: {open_box} px");
     let closed_box = box_drawn(&closed, &closed_s0, the_box);

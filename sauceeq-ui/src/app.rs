@@ -829,7 +829,8 @@ impl UndoGate {
                         self.flush(&mut chunk, eq, backend);
                     }
                 }
-                Action::SetBand(band, _) if !self.continues(owner, &chunk, *band) => {}
+                Action::SetBand(band, _) | Action::SetDynamics(band, _)
+                    if !self.continues(owner, &chunk, *band) => {}
                 _ => chunk.push(action.clone()),
             }
         }
@@ -1246,7 +1247,7 @@ fn lone_gesture(actions: &[Action]) -> bool {
     !begun.is_empty()
         && loop {
             match rest.next() {
-                Some(Action::SetBand(..)) => {}
+                Some(Action::SetBand(..) | Action::SetDynamics(..)) => {}
                 Some(Action::EndGesture(ids)) => break same(ids) && rest.next().is_none(),
                 _ => break false,
             }
@@ -1387,6 +1388,15 @@ pub struct SauceApp {
     /// Whether the meter drives the frame loop right now: metering on, a bar or hold mark above
     /// its floor.
     meter_active: bool,
+    /// Each band's live dynamics values as the backend last reported them
+    /// (`ParamBackend::dynamics_live`), read again on every frame tick: what the band controls'
+    /// live line and the plot's moving pieces show.
+    dyn_live: [Option<crate::backend::DynamicsLive>; sauceeq_dsp::band::MAX_BANDS],
+    /// When the shown band's block last widened or narrowed: `Some(None)` until the next frame
+    /// tick, then that tick's instant, cleared on the first tick
+    /// [`panel::dynamics::SETTLE_MS`] later. While set, the panel takes a press on its block and
+    /// does nothing (its controls just moved under the pointer).
+    block_moved: Option<Option<Instant>>,
     /// The meter's own clock: the previous tick of its running loop (not the analyzer's);
     /// `None` when the loop stops, so its first tick advances by 0.
     meter_tick: Option<Instant>,
@@ -1574,6 +1584,8 @@ impl SauceApp {
             arrows: crate::keys::ArrowHold::default(),
             meter: crate::meter::Meter::default(),
             meter_active: false,
+            dyn_live: [None; sauceeq_dsp::band::MAX_BANDS],
+            block_moved: None,
             meter_tick: None,
             metering_seen,
             window: Size::new(
@@ -2015,6 +2027,40 @@ impl SauceApp {
             || self.hover.animating()
             || self.menus.animating()
             || self.arrows.pending()
+            || self.dynamics_can_move()
+            || self.block_moved.is_some()
+    }
+
+    /// The shown band and its block's width, if a block is shown.
+    fn block_now(&self) -> Option<(BandId, f32)> {
+        let m = panel::Model::of(&self.state)?;
+        Some((m.band, panel::dynamics::block_width(&m, self.regions())))
+    }
+
+    /// The settle after the block widened or narrowed, moved on by the frame tick at `now`.
+    fn settle_block(&mut self, now: Instant) {
+        let settle = std::time::Duration::from_millis(panel::dynamics::SETTLE_MS);
+        self.block_moved = match self.block_moved {
+            Some(None) => Some(Some(now)),
+            Some(Some(t)) if now.saturating_duration_since(t) >= settle => None,
+            other => other,
+        };
+    }
+
+    /// Whether a band can move by itself: a used, enabled band on a gain shape is dynamic, so
+    /// frames run to read its live values.
+    fn dynamics_can_move(&self) -> bool {
+        let eq = &self.state;
+        eq.used_bands().into_iter().any(|b| {
+            let p = eq.snapshot.band(b).params;
+            p.enabled && p.shape.has_gain() && eq.snapshot.dynamics[b.index()].on
+        })
+    }
+
+    /// Band `band`'s live dynamics values as last read on a frame tick (`None`: none reported).
+    #[must_use]
+    pub fn dyn_live(&self, band: BandId) -> Option<crate::backend::DynamicsLive> {
+        self.dyn_live[band.index()]
     }
 
     /// Handles a message, clearing only the layers the change touches. Parameter changes made
@@ -2022,7 +2068,16 @@ impl SauceApp {
     /// apart on one target share one); `HostChanged` never does. Afterwards the meter
     /// follows a `metering` flag the message changed ([`Self::follow_metering`]).
     pub fn update(&mut self, message: Message) {
+        let block = self.block_now();
         self.handle(message);
+        // The shown band's block widened or narrowed (its Dynamic switch by the switch, the band
+        // menu, Undo or Redo): it settles before it takes a press.
+        if let (Some((band, was)), Some((now_band, now))) = (block, self.block_now())
+            && band == now_band
+            && was != now
+        {
+            self.block_moved = Some(None);
+        }
         self.follow_metering();
     }
 
@@ -2063,6 +2118,11 @@ impl SauceApp {
                 self.tick_meter(now);
                 self.param_display.tick(now);
                 self.hover.tick(now);
+                self.settle_block(now);
+                for (i, live) in self.dyn_live.iter_mut().enumerate() {
+                    let band = BandId::try_from(i).ok();
+                    *live = band.and_then(|b| self.backend.dynamics_live(b));
+                }
                 self.poll_saves();
                 // An arrow's release no repeat followed within the pair window ends its hold.
                 if self.arrows.due(now) {
@@ -2182,8 +2242,9 @@ impl SauceApp {
                 } else if button == panel::PanelButton::ProportionalQ {
                     self.toggle_gain_q();
                 } else {
-                    // ⏻'s release on it ends its press's gesture: one undo state.
-                    let (owner, actions) = if button.acts_on_press() {
+                    // ⏻'s release on it ends its press's gesture: one undo state (the
+                    // dynamics section's switches acted on their press: their click is nothing).
+                    let (owner, actions) = if button == panel::PanelButton::Bypass {
                         (Owner::Hold, self.bypass.release())
                     } else {
                         (
@@ -2196,12 +2257,14 @@ impl SauceApp {
                 }
             }
             // ⏻ shows its change while held; a press still held (its release
-            // lost) is taken back first, and a held Freeze is taken back first too (C13).
+            // lost) is taken back first, and a held Freeze is taken back first too (C13). Any
+            // other press acting on its press is a new left press elsewhere: it takes them back
+            // too before it acts.
             Message::PanelPress { button, size } => {
                 self.window = size;
+                self.cancel_freeze();
+                self.cancel_bypass(false);
                 if button == panel::PanelButton::Bypass {
-                    self.cancel_freeze();
-                    self.cancel_bypass(false);
                     let actions = self.bypass.press(&self.state);
                     self.undo.apply(
                         Owner::Hold,
@@ -2209,6 +2272,12 @@ impl SauceApp {
                         &mut self.state,
                         self.backend.as_ref(),
                     );
+                } else {
+                    // The dynamics section's switches act on their press, one undo state each.
+                    let actions = panel::buttons::on_press(&self.state, button);
+                    let backend = self.backend.as_ref();
+                    self.undo
+                        .apply(Owner::OneShot, &actions, &mut self.state, backend);
                 }
             }
             Message::PanelCancel { button } => {
@@ -3458,6 +3527,7 @@ impl SauceApp {
         let shown = panel::Model::of(&self.state).map(|m| panel::Model { menu, ..m });
         let panel = panel::Panel::new(shown, regions)
             .faded(self.panel_fade())
+            .settling(self.block_moved.is_some())
             .into();
         // The drop-down shows and checks the chosen range; the closed button's text is the
         // graph's, at the drawn range. It cannot be open during a dot drag: the press

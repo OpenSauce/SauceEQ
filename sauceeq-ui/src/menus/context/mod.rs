@@ -528,6 +528,7 @@ fn told_by_commands(rows: &[Row]) -> Option<ListKind> {
         return Some(match command {
             Command::Paste => continue,
             Command::Bypass
+            | Command::Dynamic
             | Command::InvertGain
             | Command::Cut
             | Command::Copy

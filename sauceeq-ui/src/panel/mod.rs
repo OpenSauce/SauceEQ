@@ -6,6 +6,7 @@
 //! - [`widget`]: the iced widget (body, ring, labels, markers, knobs, buttons, dimming, events).
 //! - [`buttons`], [`icons`], [`constants`]: the buttons: geometry, hit test,
 //!   clicks; their icons; their levels.
+//! - [`dynamics`]: the section the block widens by while the shown band is dynamic.
 //!
 //! Shown while the selection is non-empty. `SauceApp::view` stacks it between the display and
 //! the bars, always (hidden, it draws and captures nothing), so the tree keeps its shape. Typed
@@ -14,6 +15,7 @@
 
 pub mod buttons;
 pub mod constants;
+pub mod dynamics;
 pub mod gesture;
 pub mod icons;
 pub mod placement;
@@ -134,6 +136,9 @@ pub struct Model {
     pub menu: Option<MenuKind>,
     /// Proportional Q is on ([`EqState::gain_q`]): the link well draws engaged.
     pub gain_q: bool,
+    /// The shown band's dynamics settings: the Dynamic switch and, while it is on, the
+    /// section ([`dynamics`]).
+    pub dynamics: crate::backend::params::BandDynamics,
 }
 
 impl Model {
@@ -162,6 +167,7 @@ impl Model {
             q_locked: gesture::q_locked(eq),
             menu: None,
             gain_q: eq.gain_q,
+            dynamics: eq.snapshot.dynamics[band.index()],
         })
     }
 

@@ -87,16 +87,28 @@ pub enum PanelButton {
     Stereo,
     /// Split (extended; inert).
     Scissors,
+    /// The Dynamic switch: makes the selected bands dynamic or static (`panel::dynamics`).
+    Dynamic,
+    /// The dynamics section's Auto toggle.
+    Auto,
+    /// The detector's `Band` cell.
+    DetectorBand,
+    /// The detector's `Free` cell.
+    DetectorFree,
 }
 
 impl PanelButton {
-    /// Whether the button acts on its press rather than on its click: ⏻ only. ‹ › ✕, the shape
-    /// button and the slope text act on the release (rule 1).
+    /// Whether the button acts on its press rather than on its click: ⏻ and the dynamics
+    /// section's switches (the Dynamic switch, Auto, the detector's cells; [`on_press`]). ‹ › ✕,
+    /// the shape button and the slope text act on the release (rule 1).
     // VERIFIED for ⏻; press or
     // release for ‹ › ✕ UNVERIFIED, the release kept.
     #[must_use]
     pub fn acts_on_press(self) -> bool {
-        self == Self::Bypass
+        matches!(
+            self,
+            Self::Bypass | Self::Dynamic | Self::Auto | Self::DetectorBand | Self::DetectorFree
+        )
     }
 }
 
@@ -106,15 +118,16 @@ impl PanelButton {
 /// value's press area columns 223 … 302 × rows 9 … 32 — the text's ink − 18 … ink + 19 clamped
 /// to its button, which is the whole button for every slope text whose ink is ≥ 44 px wide, as
 /// each one drawn is (the band controls' press-area test measures
-/// them); the Gain–Q link (the gear's cell) 309, 8, 26 × 26; the steps 11, 90 / 33, 90, 18 × 22;
-/// delete 407, 8, 26 × 26. The band number, stereo and scissors take no press of their own: a
+/// them); the Gain–Q link (the gear's cell) 309, 8, 26 × 26; the Dynamic switch 341, 8, 26 × 26;
+/// the steps 11, 90 / 33, 90, 18 × 22; delete 407, 8, 26 × 26. The band number, stereo and scissors take no press of their own: a
 /// press there lands on the block, which takes it and does nothing (as their inert cells did).
 // The slope's press area stays inside the measured 81 × 24 bound (80 × 24).
-pub const BLOCK_CELLS: [(PanelButton, Cells); 7] = [
+pub const BLOCK_CELLS: [(PanelButton, Cells); 8] = [
     (PanelButton::Bypass, cells(60.0, 85.0, 8.0, 33.0)),
     (PanelButton::Shape, cells(92.0, 216.0, 8.0, 33.0)),
     (PanelButton::Slope, cells(223.0, 302.0, 9.0, 32.0)),
     (PanelButton::ProportionalQ, cells(309.0, 334.0, 8.0, 33.0)),
+    (PanelButton::Dynamic, cells(341.0, 366.0, 8.0, 33.0)),
     (PanelButton::Previous, cells(11.0, 28.0, 90.0, 111.0)),
     (PanelButton::Next, cells(33.0, 50.0, 90.0, 111.0)),
     (PanelButton::Delete, cells(407.0, 432.0, 8.0, 33.0)),
@@ -198,8 +211,22 @@ pub fn on_click(eq: &EqState, button: PanelButton) -> Vec<Action> {
     }
 }
 
+/// What a press on `button` does to `eq` when it acts on its press: the dynamics section's
+/// switches ([`super::dynamics`]); ⏻'s press is [`BypassHold::press`]; nothing for the rest.
+#[must_use]
+pub fn on_press(eq: &EqState, button: PanelButton) -> Vec<Action> {
+    use super::dynamics;
+    match button {
+        PanelButton::Dynamic => dynamics::switch(eq),
+        PanelButton::Auto => dynamics::auto(eq),
+        PanelButton::DetectorBand => dynamics::detector(eq, false),
+        PanelButton::DetectorFree => dynamics::detector(eq, true),
+        _ => Vec::new(),
+    }
+}
+
 /// The selected used bands, ascending by number.
-fn selected(eq: &EqState) -> Vec<BandId> {
+pub(crate) fn selected(eq: &EqState) -> Vec<BandId> {
     let used = eq.selection.bands().iter().copied();
     used.filter(|&b| eq.is_used(b)).collect()
 }

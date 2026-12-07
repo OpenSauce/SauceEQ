@@ -95,8 +95,16 @@ pub const WELL_BYPASS: (f32, f32) = (60.0, 8.0);
 pub const WELL_LINK: (f32, f32) = (309.0, 8.0);
 /// The delete well (407, 8).
 pub const WELL_DELETE: (f32, f32) = (407.0, 8.0);
-/// The room kept empty between the link and delete: x, y, width, height.
-pub const ROOM_KEPT: [f32; 4] = [341.0, 8.0, 60.0, 26.0];
+/// The Dynamic switch (341, 8): the left slot of the room between the link and delete.
+pub const WELL_DYNAMIC: (f32, f32) = (341.0, 8.0);
+/// The dynamics section's toggle word and the detector's two cells' words.
+pub const DYN_AUTO: &str = "Auto";
+/// See [`DYN_AUTO`].
+pub const DYN_BAND: &str = "Band";
+/// See [`DYN_AUTO`].
+pub const DYN_FREE: &str = "Free";
+/// The room still kept empty between the Dynamic switch and delete: x, y, width, height.
+pub const ROOM_KEPT: [f32; 4] = [373.0, 8.0, 26.0, 26.0];
 
 const _: () = assert!(
     WELL_SIZE == 26.0 && WELL_RADIUS == 8.0 && WELL_GLYPH_PX == 16.0,
@@ -112,8 +120,12 @@ const _: () = assert!(
     "wells at 60, 309, 407 on y 8"
 );
 const _: () = assert!(
-    ROOM_KEPT[0] == 341.0 && ROOM_KEPT[1] == 8.0 && ROOM_KEPT[2] == 60.0 && ROOM_KEPT[3] == 26.0,
-    "the room 341, 8, 60 × 26"
+    ROOM_KEPT[0] == 373.0 && ROOM_KEPT[1] == 8.0 && ROOM_KEPT[2] == 26.0 && ROOM_KEPT[3] == 26.0,
+    "the room 373, 8, 26 × 26"
+);
+const _: () = assert!(
+    WELL_DYNAMIC.0 == 341.0 && WELL_DYNAMIC.1 == 8.0,
+    "the Dynamic switch at 341, 8"
 );
 
 // ---- The wide wells of the top row -------

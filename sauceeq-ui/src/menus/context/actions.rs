@@ -143,6 +143,15 @@ fn band_item(eq: &EqState, band: BandId, command: Command) -> Vec<Action> {
             gesture(eq, &bands(eq, band), |p| BandParams { enabled, ..p })
         }
         Command::InvertGain => gesture(eq, &bands(eq, band), inverted),
+        // The Dynamic switch's act for the menu's band and the selection with it; nothing where
+        // the switch is dimmed, a shape without gain or the band bypassed (the row is dimmed).
+        Command::Dynamic
+            if eq.snapshot.band(band).params.shape.has_gain()
+                && eq.snapshot.band(band).params.enabled =>
+        {
+            let on = !eq.snapshot.dynamics[band.index()].on;
+            panel::dynamics::set_on(eq, &bands(eq, band), on)
+        }
         Command::Shape(shape) => item(Item::Shape(shape)),
         Command::Slope(slope) => item(Item::Slope(slope)),
         // INFERRED: the panel's ✕: the selection deleted and the band

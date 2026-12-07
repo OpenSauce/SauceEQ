@@ -919,6 +919,16 @@ pub const BAR_CHIP_ON: Color = INK;
 pub const BAR_CHIP_ON_TEXT: Color = PLOT;
 /// A well (`--c-well`).
 pub const WELL: Color = PLOT;
+/// A chosen cell, the Dynamic switch or Auto on and dimmed: its word or glyph on the faded
+/// engaged fill, dark (`--bc-dyn-dim-on` = `--c-chip-on-text`; light `--c-ink`, the light
+/// palette's `bc_dyn_dim_on`).
+pub const BC_DYN_DIM_ON: Color = BAR_CHIP_ON_TEXT;
+/// The dynamic band's span over the plot, dark (`--op-dyn-span` 0.16; light 0.14, the light
+/// palette's `dyn_span_op`).
+pub const DYN_SPAN_OP: f32 = 0.16;
+/// The Free detector's region over the plot, dark (`--op-dyn-det` 0.08; light 0.06, the light
+/// palette's `dyn_det_op`).
+pub const DYN_DET_OP: f32 = 0.08;
 
 /// Status line on top of the global bypass button (`#E5484D`, `status_bypass`).
 pub const STATUS_BYPASS: Color = rgb(0xE5, 0x48, 0x4D);
@@ -1116,6 +1126,10 @@ pub struct Palette {
     pub brand_press: Color,
     // The lists' wells (`--c-well`).
     pub well: Color,
+    // The dynamic band's one role with a value per mode, and its two opacities.
+    pub bc_dyn_dim_on: Color,
+    pub dyn_span_op: f32,
+    pub dyn_det_op: f32,
     // The opacities with a value per mode.
     pub band_curve_alpha: f32,
     pub node_stem_alpha: f32,
@@ -1225,6 +1239,35 @@ impl Palette {
         }
     }
 
+    /// The dynamic band's roles (`--dyn-*`) for the band whose line tone is `line` and pop tone
+    /// `pop` (`--b-line`, `--b-pop`; several bands: [`Self::ink_2`], [`Self::band_multi_pop`]);
+    /// `--b-on` is the plot ground for every band and for several. Each role borrows a value
+    /// (the `= --x` form), one rule for all 24 bands.
+    #[must_use]
+    pub const fn dyn_roles(&self, line: Color, pop: Color) -> DynRoles {
+        DynRoles {
+            span: pop,
+            range_line: line,
+            static_line: line,
+            handle: line,
+            bead: line,
+            det: pop,
+            det_line: line,
+            tab: line,
+            tab_glyph: self.display_bg_mid,
+            bar_over: line,
+            bar_move: line,
+            handle_edge: self.display_bg_mid,
+            bead_edge: self.display_bg_mid,
+            handle_ring: self.ink,
+            tick: self.ink,
+            bar_track: self.knob_track,
+            bar_level: self.ink_3,
+            rule: self.menu_border,
+            dim_on: self.bc_dyn_dim_on,
+        }
+    }
+
     /// The pop tone of the band at 0-based `index` (`--band-n-pop`):
     /// `band_pops[index % 8]`, bands 9 – 24 repeating 1 – 8.
     #[must_use]
@@ -1263,6 +1306,49 @@ pub struct NumberBlock {
     pub step: Color,
     /// The steps' chevrons (`--bc-id-glyph`).
     pub glyph: Color,
+}
+
+/// The dynamic band's colour roles for one band or several ([`Palette::dyn_roles`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynRoles {
+    /// The span (`--dyn-span`, at the palette's `dyn_span_op`).
+    pub span: Color,
+    /// The span's far edge, dashed (`--dyn-range-line`).
+    pub range_line: Color,
+    /// The static reference under a moving curve (`--dyn-static-line`).
+    pub static_line: Color,
+    /// The range handle's pill (`--dyn-handle`).
+    pub handle: Color,
+    /// The bead's stroke at rest, its fill while moving (`--dyn-bead`).
+    pub bead: Color,
+    /// The Free region (`--dyn-det`, at the palette's `dyn_det_op`).
+    pub det: Color,
+    /// The region's corner lines, dashed (`--dyn-det-line`).
+    pub det_line: Color,
+    /// A corner tab (`--dyn-tab`).
+    pub tab: Color,
+    /// The bracket on a tab (`--dyn-tab-glyph`).
+    pub tab_glyph: Color,
+    /// The level bar past the threshold (`--dyn-bar-over`).
+    pub bar_over: Color,
+    /// The move bar's fill (`--dyn-bar-move`).
+    pub bar_move: Color,
+    /// The handle's knock-out edge and its notch (`--dyn-handle-edge`).
+    pub handle_edge: Color,
+    /// The moving bead's knock-out edge (`--dyn-bead-edge`).
+    pub bead_edge: Color,
+    /// The handle's ring pointed at, and its fill dragged (`--dyn-handle-ring`).
+    pub handle_ring: Color,
+    /// The threshold tick on the level bar (`--dyn-tick`).
+    pub tick: Color,
+    /// The two bars' track (`--dyn-bar-track`).
+    pub bar_track: Color,
+    /// The level bar up to the threshold (`--dyn-bar-level`).
+    pub bar_level: Color,
+    /// The rule parting the section from the 441 part (`--dyn-rule`).
+    pub rule: Color,
+    /// A chosen cell, the switch or Auto on and dimmed: its word or glyph (`--bc-dyn-dim-on`).
+    pub dim_on: Color,
 }
 
 /// The dark mode's palette: every field the theme constant of its name, a derived role the
@@ -1369,6 +1455,9 @@ pub const DARK: Palette = Palette {
     brand_hover: BRAND_HOVER,
     brand_press: BRAND_PRESS,
     well: WELL,
+    bc_dyn_dim_on: BC_DYN_DIM_ON,
+    dyn_span_op: DYN_SPAN_OP,
+    dyn_det_op: DYN_DET_OP,
     band_curve_alpha: BAND_CURVE_ALPHA,
     node_stem_alpha: NODE_STEM_ALPHA,
     fill_selected: FILL_SELECTED,
@@ -1566,6 +1655,10 @@ pub const LIGHT: Palette = Palette {
     brand_press: L_BRAND_PRESS,
     // The light column: `--c-well`.
     well: L_PLOT,
+    // The light column: `--bc-dyn-dim-on`, `--op-dyn-span`, `--op-dyn-det`.
+    bc_dyn_dim_on: L_INK,
+    dyn_span_op: 0.14,
+    dyn_det_op: 0.06,
     // The light column: `--c-caret`, `--c-text-select`.
     entry_caret: rgb(0xE0, 0x10, 0x7A),
     entry_selection: with_alpha(rgb(0xE0, 0x10, 0x7A), 0.22),

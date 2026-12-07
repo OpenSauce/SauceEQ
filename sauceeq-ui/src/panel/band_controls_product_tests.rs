@@ -2394,7 +2394,7 @@ mod c4 {
             }
         }
 
-        /// The room 341, 8, 60 × 26 between the link and ✕ draws nothing —
+        /// The room 373, 8, 26 × 26 between the Dynamic switch and ✕ draws nothing —
         /// every pixel is the block's face (± 1), at rest, the band bypassed, the pointer on the
         /// link, and with several bands.
         #[test]
@@ -2422,7 +2422,7 @@ mod c4 {
                     let (img, o) = (shot(s, mode), origin(s));
                     let want = face(mode, *pop, *a);
                     for y in 8..34 {
-                        for x in 341..401 {
+                        for x in 373..399 {
                             let p = (o.x + x as f32, o.y + y as f32);
                             let at = format!("{mode:?} {what}: block ({x}, {y})");
                             assert_near(px(&img, p), want, 1.0, &at);
@@ -4655,7 +4655,7 @@ mod c7 {
     }
 
     /// The block has no solo control.
-    /// The product's cells are the seven of the cell table — none a solo — and through the panel
+    /// The product's cells are the eight of the cell table — none a solo — and through the panel
     /// layer's press path a click (press and release) at every third pixel centre of the block
     /// (1 kHz Bell, 1187 × 712) publishes only the panel's own messages (a knob's, a button's
     /// click or press or cancel), never one that reaches solo (the hover box's `SoloPress`, the
@@ -4668,11 +4668,12 @@ mod c7 {
             PanelButton::Shape,
             PanelButton::Slope,
             PanelButton::ProportionalQ,
+            PanelButton::Dynamic,
             PanelButton::Previous,
             PanelButton::Next,
             PanelButton::Delete,
         ];
-        assert_eq!(cells, want, "the seven cells");
+        assert_eq!(cells, want, "the eight cells");
         let mut eq = EqState::default();
         eq.snapshot.bands[0].used = true;
         eq.snapshot.bands[0].params = bell(1000.0, true);
