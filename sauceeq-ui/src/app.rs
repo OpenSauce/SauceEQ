@@ -1406,6 +1406,9 @@ pub struct SauceApp {
     dyn_live: [Option<crate::backend::DynamicsLive>; sauceeq_dsp::band::MAX_BANDS],
     /// The band controls' live numbers: [`Self::dyn_live`] taken on a 100 ms clock.
     dyn_numbers: crate::panel::dynamics::live::NumberClock,
+    /// Whether the host gives SauceEQ a sidechain input (`ParamBackend::sidechain_present`), read
+    /// again on every frame tick beside [`Self::dyn_live`]: the band controls' notice.
+    sidechain_present: bool,
     /// When the shown band's block last widened or narrowed: `Some(None)` until the next frame
     /// tick, then that tick's instant, cleared on the first tick
     /// [`panel::dynamics::SETTLE_MS`] later. While set, the panel takes a press on its block and
@@ -1601,6 +1604,7 @@ impl SauceApp {
             meter_active: false,
             dyn_live: [None; sauceeq_dsp::band::MAX_BANDS],
             dyn_numbers: crate::panel::dynamics::live::NumberClock::default(),
+            sidechain_present: backend.sidechain_present(),
             block_moved: None,
             meter_tick: None,
             metering_seen,
@@ -2086,6 +2090,12 @@ impl SauceApp {
         self.dyn_numbers.shown(band)
     }
 
+    /// Whether the host gave a sidechain input as last read on a frame tick.
+    #[must_use]
+    pub fn sidechain_present(&self) -> bool {
+        self.sidechain_present
+    }
+
     /// Handles a message, clearing only the layers the change touches. Parameter changes made
     /// through the UI record one undo state per gesture (`UndoGate`; wheel notches up to 525 ms
     /// apart on one target share one); `HostChanged` never does. Afterwards the meter
@@ -2147,6 +2157,7 @@ impl SauceApp {
                     *live = band.and_then(|b| self.backend.dynamics_live(b));
                 }
                 self.dyn_numbers.frame(now, &self.dyn_live);
+                self.sidechain_present = self.backend.sidechain_present();
                 self.poll_saves();
                 // An arrow's release no repeat followed within the pair window ends its hold.
                 if self.arrows.due(now) {
@@ -3581,6 +3592,7 @@ impl SauceApp {
         let live = shown.map(|m| crate::panel::dynamics::live::Live {
             bars: self.dyn_live(m.band),
             numbers: self.dyn_numbers(m.band),
+            no_sidechain: !self.sidechain_present,
         });
         let panel = panel::Panel::new(shown, regions)
             .faded(self.panel_fade())

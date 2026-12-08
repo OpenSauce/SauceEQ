@@ -168,6 +168,8 @@ impl Panel {
                         | PanelButton::Auto
                         | PanelButton::DetectorBand
                         | PanelButton::DetectorFree
+                        | PanelButton::SourceInput
+                        | PanelButton::SourceSidechain
                 )
         };
         (self.regions.panel_body == PanelBody::Block)
@@ -380,6 +382,8 @@ pub fn button_lit(
                 | B::Auto
                 | B::DetectorBand
                 | B::DetectorFree
+                | B::SourceInput
+                | B::SourceSidechain
         )
     };
     let b = on.filter(wells)?;
@@ -1268,7 +1272,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
             });
             renderer.with_translation(shift, |r| r.draw_geometry(drawn));
             let drawn = state.line_cache.draw(renderer, frame, |f| {
-                dynamics::live::draw_line(f, o, &m, self.live.numbers);
+                dynamics::live::draw_line(f, o, &m, self.live);
             });
             renderer.with_translation(shift, |r| r.draw_geometry(drawn));
         }
@@ -1534,9 +1538,10 @@ fn draw_switch(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
 
 /// The dynamics section of the block whose top-left pixel is `o` (its 352 px right of the 4c
 /// part): the rule at x 441 on rows 16 … 110 in `--dyn-rule`, 1 px, snapped; the Auto toggle
-/// (`Auto` centred, engaged while on); the detector's segmented well (`Band` 52 · `Free` 48, the
-/// chosen cell a `--c-chip-on` block inset 2, r 6, its word `--c-chip-on-text`, the other
-/// `--bc-text`; pointed at, the tint over the whole well). Inactive ([`dynamics::inactive`]),
+/// (`Auto` centred, engaged while on); the source's segmented well (`Input` 46 · `Sidechain` 74)
+/// and the detector's (`Band` 52 · `Free` 48), each the chosen cell a `--c-chip-on` block inset
+/// 2, r 6, its word `--c-chip-on-text`, the other `--bc-text`; pointed at, the tint over the
+/// whole well ([`draw_segmented`]). Inactive ([`dynamics::inactive`]),
 /// every well dims (the block's dimmed rule) and a chosen cell's chip fades, its word `--bc-dyn-dim-on`.
 fn draw_section(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
     let palette = theme::palette();
@@ -1568,15 +1573,40 @@ fn draw_section(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
     let (at, size) = well(frame, dynamics::Part::Auto, look);
     let centre = Point::new(at.x + size.width / 2.0, at.y + size.height / 2.0);
     well_text(frame, k::DYN_AUTO, centre, Alignment::Center, look.glyph);
-    // The detector.
-    let cells = [PanelButton::DetectorBand, PanelButton::DetectorFree];
-    let look = dyn_look(dyn_state(&cells, false, dimmed, lit), palette.ink, m);
+    // The source and the detector.
+    let source = [PanelButton::SourceInput, PanelButton::SourceSidechain];
+    let look = dyn_look(dyn_state(&source, false, dimmed, lit), palette.ink, m);
+    let (at, size) = well(frame, dynamics::Part::Source, look);
+    let [input, sidechain] = dynamics::SOURCE_WORDS;
+    let (input_w, sidechain_w) = dynamics::SOURCE_CELLS;
+    let words = [(input, input_w), (sidechain, sidechain_w)];
+    let chosen = usize::from(m.dynamics.sidechain);
+    draw_segmented(frame, (at, size), words, chosen, (dimmed, roles.dim_on));
+    let detector = [PanelButton::DetectorBand, PanelButton::DetectorFree];
+    let look = dyn_look(dyn_state(&detector, false, dimmed, lit), palette.ink, m);
     let (at, size) = well(frame, dynamics::Part::Detector, look);
     let (band_w, free_w) = dynamics::DETECTOR_CELLS;
-    let words = [(k::DYN_BAND, 0.0, band_w), (k::DYN_FREE, band_w, free_w)];
+    let words = [(k::DYN_BAND, band_w), (k::DYN_FREE, free_w)];
+    let chosen = usize::from(m.dynamics.free);
+    draw_segmented(frame, (at, size), words, chosen, (dimmed, roles.dim_on));
+}
+
+/// A segmented well's cells inside its drawn well `(at, size)`: `words` with their cells'
+/// widths left to right; the `chosen` one a `--c-chip-on` chip inset 2, r 6, its word
+/// `--c-chip-on-text`, the other `--bc-text`. Dimmed (`dim.0`), the chip at `--op-dim`, its word
+/// `dim.1` (`--bc-dyn-dim-on`), the other `--bc-ink-dim`.
+fn draw_segmented(
+    frame: &mut Frame,
+    (at, size): (Point, Size),
+    words: [(&str, f32); 2],
+    chosen: usize,
+    (dimmed, dim_on): (bool, Color),
+) {
+    let palette = theme::palette();
     let inset = crate::chrome::constants::DYN_SEG_INSET;
-    for (i, (word, dx, cw)) in words.into_iter().enumerate() {
-        let chosen = (i == 1) == m.dynamics.free;
+    let mut dx = 0.0;
+    for (i, (word, cw)) in words.into_iter().enumerate() {
+        let chosen = i == chosen;
         if chosen {
             let chip_at = Point::new(at.x + dx + inset, at.y + inset);
             let chip_size = Size::new(cw - 2.0 * inset, size.height - 2.0 * inset);
@@ -1594,12 +1624,13 @@ fn draw_section(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
         }
         let ink = match (chosen, dimmed) {
             (true, false) => palette.bar_chip_on_text,
-            (true, true) => roles.dim_on,
+            (true, true) => dim_on,
             (false, false) => palette.ink,
             (false, true) => palette.panel_ink_dim,
         };
         let centre = Point::new(at.x + dx + cw / 2.0, at.y + size.height / 2.0);
         well_text(frame, word, centre, Alignment::Center, ink);
+        dx += cw;
     }
 }
 

@@ -1103,7 +1103,7 @@ impl Band {
         let p = self.dynamics.effective_at(now, m);
         let sections = designed.and_then(|(at, s)| (at == m).then_some(s));
         if self.follow(&p, sections, fs, fade_len, ramp) {
-            self.dynamics.designed_to(m);
+            self.dynamics.designed_to(m, now);
             if bounded {
                 let tau_to = pole_tau(self.active.sections.as_slice());
                 self.trend.landed(now, (base, tau_from), (m, tau_to), dt);
@@ -1134,17 +1134,22 @@ impl Band {
         let (sections, structure, designed) = match (topology, self.target) {
             (Topology::On(..), Some(p)) => {
                 let m = self.dynamics.designed;
-                let p = self.dynamics.effective_at(&p, m);
+                let e = self.dynamics.effective_at(&p, m);
                 (
-                    filter::design_cached(&p, DESIGN, fs, &mut self.cache)
+                    filter::design_cached(&e, DESIGN, fs, &mut self.cache)
                         .unwrap_or(Sections::EMPTY),
-                    structure(&p),
-                    m,
+                    structure(&e),
+                    (m, p),
                 )
             }
-            _ => (Sections::EMPTY, Path::OFF.structure, 0.0),
+            // A move of 0.0 is heard as 0.0 on any params.
+            _ => (
+                Sections::EMPTY,
+                Path::OFF.structure,
+                (0.0, BandParams::default()),
+            ),
         };
-        self.dynamics.designed_to(designed);
+        self.dynamics.designed_to(designed.0, &designed.1);
         self.begin_fade(topology, structure, sections, fade_len);
         self.glide = self.target;
         if let Some(p) = self.glide {
@@ -1395,16 +1400,19 @@ impl Band {
         self.fade_left = self.fade_left.saturating_sub(range.len());
     }
 
-    /// Block end: denormals flushed; non-finite sections or detector state zero the sections
-    /// and clear the dynamics (the next tick designs the band back to its static gain).
+    /// Block end: denormals flushed; non-finite sections zero the sections and clear the
+    /// dynamics (the next tick steps the band back to its static gain); a non-finite detector
+    /// alone clears the dynamics only (the band releases through its ramps).
     fn flush(&mut self) {
         let fading = self.fade_left > 0;
         let detector = self.dynamics.flush();
-        if !(self.active.flush() & (!fading || self.old.flush()) & detector) {
+        if !(self.active.flush() & (!fading || self.old.flush())) {
             self.active.state = Path::OFF.state;
             self.old.state = Path::OFF.state;
             self.active.hist_valid = false;
-            self.dynamics.guard();
+            self.dynamics.guard(true);
+        } else if !detector {
+            self.dynamics.guard(false);
         }
     }
 }

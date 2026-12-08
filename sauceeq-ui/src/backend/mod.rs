@@ -81,6 +81,13 @@ pub trait ParamBackend: Send + Sync + 'static {
         let _ = band;
         None
     }
+    /// Whether the plug-in's active audio layout has a sidechain input (the host offered one at
+    /// activation); `false` before any activation. A host that routes nothing into an offered
+    /// sidechain still reads `true` (it plays silence). UI thread; no host parameter. Default:
+    /// `false` (a backend without audio).
+    fn sidechain_present(&self) -> bool {
+        false
+    }
     /// The window's size (UI units), scaling and system scale now (`crate::window`):
     /// the instance's model, which every resize, reopen and choice goes
     /// through.

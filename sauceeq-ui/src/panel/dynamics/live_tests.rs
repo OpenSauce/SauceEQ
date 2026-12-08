@@ -160,6 +160,7 @@ fn the_live_line_is_laid_out_on_its_clock_only() {
         let shown = Live {
             bars: app.dyn_live(id(2)),
             numbers: app.dyn_numbers(id(2)),
+            no_sidechain: !app.sidechain_present(),
         };
         let m = Model::of(app.state()).expect("a panel");
         let (b, l) = faces.changed(&m, shown, tones);
@@ -172,6 +173,125 @@ fn the_live_line_is_laid_out_on_its_clock_only() {
     }
     assert_eq!(bars.len(), 21, "the bars every frame: {bars:?}");
     assert_eq!(lines, [0, 112, 208, 304]);
+}
+
+/// The live line's texts as the app would draw them for the shown band (`None`: no line).
+fn line_texts(app: &SauceApp) -> Option<Vec<String>> {
+    let m = Model::of(app.state()).expect("a panel");
+    let numbers = app.dyn_numbers(m.band);
+    line(&m, numbers, !app.sidechain_present()).map(|l| l.texts())
+}
+
+/// The notice's texts.
+const NOTICE_TEXTS: [&str; 2] = ["No sidechain from the host", "\u{b7} the band stays static"];
+
+fn sidechain() -> BandDynamics {
+    BandDynamics {
+        sidechain: true,
+        ..manual()
+    }
+}
+
+/// The shown band on Sidechain and the host giving no sidechain input: the live line is the
+/// notice's two texts, no `Level`; with a sidechain present and nothing reported it is the line
+/// as ever, `Level -INF dBFS`, no notice.
+#[test]
+fn row_c11_no_sidechain_shows_the_notice() {
+    assert_eq!(NOTICE, NOTICE_TEXTS);
+    let (mut app, mock) = app(Shape::Bell, sidechain());
+    mock.set_sidechain_present(false);
+    app.update(Message::Tick(Instant::now()));
+    let texts = line_texts(&app).expect("a line");
+    assert_eq!(texts, NOTICE_TEXTS);
+    assert!(!texts.iter().any(|t| t == "Level"));
+    mock.set_sidechain_present(true);
+    app.update(Message::Tick(Instant::now()));
+    let texts = line_texts(&app).expect("a line");
+    assert_eq!(texts[..2], ["Level", "-INF dBFS"]);
+    assert!(!texts.iter().any(|t| NOTICE_TEXTS.contains(&t.as_str())));
+}
+
+/// On Input the host's missing sidechain changes nothing: the line as today.
+#[test]
+fn row_c11_input_shows_the_line_without_a_sidechain() {
+    let (mut app, mock) = app(Shape::Bell, manual());
+    mock.set_sidechain_present(false);
+    mock.set_dynamics_live(id(2), Some(live(-4.0, -22.0, -30.0)));
+    app.update(Message::Tick(Instant::now()));
+    let want = [
+        "Level",
+        "-22.0 dBFS",
+        "Threshold",
+        "-30.0 dBFS",
+        "Move",
+        "-4.00 dB",
+    ];
+    assert_eq!(line_texts(&app).expect("a line"), want);
+}
+
+/// Several bands selected, present false: the notice is the shown band's — the shown band on
+/// Sidechain (another on Input) shows it, the shown band on Input (another on Sidechain) does not.
+#[test]
+fn row_c11_several_bands_show_the_shown_bands_notice() {
+    for shown_sidechain in [true, false] {
+        let (mut app, mock) = app(
+            Shape::Bell,
+            BandDynamics {
+                sidechain: shown_sidechain,
+                ..manual()
+            },
+        );
+        let state = app.state_mut();
+        state.snapshot.bands[4] = state.snapshot.bands[2];
+        state.snapshot.bands[4].params.freq_hz = 3000.0;
+        state.snapshot.dynamics[4] = BandDynamics {
+            sidechain: !shown_sidechain,
+            ..manual()
+        };
+        state.toggle_select(id(4));
+        mock.set_sidechain_present(false);
+        app.update(Message::Tick(Instant::now()));
+        let m = Model::of(app.state()).expect("a panel");
+        assert!(m.multi && m.band == id(2), "band 3 shown of two");
+        let texts = line_texts(&app).expect("a line");
+        assert_eq!(texts == NOTICE_TEXTS, shown_sidechain, "{texts:?}");
+    }
+}
+
+/// On a shape without gain (and bypassed) there is no live line and so no notice.
+#[test]
+fn row_c11_no_notice_while_inactive() {
+    let (mut gainless, mock) = app(Shape::LowCut, sidechain());
+    mock.set_sidechain_present(false);
+    gainless.update(Message::Tick(Instant::now()));
+    assert_eq!(line_texts(&gainless), None);
+    let (mut bypassed, mock) = app(Shape::Bell, sidechain());
+    bypassed.state_mut().snapshot.bands[2].params.enabled = false;
+    mock.set_sidechain_present(false);
+    bypassed.update(Message::Tick(Instant::now()));
+    assert_eq!(line_texts(&bypassed), None);
+}
+
+/// The app reads the host's sidechain on each frame tick (not between), and the live line's
+/// cache redraws when it changes.
+#[test]
+fn row_c11_the_flag_is_read_on_the_frame_tick() {
+    let (mut app, mock) = app(Shape::Bell, sidechain());
+    assert!(app.sidechain_present());
+    mock.set_sidechain_present(false);
+    assert!(app.sidechain_present(), "read on the tick, not before");
+    let faces = Faces::default();
+    let tones = (iced::Color::WHITE, iced::Color::BLACK);
+    let m = Model::of(app.state()).expect("a panel");
+    let shown = |app: &SauceApp| Live {
+        no_sidechain: !app.sidechain_present(),
+        ..Live::default()
+    };
+    assert_eq!(faces.changed(&m, shown(&app), tones), (true, true));
+    app.update(Message::Tick(Instant::now()));
+    assert!(!app.sidechain_present());
+    assert_eq!(faces.changed(&m, shown(&app), tones), (false, true));
+    assert_eq!(faces.changed(&m, shown(&app), tones), (false, false));
 }
 
 /// The clock alone: on the beat while frames run, from the frame after a pause.
@@ -249,8 +369,8 @@ fn hint_at(app: &SauceApp, p: Point) -> Option<Hint> {
     app.hint_target(on_block(app, p), SIZE).map(|t| t.hint)
 }
 
-/// The section's hints: the switch, Range, Auto, Threshold, Attack, Release and the detector
-/// each its own, the corners theirs (their crossed words while low ≥ high); none
+/// The section's hints: the switch, Range, Auto, Threshold, Attack, Release, the detector and
+/// the source each its own, the corners theirs (their crossed words while low ≥ high); none
 /// on a dimmed control, none on the live line or the rule (a point of the block: nothing under
 /// it either).
 #[test]
@@ -275,7 +395,9 @@ fn the_section_hints() {
         (centre(Part::Order), None),
         (Point::new(500.0, 109.0), None),
         (Point::new(441.0, 60.0), None),
-        (Point::new(780.0, 60.0), None),
+        (Point::new(680.0, 52.0), Some(Hint::W193)),
+        (Point::new(780.0, 60.0), Some(Hint::W193)),
+        (Point::new(785.0, 52.0), None),
     ];
     for (p, want) in expect {
         assert_eq!(hint_at(&app, p), want, "{p:?}");
@@ -445,5 +567,184 @@ fn t90_text_one_decimal_below_10_ms() {
     ];
     for (ms, want) in cases {
         assert_eq!(t90_text(ms), want, "{ms}");
+    }
+}
+
+/// The no-sidechain notice as drawn, by its ink columns (the `key` glyph 14 px, 6 px,
+/// the words, 6 px, the tail, in the live line's place from 449 on rows 100 … 118), both modes.
+#[cfg(feature = "render")]
+mod notice_pixels {
+    use iced::{Color, Point};
+
+    use crate::panel::{Model, widget};
+    use crate::scenes::Scene;
+    use crate::scenes::panel_dyn::scene;
+    use crate::scenes::render::{Backend, Rendered, render_in};
+    use crate::theme::{self, Mode};
+
+    type Rgb = [i32; 3];
+
+    /// A pixel is ink when one channel stands more than this off the block's ground.
+    const INK_STEP: i32 = 24;
+
+    fn rgb(c: Color) -> Rgb {
+        [c.r, c.g, c.b].map(|v| (v * 255.0).round() as i32)
+    }
+
+    /// The notice of a scene rendered in one mode, read column by column.
+    struct Notice {
+        img: Rendered,
+        /// The block's origin, image px.
+        o: Point,
+        scale: f32,
+        ground: Rgb,
+        words: Rgb,
+    }
+
+    impl Notice {
+        fn of(s: &Scene, mode: Mode) -> Self {
+            theme::load_fonts();
+            let img = render_in(s, Backend::TinySkia, mode).expect("render");
+            let m = theme::in_mode(mode, || Model::of(s.app().state())).expect("a panel");
+            let o = widget::origin(&m, s.size, s.regions).expect("fits");
+            let scale = s.scale;
+            let words = rgb(theme::in_mode(mode, theme::palette).panel_text);
+            let mut n = Notice {
+                img,
+                o: Point::new(o.x * scale, o.y * scale),
+                scale,
+                ground: [0; 3],
+                words,
+            };
+            n.ground = n.px(n.col(446.0), n.row(109.0));
+            n
+        }
+
+        /// The image column of block-local `x`.
+        fn col(&self, x: f32) -> u32 {
+            (self.o.x + x * self.scale).floor() as u32
+        }
+
+        /// The image row of block-local `y`.
+        fn row(&self, y: f32) -> u32 {
+            (self.o.y + y * self.scale).floor() as u32
+        }
+
+        /// Block-local `x` of image column `c`'s left edge, in the block's px (image px from the
+        /// block's left edge over the scale).
+        fn local(&self, c: u32) -> f32 {
+            (c as f32 - self.o.x) / self.scale
+        }
+
+        fn px(&self, c: u32, r: u32) -> Rgb {
+            let i = ((r * self.img.width + c) * 4) as usize;
+            [0, 1, 2].map(|k| i32::from(self.img.rgba[i + k]))
+        }
+
+        /// The live line's rows of image column `c`.
+        fn column(&self, c: u32) -> impl Iterator<Item = Rgb> + '_ {
+            (self.row(100.0)..self.row(118.0)).map(move |r| self.px(c, r))
+        }
+
+        /// Whether column `c` holds ink.
+        fn ink(&self, c: u32) -> bool {
+            let g = self.ground;
+            self.column(c)
+                .any(|p| (0..3).any(|k| (p[k] - g[k]).abs() > INK_STEP))
+        }
+
+        /// Whether column `c` holds a pixel in the words' colour (`--bc-text`, within 6).
+        fn full(&self, c: u32) -> bool {
+            let w = self.words;
+            self.column(c)
+                .any(|p| (0..3).all(|k| (p[k] - w[k]).abs() <= 6))
+        }
+
+        /// Block-local: the words' first ink column after the glyph's box (449 + 14),
+        /// the tail's first ink column (past the gap after the last column in the words' colour)
+        /// and the line's last ink column, up to 786 (the block's rounded corner reaches 789 on
+        /// rows 116 … 117 and its edge is 792).
+        fn columns(&self) -> (Option<f32>, Option<f32>, Option<f32>) {
+            let span = self.col(449.0 + 14.0)..self.col(787.0);
+            let first = span.clone().find(|&c| self.ink(c));
+            let last_full = span.clone().rev().find(|&c| self.full(c));
+            let gap = last_full.and_then(|f| (f + 1..span.end).find(|&c| !self.ink(c)));
+            let tail = gap.and_then(|g| (g..span.end).find(|&c| self.ink(c)));
+            let last = span.rev().find(|&c| self.ink(c));
+            let local = |c: Option<u32>| c.map(|c| self.local(c));
+            (local(first), local(tail), local(last))
+        }
+    }
+
+    fn within(got: Option<f32>, want: f32, tol: f32) -> bool {
+        got.is_some_and(|g| (g - want).abs() <= tol)
+    }
+
+    /// At 1312 × 668 (`panel-dyn-no-sidechain`, `panel-dyn-several-no-sidechain`) the words' first
+    /// ink column is block-local 469 ± 1 (449 + the glyph's 14 + 6) and the tail's 624 ± 1 (the
+    /// words' last ink 617, a space and 6 px). Both modes.
+    #[test]
+    fn row_c11_the_notice_gaps_as_drawn() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for id in ["panel-dyn-no-sidechain", "panel-dyn-several-no-sidechain"] {
+                let n = Notice::of(&scene(id), mode);
+                let (words, tail, last) = n.columns();
+                let at = format!("{mode:?} {id}: words {words:?} tail {tail:?} last {last:?}");
+                assert!(within(words, 469.0, 1.0), "{at}");
+                assert!(within(tail, 624.0, 1.0), "{at}");
+            }
+        }
+    }
+
+    /// The notice in the smallest window (`panel-dyn-no-sidechain-920x384`) and at 150 %
+    /// (`panel-dyn-no-sidechain-150`, read in the block's px: image px over 1.5, the words'
+    /// 469 at image px 469 × 1.5 = 703.5 from the block's edge): the words from 469 ± 1, the tail
+    /// from 624 ± 1, its last ink at or before 785 (inside the block). Both modes.
+    #[test]
+    fn row_c11_the_notice_at_other_sizes() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let n = Notice::of(&scene("panel-dyn-no-sidechain-920x384"), mode);
+            let (words, tail, last) = n.columns();
+            let at = format!("{mode:?} 920: words {words:?} tail {tail:?} last {last:?}");
+            assert!(within(words, 469.0, 1.0), "{at}");
+            assert!(within(tail, 624.0, 1.0), "{at}");
+            assert!(last.is_some_and(|l| l <= 785.0), "{at}");
+            let n = Notice::of(&scene("panel-dyn-no-sidechain-150"), mode);
+            let (words, tail, last) = n.columns();
+            let at = format!("{mode:?} 150: words {words:?} tail {tail:?} last {last:?}");
+            assert!(within(words, 469.0, 1.0), "{at}");
+            assert!(within(tail, 624.0, 1.0), "{at}");
+            assert!(last.is_some_and(|l| l <= 785.0), "{at}");
+        }
+    }
+
+    /// The live line has no shape branch: on a High Shelf, a Tilt Shelf and an Even Tilt band
+    /// (`panel-dyn-no-sidechain` with band 2 as in `panel-dyn-high-shelf`, `-tilt-shelf`,
+    /// `-even-tilt`) the notice's rows 100 … 118, x 449 … 786, are the Bell's pixel for pixel.
+    /// Both modes.
+    #[test]
+    fn row_c11_the_notice_on_every_gain_shape() {
+        let line = |n: &Notice| -> Vec<Rgb> {
+            let rows = n.row(100.0)..n.row(118.0);
+            rows.flat_map(|r| (n.col(449.0)..n.col(787.0)).map(move |c| (c, r)))
+                .map(|(c, r)| n.px(c, r))
+                .collect()
+        };
+        for mode in [Mode::Dark, Mode::Light] {
+            let bell = Notice::of(&scene("panel-dyn-no-sidechain"), mode);
+            let want = line(&bell);
+            for other in [
+                "panel-dyn-high-shelf",
+                "panel-dyn-tilt-shelf",
+                "panel-dyn-even-tilt",
+            ] {
+                let mut s = scene("panel-dyn-no-sidechain");
+                let slot = scene(other).state.snapshot.bands[1];
+                s.state.snapshot.bands[1] = slot;
+                let n = Notice::of(&s, mode);
+                assert!(n.ink(n.col(470.0)), "{mode:?} {other}: the notice drawn");
+                assert!(line(&n) == want, "{mode:?} {other}: the Bell's pixels");
+            }
+        }
     }
 }

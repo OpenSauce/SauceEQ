@@ -25,7 +25,7 @@
 //! fence and one relaxed store (the notify). Nothing runs per sample.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use nice_plug_iced::iced::PollSubNotifier;
 use sauceeq_dsp::band::MAX_BANDS;
@@ -51,19 +51,31 @@ pub struct DynamicsSlots {
     bands: [[AtomicU64; 3]; MAX_BANDS],
     /// Publications so far (wraps).
     sequence: AtomicU64,
+    /// Whether the active audio layout has a sidechain input ([`DynamicsTap::set_sidechain`]).
+    sidechain: AtomicBool,
 }
 
 impl Default for DynamicsSlots {
-    /// Every band `None`.
+    /// Every band `None`, no sidechain (nothing activated yet).
     fn default() -> Self {
         Self {
             bands: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(NONE))),
             sequence: AtomicU64::new(0),
+            sidechain: AtomicBool::new(false),
         }
     }
 }
 
 impl DynamicsSlots {
+    /// Whether the layout of the last `activate` has a sidechain input; `false` before the first.
+    /// The layout's port, not a signal: a VST3 host that passes fewer buses than the layout
+    /// (the wrapper then zero-fills the sidechain) cannot be told from a silent sidechain here.
+    /// UI thread; relaxed (a lone flag, no data hangs on it).
+    #[must_use]
+    pub fn sidechain(&self) -> bool {
+        self.sidechain.load(Ordering::Relaxed)
+    }
+
     /// Band `band`'s (0-based) values as the last published block left them, `None` for a band
     /// the engine reported none for (or `band` ≥ [`MAX_BANDS`]). UI thread, each frame.
     #[must_use]
@@ -138,6 +150,15 @@ impl DynamicsTap {
     #[must_use]
     pub fn shared(&self) -> Arc<DynamicsSlots> {
         Arc::clone(&self.shared)
+    }
+
+    /// Records whether the layout being activated has a sidechain input ([`DynamicsSlots::sidechain`])
+    /// and, when that changes, wakes an open editor so it redraws the notice. Main thread, in
+    /// `activate`; one relaxed swap and at most one `notify()`.
+    pub fn set_sidechain(&self, present: bool) {
+        if self.shared.sidechain.swap(present, Ordering::Relaxed) != present {
+            self.notifier.notify();
+        }
     }
 
     /// Publishes `state(i)` for every band slot `i` (the engine's `dynamic_state`, read after

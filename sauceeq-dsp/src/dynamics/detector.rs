@@ -48,8 +48,8 @@ pub const HOLD_SUB_WINDOWS: usize = 8;
 /// The band-pass's −10 dB points sit at `f0·x` and `f0/x` with `1/x − x = BAND_PASS_SPAN / Q`
 /// (`BAND_PASS_SPAN = √(10 − 1)`: |H|² = 1 / (1 + Q²(x − 1/x)²) = 1/10).
 pub const BAND_PASS_SPAN: f64 = 3.0;
-/// The Butterworth high-pass is 10 dB down at this fraction of its corner (`(1/9)^(1/4)`,
-/// rounded down so the window errs long).
+/// The Butterworth high-pass is 10 dB down at this fraction of its corner (`(1/9)^(1/4)` =
+/// 0.57735, rounded up: the window is 0.46 % short).
 pub const HIGH_PASS_LOW_SIDE: f64 = 0.58;
 /// The Free high-pass (Q 0.75) is 10 dB down at about 0.567 × its corner; rounded down to this.
 pub const FREE_LOW_SIDE: f64 = 0.55;
@@ -376,6 +376,15 @@ impl Detector {
     /// skipped) through the filter, links them and feeds the hold. Before
     /// [`Detector::configure`] nothing is heard.
     pub fn process<C: AsRef<[f32]>>(&mut self, channels: &[C], range: Range<usize>) {
+        self.run::<C, false>(channels, range);
+    }
+
+    /// [`Detector::process`] on a key: a non-finite sample reads as silence (0.0).
+    pub fn process_key<C: AsRef<[f32]>>(&mut self, channels: &[C], range: Range<usize>) {
+        self.run::<C, true>(channels, range);
+    }
+
+    fn run<C: AsRef<[f32]>, const KEY: bool>(&mut self, channels: &[C], range: Range<usize>) {
         let [first, second] = self.sections;
         let two = self.active >= 2;
         if self.active == 0 {
@@ -389,6 +398,7 @@ impl Detector {
                 let Some(&x) = channel.as_ref().get(n) else {
                     continue;
                 };
+                let x = if KEY && !x.is_finite() { 0.0 } else { x };
                 let [s0, s1, prev] = state;
                 let mut y = tdf2(&first, s0, f64::from(x));
                 if two {

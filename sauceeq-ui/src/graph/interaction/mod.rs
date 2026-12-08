@@ -1151,7 +1151,7 @@ pub fn apply(actions: &[Action], eq: &mut EqState, backend: &dyn ParamBackend) {
     }
 }
 
-/// [`Action::SetDynamics`]: each of `band`'s nine dynamics ids whose value in `to` (clamped)
+/// [`Action::SetDynamics`]: each of `band`'s ten dynamics ids whose value in `to` (clamped)
 /// differs from the current one is written and sent — among the ids of `band` this batch named
 /// (`open`: its `BeginGesture` or `ContinueGesture`); none when it named none of them, so nothing
 /// is sent outside a gesture and a host change to an id the gesture does not hold stays.
@@ -1174,6 +1174,7 @@ fn set_dynamics(
         (BandParam::DetFree, ParamValue::Bool(to.free)),
         (BandParam::DetLow, ParamValue::Float(to.low_hz)),
         (BandParam::DetHigh, ParamValue::Float(to.high_hz)),
+        (BandParam::Sidechain, ParamValue::Bool(to.sidechain)),
     ];
     for (bp, new) in values.into_iter().filter(|&(bp, _)| named(bp)) {
         let p = ParamId::Band(band, bp);

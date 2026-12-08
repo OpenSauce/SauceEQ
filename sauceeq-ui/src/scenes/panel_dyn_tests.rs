@@ -132,16 +132,67 @@ fn the_live_line_shows_only_while_active() {
     }
 }
 
-/// The section's wells at their rectangles: each part but the order sign and Source shows the
-/// well's fill 2 px inside its left edge on its centre row (no text there), and the block's
-/// ground 1 px left of it; the rule `--dyn-rule` between the two parts at x 441.
+/// The source's segmented well: the chosen cell's chip `--c-chip-on` (inset 2) fills every pixel of
+/// two rows above its word and none of the other cell's — `Input` on `panel-dyn-moving`, `Sidechain` on
+/// `panel-dyn-source-sidechain`; on `panel-dyn-gainless` the chip is faded (no pixel at the full
+/// chip colour). Both modes.
+#[test]
+fn row_c10_the_source_well_as_drawn() {
+    // Rows 44 … 45 of each cell, above its word, inside the chip (rows 42 … 61, the radius 6 in).
+    let input = [663.0 + 6.0, 44.0, 46.0 - 12.0, 2.0];
+    let sidechain = [709.0 + 6.0, 44.0, 74.0 - 12.0, 2.0];
+    for mode in [Mode::Dark, Mode::Light] {
+        let chip = theme::in_mode(mode, theme::palette).bar_chip_on;
+        for (id, on, off) in [
+            ("panel-dyn-moving", input, sidechain),
+            ("panel-dyn-source-sidechain", sidechain, input),
+        ] {
+            let (img, o, _) = rendered(id, mode);
+            let n = count(&img, o, on, chip);
+            assert_eq!(n, (on[2] * on[3]) as usize, "{mode:?} {id}: chip");
+            assert_eq!(count(&img, o, off, chip), 0, "{mode:?} {id}: other cell");
+        }
+        let (img, o, _) = rendered("panel-dyn-gainless", mode);
+        assert_eq!(count(&img, o, input, chip), 0, "{mode:?}: dimmed chip");
+    }
+}
+
+/// The notice on `panel-dyn-no-sidechain` and `panel-dyn-several-no-sidechain`: the `key` glyph
+/// in `--bc-text` on the live line's first 14 columns (where the line's `Level` label, in
+/// `--bc-text-2`, stands otherwise), the words in `--bc-text` and the tail in `--bc-text-2` after
+/// it. With a sidechain (`panel-dyn-source-sidechain`) no glyph there. Both modes.
+#[test]
+fn row_c11_the_notice_as_drawn() {
+    let glyph = [449.0, 100.0, 14.0, 18.0];
+    let rest = [469.0, 100.0, 300.0, 18.0];
+    for mode in [Mode::Dark, Mode::Light] {
+        let p = theme::in_mode(mode, theme::palette);
+        for id in ["panel-dyn-no-sidechain", "panel-dyn-several-no-sidechain"] {
+            let (img, o, _) = rendered(id, mode);
+            let key = count(&img, o, glyph, p.panel_text);
+            assert!(key > 8, "{mode:?} {id}: key ({key})");
+            assert!(
+                count(&img, o, rest, p.panel_text) > 40,
+                "{mode:?} {id}: words"
+            );
+            let tail = count(&img, o, rest, p.panel_text_secondary);
+            assert!(tail > 20, "{mode:?} {id}: tail ({tail})");
+        }
+        let (img, o, _) = rendered("panel-dyn-source-sidechain", mode);
+        assert_eq!(count(&img, o, glyph, p.panel_text), 0, "{mode:?}: no key");
+    }
+}
+
+/// The section's wells at their rectangles: each part but the order sign shows the well's fill
+/// 2 px inside its left edge on its centre row (no text there), and the block's ground 1 px left
+/// of it; the rule `--dyn-rule` between the two parts at x 441.
 #[test]
 fn the_wells_at_their_rectangles() {
     for mode in [Mode::Dark, Mode::Light] {
         let (img, o, _) = rendered("panel-dyn-free", mode);
         let ground = at(&img, o.x + 445.0, o.y + 60.0);
         for part in Part::ALL {
-            if matches!(part, Part::Order | Part::Source) {
+            if matches!(part, Part::Order) {
                 continue;
             }
             let [x, y, _, h] = part.rect();

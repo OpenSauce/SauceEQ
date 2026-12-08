@@ -64,6 +64,7 @@ pub enum Hint {
     W184,
     W185,
     W186,
+    W193,
     /// The low corner while low >= high (in place of its usual words).
     W189Low,
     /// The high corner while low >= high (in place of its usual words).
@@ -84,7 +85,7 @@ use Form::{One, Wrap};
 
 /// Every hint, its form and its text, in the words' order.
 #[rustfmt::skip] // One row per id.
-pub const TABLE: [(Hint, Form, &str); 56] = [
+pub const TABLE: [(Hint, Form, &str); 57] = [
     // The top bar.
     (Hint::W110, One, "Undoes the last change (Ctrl+Z)."),
     (Hint::W111, Wrap, "Redoes the last undone change (Ctrl+Y or Ctrl+Shift+Z)."),
@@ -150,6 +151,7 @@ pub const TABLE: [(Hint, Form, &str); 56] = [
     (Hint::W184, Wrap, "Detector. What the band listens to: its own area or a free range."),
     (Hint::W185, Wrap, "Low corner. Where the free range starts."),
     (Hint::W186, Wrap, "High corner. Where the free range ends."),
+    (Hint::W193, Wrap, "Source. What the detector listens to: input or sidechain."),
     (Hint::W189Low, Wrap, "Low corner. At or above high, the detector hears a narrow band."),
     (Hint::W189High, Wrap, "High corner. At or below low, the detector hears a narrow band."),
 ];

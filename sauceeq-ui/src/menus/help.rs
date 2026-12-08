@@ -112,7 +112,7 @@ pub fn row_of(switch: DisplaySwitch) -> usize {
     ORDER.iter().position(|&s| s == switch).unwrap_or(0)
 }
 
-/// [`rows_checking`] as a new instance shows them: Two-tone, the default style, checked in the
+/// [`rows_checking`] as a new instance shows them: Grey, the default style, checked in the
 /// analyzer colours list.
 #[must_use]
 pub fn rows(switches: DisplaySwitches, lists: Option<&Lists>) -> Vec<Row> {

@@ -166,7 +166,7 @@ fn analyzer_colours_click_sets_the_style() {
     let t = TempFolder::new("style-click");
     let holder = t.holder();
     let mut rig = rig_on(&holder);
-    assert_eq!(rig.app.analyzer_style(), AnalyzerStyle::TwoTone);
+    assert_eq!(rig.app.analyzer_style(), AnalyzerStyle::Grey);
     let help = crate::bar::layout::help_rect(&Regions::PRODUCT, DEFAULT).center();
     rig.move_to(help.x, help.y);
     rig.press();
@@ -338,13 +338,13 @@ fn analyzer_colours_open_windows_follow() {
         w.fetch_add(1, Ordering::Relaxed);
     });
     let _ = b.screenshot();
-    let two_tone = b.screenshot();
+    let grey = b.screenshot();
     let fresh = |style| window(spectrum_app().with_analyzer_style(style)).screenshot();
-    assert!(two_tone == fresh(AnalyzerStyle::TwoTone), "B in Two-tone");
+    assert!(grey == fresh(AnalyzerStyle::Grey), "B in Grey, the default");
     choose(&mut a, AnalyzerStyle::Prism);
     assert_eq!(woken.load(Ordering::Relaxed), 1, "B woken");
     let prism = b.screenshot();
-    assert!(prism != two_tone, "B changed with no input to B");
+    assert!(prism != grey, "B changed with no input to B");
     assert!(
         prism == fresh(AnalyzerStyle::Prism),
         "B's next frame: Prism"

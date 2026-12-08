@@ -1955,3 +1955,46 @@ fn the_slowest_pole_in_the_legal_range() {
     // Measured 2026-12-07: 278 780 samples (5.8 s), a Bell at 10 Hz, Q 40, 96 dB/oct, +30 dB.
     assert!((278_000.0..279_500.0).contains(&tau), "{tau}");
 }
+
+/// The heard move: Bell 1 kHz at −25 dB, R −12, T −30, a 1 kHz tone at −10 dBFS for 2 s in
+/// 512-sample blocks. The designed move (what the sections, the onset bound and the skip work on) is the
+/// whole −12; the readout is the −5 heard (−25 − 12 held to −30). At 0 dB static the readout
+/// is the designed move bit for bit after every block. A shape change between two gain shapes
+/// mid-move (the crossfade's design, `start_fade`) reports the heard move too.
+#[test]
+fn s3_the_readout_is_heard_the_designed_move_stays_asked() {
+    let input = sine(secs(2.0), |_| -10.0);
+    let d = dynamics(-30.0, -12.0, 50.0, 50.0);
+    let mut p = processor(Tuning::DEFAULT, bell(-25.0), d, 1);
+    let (_, moves) = run(&mut p, &input, 512);
+    let dy = &p.bands[SLOT].dynamics;
+    assert_eq!(dy.designed, dy.g(), "settled");
+    assert!(
+        (dy.designed + 12.0).abs() < 1e-9,
+        "designed {}",
+        dy.designed
+    );
+    assert!((moves.last().unwrap() + 5.0).abs() < 1e-9, "{moves:?}");
+    let shelf = BandParams {
+        shape: Shape::LowShelf,
+        ..bell(-25.0)
+    };
+    p.set_band(SLOT, Some(shelf));
+    let mut one = input[..16].to_vec();
+    p.process(&mut [&mut one]);
+    assert!(p.bands[SLOT].fade_left > 0, "a crossfade runs");
+    let r = p.dynamic_state(SLOT).unwrap().move_db;
+    assert!((r + 5.0).abs() < 1e-9, "after the shape change {r}");
+    // Away from the clamp: bit for bit.
+    let mut p = processor(Tuning::DEFAULT, bell(0.0), d, 1);
+    let mut out = input.clone();
+    for buf in out.chunks_mut(512) {
+        p.process(&mut [buf]);
+        let r = p.dynamic_state(SLOT).unwrap();
+        assert_eq!(
+            r.move_db.to_bits(),
+            p.bands[SLOT].dynamics.designed.to_bits()
+        );
+    }
+    assert!((p.dynamic_state(SLOT).unwrap().move_db + 12.0).abs() < 1e-9);
+}

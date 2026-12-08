@@ -437,10 +437,10 @@ fn invert_with_settled_bypass_is_bit_exact_dry() {
 
 // The three
 // parameters are host parameters with stable ids after `bypass` (the backend
-// watches all 389, its `const _`); Auto Gain being heard adds no parameter, and the nine
-// dynamics parameters per band sit after each band's Slope.
+// watches all 413, its `const _`); Auto Gain being heard adds no parameter, and the nine
+// dynamics parameters per band sit after each band's Slope (Sidechain after them).
 #[test]
-fn the_389_parameter_ids_unchanged() {
+fn the_413_parameter_ids_unchanged() {
     let host = Host::new();
     let ids: Vec<String> = host
         .plugin
@@ -449,9 +449,9 @@ fn the_389_parameter_ids_unchanged() {
         .into_iter()
         .map(|(id, _, _)| id)
         .collect();
-    assert_eq!(ids.len(), 389);
+    assert_eq!(ids.len(), 413);
     assert_eq!(
-        ids[384..],
+        ids[408..],
         [
             "output_gain",
             "bypass",
@@ -592,7 +592,7 @@ fn v040_session_into_a_live_dynamic_instance_opens_static() {
     live.plugin.reset();
     fresh.plugin.reset();
     let (live_values, fresh_values) = (host_values(&live), host_values(&fresh));
-    assert_eq!(live_values.len(), 389);
+    assert_eq!(live_values.len(), 413);
     assert_eq!(
         live_values, fresh_values,
         "every id as a fresh instance loads it"

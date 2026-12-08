@@ -283,7 +283,7 @@ fn gain_scale_ramp(block: usize) -> f32 {
 /// for the report.
 #[test]
 fn process_10s_at_64_samples_under_assert_no_alloc() {
-    stress_10s(false);
+    stress_10s(false, false);
 }
 
 /// The Auto-Gain-on twin of
@@ -296,15 +296,24 @@ fn process_10s_at_64_samples_under_assert_no_alloc() {
 /// in debug and in release.
 #[test]
 fn process_10s_with_auto_gain_on_under_assert_no_alloc() {
-    stress_10s(true);
+    stress_10s(true, false);
+}
+
+/// The sidechain twin of [`process_10s_at_64_samples_under_assert_no_alloc`] (#53): layout 0
+/// (stereo with the 2-channel sidechain) and a live aux buffer (its own noise, gated on and off
+/// every 20 blocks), bands 1 and 2 dynamic and keyed from it (manual threshold −40 dBFS, range
+/// −12 dB), the same 24 bands, Depth ramp and invert toggles. Same limits, no allocation.
+#[test]
+fn process_10s_on_the_sidechain_layout_under_assert_no_alloc() {
+    stress_10s(false, true);
 }
 
 /// The 10 s stress run, Auto Gain `auto_gain`, under the timed-run lock; a run whose average
 /// misses runs once more and the second decides ([`timed`]).
-fn stress_10s(auto_gain: bool) {
+fn stress_10s(auto_gain: bool, sidechain: bool) {
     let (avg, p99) = timed(
         "stress",
-        || stress_run(auto_gain),
+        || stress_run(auto_gain, sidechain),
         |&(avg, _)| average_misses(avg, true),
     );
     // A non-real-time test thread cannot prove scheduling, only cost: the
@@ -317,11 +326,32 @@ fn stress_10s(auto_gain: bool) {
 }
 
 /// One timed run of the stress case: prints and returns its average and p99 block time.
-fn stress_run(auto_gain: bool) -> (Duration, Duration) {
-    let mut plugin = activated();
+fn stress_run(auto_gain: bool, sidechain: bool) -> (Duration, Duration) {
+    let mut plugin = SauceEq::starting_from(None);
+    // Layout 0 has the sidechain; the main width is the same stereo either way.
+    let layout = if sidechain {
+        <SauceEq as Plugin>::AUDIO_IO_LAYOUTS[0]
+    } else {
+        stereo_layout()
+    };
+    assert!(plugin.activate(
+        &layout,
+        &buffer_config(BLOCK as u32),
+        &mut TestActivateContext
+    ));
+    plugin.reset();
     let params = HostParams::of(&plugin);
     params.use_24_bands();
     params.set("auto_gain", f32::from(u8::from(auto_gain)));
+    if sidechain {
+        for n in 1..=2 {
+            params.set(&format!("band_dyn_{n}"), 1.0);
+            params.set(&format!("band_auto_{n}"), 0.0);
+            params.set(&format!("band_threshold_{n}"), -40.0);
+            params.set(&format!("band_range_{n}"), -12.0);
+            params.set(&format!("band_sidechain_{n}"), 1.0);
+        }
+    }
 
     let consumers = take_consumers(plugin.analyzer_consumers()).expect("activate published them");
     assert!(
@@ -339,14 +369,22 @@ fn stress_run(auto_gain: bool) -> (Duration, Duration) {
 
     let mut real = vec![vec![0.0f32; BLOCK]; CHANNELS];
     let mut buffer = stereo_buffer(&mut real);
+    let mut aux_real = vec![vec![0.0f32; BLOCK]; CHANNELS];
+    let mut inputs: Vec<Buffer> = Vec::with_capacity(1);
+    if sidechain {
+        inputs.push(stereo_buffer(&mut aux_real));
+    }
     let mut aux = AuxiliaryBuffers {
-        inputs: &mut [],
+        inputs: &mut inputs,
         outputs: &mut [],
     };
     let mut context = TestProcessContext {
         transport: Transport::new(SAMPLE_RATE),
     };
     let mut noise = Noise(7);
+    let mut key_noise = Noise(11);
+    let live = plugin.dynamics_live();
+    let mut keyed_moves = 0;
 
     let blocks = SECONDS * SAMPLE_RATE as usize / BLOCK;
     // Per-block wall time, preallocated so recording it never allocates.
@@ -359,17 +397,32 @@ fn stress_run(auto_gain: bool) -> (Duration, Duration) {
         for channel in buffer.as_slice().iter_mut() {
             noise.fill(channel);
         }
+        for channel in aux.inputs.iter_mut().flat_map(|b| b.as_slice().iter_mut()) {
+            if (block / 20) % 2 == 0 {
+                key_noise.fill(channel);
+            } else {
+                channel.fill(0.0);
+            }
+        }
         let elapsed = assert_no_alloc(|| {
             let started = Instant::now();
             plugin.process(&mut buffer, &mut aux, &mut context);
             started.elapsed()
         });
         timings.push(elapsed);
+        keyed_moves += usize::from(live.read(0).is_some_and(|l| l.move_db < -1.0));
         if block % 16 == 15 {
             view.tick(16.0 * BLOCK as f32 / SAMPLE_RATE);
         }
     }
     view.tick(0.0);
+    // The keyed bands moved (the aux reached them): band 1 below −1 dB in many blocks; without
+    // the sidechain band 1 is static.
+    assert_eq!(
+        keyed_moves > blocks / 4,
+        sidechain,
+        "{keyed_moves} blocks with band 1 keyed down"
+    );
 
     let expected = (blocks * BLOCK) as u64;
     assert_eq!(
@@ -398,7 +451,7 @@ fn stress_run(auto_gain: bool) -> (Duration, Duration) {
     let p99 = percentile(0.99);
     let over_budget = timings.iter().filter(|&&d| d >= budget).count();
     eprintln!(
-        "stress (Auto Gain {}): {blocks} blocks of {BLOCK} @ {SAMPLE_RATE} Hz, {BANDS} bands × \
+        "stress (Auto Gain {}, sidechain {sidechain}): {blocks} blocks of {BLOCK} @ {SAMPLE_RATE} Hz, {BANDS} bands × \
          {CHANNELS} ch + taps (guard: {}): avg {:.1} us, p50 {:.1} us, p99 {:.1} us, max {:.1} us at block {max_index}, \
          {over_budget} block(s) at or over the {:.1} us budget",
         if auto_gain { "on" } else { "off" },

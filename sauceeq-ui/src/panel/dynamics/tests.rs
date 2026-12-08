@@ -387,6 +387,177 @@ fn the_band_menu_row_is_disabled_on_a_bypassed_band() {
     mock.assert_bracketed();
 }
 
+/// The cell under block-local `p` of the panel showing band `i`'s app.
+fn cell(app: &SauceApp, (x, y): (f32, f32)) -> Option<PanelButton> {
+    let m = Model::of(app.state()).expect("shown");
+    let o = widget::origin(&m, SIZE, &Regions::PRODUCT).expect("fits");
+    widget::cell_at(&m, &Regions::PRODUCT, o + Vector::new(x, y), o)
+}
+
+/// The source's press cells are its drawn cells: the well 663, 40, 120 × 24, `Input` columns
+/// 663 … 708 and `Sidechain` 709 … 782, rows 40 … 63; nothing a column or row outside.
+#[test]
+fn row_c10_source_cells_are_the_drawn_cells() {
+    assert_eq!(Part::Source.rect(), [663.0, 40.0, 120.0, 24.0]);
+    assert_eq!(super::SOURCE_CELLS, (46.0, 74.0));
+    assert_eq!(super::SOURCE_WORDS, ["Input", "Sidechain"]);
+    let rect = |b: PanelButton| {
+        let (_, c) = super::CELLS.iter().find(|(c, _)| *c == b).expect("a cell");
+        let r = c.rect(0.0, 0.0);
+        [r.x, r.y, r.width, r.height]
+    };
+    // The drawn cells: the well split at its left + 46.
+    let [x, y, w, h] = Part::Source.rect();
+    let (input_w, sidechain_w) = super::SOURCE_CELLS;
+    assert_eq!(rect(PanelButton::SourceInput), [x, y, input_w, h]);
+    assert_eq!(
+        rect(PanelButton::SourceSidechain),
+        [x + input_w, y, sidechain_w, h]
+    );
+    assert_eq!(input_w + sidechain_w, w);
+    assert_eq!(rect(PanelButton::SourceInput), [663.0, 40.0, 46.0, 24.0]);
+    assert_eq!(
+        rect(PanelButton::SourceSidechain),
+        [709.0, 40.0, 74.0, 24.0]
+    );
+    let (app, _) = app_with(&[(1, Shape::Bell)], |s| s.dynamics[1].on = true);
+    let input = Some(PanelButton::SourceInput);
+    let sidechain = Some(PanelButton::SourceSidechain);
+    let probes = [
+        ((745.5, 52.5), sidechain),
+        ((685.5, 52.5), input),
+        ((663.5, 40.5), input),
+        ((708.5, 63.5), input),
+        ((709.5, 40.5), sidechain),
+        ((782.5, 63.5), sidechain),
+        ((662.5, 52.5), None),
+        ((783.5, 52.5), None),
+        ((745.5, 39.5), None),
+        ((745.5, 64.5), None),
+    ];
+    for (p, want) in probes {
+        assert_eq!(cell(&app, p), want, "{p:?}");
+    }
+}
+
+/// A press on `Sidechain` (its centre 745, 52) on a dynamic Bell under Auto: `band_sidechain`
+/// true, one host gesture, one undo state; a second press on it writes nothing; `Input` sets it
+/// false. Undo restores false; the release adds nothing (the press acted).
+#[test]
+fn row_c10_a_source_press_writes_band_sidechain() {
+    let (mut app, mock) = app_with(&[(1, Shape::Bell)], |s| s.dynamics[1].on = true);
+    assert!(dynamics(&app, 1).auto, "Auto on");
+    let at = cell(&app, (745.5, 52.5)).expect("a cell");
+    assert_eq!(at, PanelButton::SourceSidechain);
+    press(&mut app, at);
+    assert!(dynamics(&app, 1).sidechain);
+    assert_eq!(
+        sets(&mock),
+        [(dyn_id(1, BandParam::Sidechain), ParamValue::Bool(true))]
+    );
+    mock.assert_bracketed();
+    assert_eq!(depth(&app), 1);
+    app.update(Message::PanelButton {
+        button: at,
+        size: SIZE,
+    });
+    press(&mut app, at);
+    assert_eq!(depth(&app), 1, "the chosen cell changes nothing");
+    app.update(Message::Undo);
+    assert!(!dynamics(&app, 1).sidechain, "Undo restores Input");
+    press(&mut app, PanelButton::SourceSidechain);
+    press(&mut app, PanelButton::SourceInput);
+    assert!(!dynamics(&app, 1).sidechain);
+    let last = sets(&mock).last().copied();
+    let want = (dyn_id(1, BandParam::Sidechain), ParamValue::Bool(false));
+    assert_eq!(last, Some(want));
+    mock.assert_bracketed();
+}
+
+/// Two dynamic bands selected (slots 1 and 3): a press on `Sidechain` sets both, one host
+/// gesture naming both, one undo state; one Undo restores both.
+#[test]
+fn row_c10_a_source_press_writes_every_selected_band() {
+    let (mut app, mock) = app_with(&[(1, Shape::Bell), (3, Shape::Bell)], |s| {
+        s.dynamics[1].on = true;
+        s.dynamics[3].on = true;
+    });
+    app.state_mut().toggle_select(id(3));
+    press(&mut app, PanelButton::SourceSidechain);
+    assert!(dynamics(&app, 1).sidechain && dynamics(&app, 3).sidechain);
+    let ids = [
+        dyn_id(1, BandParam::Sidechain),
+        dyn_id(3, BandParam::Sidechain),
+    ];
+    let begins: Vec<Call> = mock
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Begin(..)))
+        .collect();
+    assert_eq!(begins.len(), 2, "{begins:?}");
+    assert!(ids.iter().all(|p| begins.contains(&Call::Begin(*p))));
+    mock.assert_bracketed();
+    assert_eq!(depth(&app), 1);
+    app.update(Message::Undo);
+    assert!(!dynamics(&app, 1).sidechain && !dynamics(&app, 3).sidechain);
+}
+
+/// On a Low Cut (no gain) and on a bypassed band the source is dimmed and a press on either cell
+/// writes nothing and adds no undo state; under Auto it takes input (Auto does not dim it).
+#[test]
+fn row_c10_an_inactive_source_takes_no_press() {
+    let gainless = app_with(&[(1, Shape::LowCut)], |s| s.dynamics[1].on = true);
+    let bypassed = app_with(&[(1, Shape::Bell)], |s| {
+        s.dynamics[1].on = true;
+        s.bands[1].params.enabled = false;
+    });
+    for (mut app, mock) in [gainless, bypassed] {
+        let m = Model::of(app.state()).expect("shown");
+        assert!(!active(Part::Source, &m));
+        press(&mut app, PanelButton::SourceSidechain);
+        press(&mut app, PanelButton::SourceInput);
+        assert!(!dynamics(&app, 1).sidechain);
+        assert!(mock.calls().is_empty(), "{:?}", mock.calls());
+        assert_eq!(depth(&app), 0);
+    }
+    let (app, _) = app_with(&[(1, Shape::Bell)], |s| s.dynamics[1].on = true);
+    let m = Model::of(app.state()).expect("shown");
+    assert!(m.dynamics.auto && active(Part::Source, &m));
+}
+
+/// A press on a source cell then a lost release (the pointer leaves, no release arrives): no
+/// host gesture is left open and there is one undo state.
+#[test]
+fn row_c10_a_lost_release_leaves_no_gesture_open() {
+    let (mut app, mock) = app_with(&[(1, Shape::Bell)], |s| s.dynamics[1].on = true);
+    press(&mut app, PanelButton::SourceSidechain);
+    app.update(Message::Tick(Instant::now()));
+    mock.assert_bracketed();
+    assert_eq!(depth(&app), 1);
+    assert!(dynamics(&app, 1).sidechain);
+}
+
+/// A press on `Sidechain` then Undo: the host is sent `band_sidechain` true, then false (Undo
+/// restores the value in the host too, not only in the app), each in a bracketed gesture.
+#[test]
+fn row_c10_undo_of_a_source_press_sends_input_back_to_the_host() {
+    let (mut app, mock) = app_with(&[(1, Shape::Bell)], |s| s.dynamics[1].on = true);
+    press(&mut app, PanelButton::SourceSidechain);
+    app.update(Message::PanelButton {
+        button: PanelButton::SourceSidechain,
+        size: SIZE,
+    });
+    app.update(Message::Undo);
+    assert!(!dynamics(&app, 1).sidechain, "Undo restores Input");
+    let sidechain = dyn_id(1, BandParam::Sidechain);
+    let sent: Vec<ParamValue> = sets(&mock)
+        .into_iter()
+        .filter_map(|(p, v)| (p == sidechain).then_some(v))
+        .collect();
+    assert_eq!(sent, [ParamValue::Bool(true), ParamValue::Bool(false)]);
+    mock.assert_bracketed();
+}
+
 /// Not a check: the switch and the section's frame for the design audit.
 #[cfg(feature = "render")]
 mod renders {
@@ -510,6 +681,164 @@ mod renders {
             width: w,
             height: h,
             rgba,
+        }
+    }
+}
+
+/// The source's segmented well as drawn on the `panel-dyn-*` scenes, both modes: pointed at, its
+/// words, and dimmed (the chosen cell a `--c-chip-on` chip inset 2, r 6, its word
+/// `--c-chip-on-text`, the other `--bc-text`; pointed at, the tint over the whole well; dimmed,
+/// the chip at `--op-dim`, its word `--bc-dyn-dim-on`, the other `--bc-ink-dim`).
+#[cfg(feature = "render")]
+mod source_pixels {
+    use iced::{Color, Point};
+
+    use crate::panel::{Model, widget};
+    use crate::scenes::Scene;
+    use crate::scenes::panel_dyn::scene;
+    use crate::scenes::render::{Backend, Rendered, render_in};
+    use crate::theme::{self, Mode};
+
+    type Rgb = [i32; 3];
+
+    /// The block-local rows 46 … 58 of each cell's word, 6 in from the cell's sides: `Input`'s
+    /// cell 663 … 708, `Sidechain`'s 709 … 782.
+    const INPUT_WORD: [f32; 4] = [663.0 + 6.0, 46.0, 46.0 - 12.0, 13.0];
+    const SIDECHAIN_WORD: [f32; 4] = [709.0 + 6.0, 46.0, 74.0 - 12.0, 13.0];
+
+    /// The well's ground outside the chosen `Input` chip and every word: the 2 px inset left of
+    /// the chip (column 664), above and below it (rows 41 and 62), and the `Sidechain` cell above
+    /// and below its word (rows 44 and 60).
+    const GROUND: [(f32, f32); 7] = [
+        (664.0, 50.0),
+        (664.0, 55.0),
+        (685.0, 41.0),
+        (685.0, 62.0),
+        (715.0, 44.0),
+        (760.0, 44.0),
+        (775.0, 60.0),
+    ];
+
+    fn rgb(c: Color) -> Rgb {
+        [c.r, c.g, c.b].map(|v| (v * 255.0).round() as i32)
+    }
+
+    /// `c` at its alpha × `a` over the opaque `g`.
+    fn over(c: Color, a: f32, g: Rgb) -> Rgb {
+        let (a, c) = (f64::from(a * c.a), rgb(c));
+        [0, 1, 2].map(|k| (a * f64::from(c[k]) + (1.0 - a) * f64::from(g[k])).round() as i32)
+    }
+
+    /// Whether `got` is within 6 of `want` on every channel.
+    fn near(got: Rgb, want: Rgb) -> bool {
+        (0..3).all(|k| (got[k] - want[k]).abs() <= 6)
+    }
+
+    /// The pixel of `img` at block-local `(x, y)` of the block at `o`.
+    fn at(img: &Rendered, o: Point, (x, y): (f32, f32)) -> Rgb {
+        let i = (((o.y + y) as u32 * img.width + (o.x + x) as u32) * 4) as usize;
+        [0, 1, 2].map(|k| i32::from(img.rgba[i + k]))
+    }
+
+    /// How many pixels of block-local `[x, y, w, h]` are within 6 of `want`.
+    fn count(img: &Rendered, o: Point, [x, y, w, h]: [f32; 4], want: Rgb) -> usize {
+        let mut n = 0;
+        for row in 0..h as u32 {
+            for col in 0..w as u32 {
+                let p = at(img, o, (x + col as f32, y + row as f32));
+                n += usize::from(near(p, want));
+            }
+        }
+        n
+    }
+
+    /// The scene's shown band's model (in `mode`) and its block's origin.
+    fn block(s: &Scene, mode: Mode) -> (Model, Point) {
+        let m = theme::in_mode(mode, || Model::of(s.app().state())).expect("a panel");
+        let o = widget::origin(&m, s.size, s.regions).expect("fits");
+        (m, o)
+    }
+
+    /// `s` rendered in `mode`, its block's origin and the shown band's model.
+    fn rendered(s: &Scene, mode: Mode) -> (Rendered, Point, Model) {
+        theme::load_fonts();
+        let img = render_in(s, Backend::TinySkia, mode).expect("render");
+        let (m, o) = block(s, mode);
+        (img, o, m)
+    }
+
+    /// `panel-dyn-moving` (`Input` chosen) with the pointer at block-local `p`.
+    fn pointed(p: (f32, f32)) -> Scene {
+        let mut s = scene("panel-dyn-moving");
+        let (_, o) = block(&s, Mode::Dark);
+        s.state.cursor = Some(Point::new(o.x + p.0, o.y + p.1));
+        s
+    }
+
+    /// The pointer on the `Input` cell (670, 52) and on the `Sidechain` cell (760, 52): the tint
+    /// — the band's pop at `well_hover` — over the whole well, both cells' ground (the inset left
+    /// of the chosen chip, above and below it, the other cell round its word), the chip itself
+    /// untinted; with the pointer outside, the well's untinted fill. Both modes.
+    #[test]
+    fn row_c10_the_source_well_pointed_at() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let p = theme::in_mode(mode, theme::palette);
+            let (img, o, m) = rendered(&scene("panel-dyn-moving"), mode);
+            let fill = rgb(p.knob_body_top);
+            for g in GROUND {
+                let got = at(&img, o, g);
+                assert!(near(got, fill), "{mode:?}: rest at {g:?}: {got:?}");
+            }
+            let pop = p.band_pop(m.band.index());
+            let tinted = over(pop, p.well_hover, fill);
+            assert!(!near(tinted, fill), "{mode:?}: the tint shows ({tinted:?})");
+            for cell in [(670.0, 52.0), (760.0, 52.0)] {
+                let (img, o, _) = rendered(&pointed(cell), mode);
+                for g in GROUND {
+                    let got = at(&img, o, g);
+                    assert!(
+                        near(got, tinted),
+                        "{mode:?}: pointer at {cell:?}, {g:?}: {got:?}, want {tinted:?}"
+                    );
+                }
+                let chip = at(&img, o, (685.0, 44.0));
+                assert!(near(chip, rgb(p.bar_chip_on)), "{mode:?}: {cell:?} chip");
+            }
+        }
+    }
+
+    /// The words: on `panel-dyn-moving` `Input` (chosen) in `--c-chip-on-text` on its chip and
+    /// `Sidechain` in `--bc-text` (`ink`) on the well; on `panel-dyn-source-sidechain` the other
+    /// way round. On `panel-dyn-bypassed` (`Input` chosen, dimmed) the chip at `--op-dim` over the
+    /// faded well (every pixel of rows 44 … 45 inside its corners), `Input` in `--bc-dyn-dim-on`,
+    /// `Sidechain` in `--bc-ink-dim`. Each word: at least 12 pixels at its colour. Both modes.
+    #[test]
+    fn row_c10_the_source_words_as_drawn() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let p = theme::in_mode(mode, theme::palette);
+            let (on, off) = (rgb(p.bar_chip_on_text), rgb(p.ink));
+            for (id, input, sidechain) in [
+                ("panel-dyn-moving", on, off),
+                ("panel-dyn-source-sidechain", off, on),
+            ] {
+                let (img, o, _) = rendered(&scene(id), mode);
+                let n = count(&img, o, INPUT_WORD, input);
+                assert!(n >= 12, "{mode:?} {id}: Input's word ({n})");
+                let n = count(&img, o, SIDECHAIN_WORD, sidechain);
+                assert!(n >= 12, "{mode:?} {id}: Sidechain's word ({n})");
+            }
+            let (img, o, _) = rendered(&scene("panel-dyn-bypassed"), mode);
+            let well = at(&img, o, (664.0, 52.0));
+            let chip = over(p.bar_chip_on, theme::DIM, well);
+            let rows = [663.0 + 6.0, 44.0, 46.0 - 12.0, 2.0];
+            let n = count(&img, o, rows, chip);
+            assert_eq!(n, 68, "{mode:?}: the dimmed chip {chip:?} over {well:?}");
+            let dim_on = over(p.bc_dyn_dim_on, 1.0, chip);
+            let n = count(&img, o, INPUT_WORD, dim_on);
+            assert!(n >= 12, "{mode:?}: dimmed Input's word ({n})");
+            let dim = over(p.panel_ink_dim, 1.0, well);
+            let n = count(&img, o, SIDECHAIN_WORD, dim);
+            assert!(n >= 12, "{mode:?}: dimmed Sidechain's word ({n})");
         }
     }
 }

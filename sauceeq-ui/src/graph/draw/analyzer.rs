@@ -52,10 +52,10 @@ pub use gradient::Paints;
 /// until the style's selector is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AnalyzerStyle {
-    /// A grey post area and post line, a grey pre line, no pre area.
-    Grey,
-    /// Pre amber, post blue, and each region its own flat fill (the default).
+    /// A grey post area and post line, a grey pre line, no pre area (the default).
     #[default]
+    Grey,
+    /// Pre amber, post blue, and each region its own flat fill.
     TwoTone,
     /// Coloured by frequency: seven stops along x on the frequency map.
     Prism,
