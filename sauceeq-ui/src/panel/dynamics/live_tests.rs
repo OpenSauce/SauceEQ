@@ -569,3 +569,182 @@ fn t90_text_one_decimal_below_10_ms() {
         assert_eq!(t90_text(ms), want, "{ms}");
     }
 }
+
+/// The no-sidechain notice as drawn, by its ink columns (the `key` glyph 14 px, 6 px,
+/// the words, 6 px, the tail, in the live line's place from 449 on rows 100 … 118), both modes.
+#[cfg(feature = "render")]
+mod notice_pixels {
+    use iced::{Color, Point};
+
+    use crate::panel::{Model, widget};
+    use crate::scenes::Scene;
+    use crate::scenes::panel_dyn::scene;
+    use crate::scenes::render::{Backend, Rendered, render_in};
+    use crate::theme::{self, Mode};
+
+    type Rgb = [i32; 3];
+
+    /// A pixel is ink when one channel stands more than this off the block's ground.
+    const INK_STEP: i32 = 24;
+
+    fn rgb(c: Color) -> Rgb {
+        [c.r, c.g, c.b].map(|v| (v * 255.0).round() as i32)
+    }
+
+    /// The notice of a scene rendered in one mode, read column by column.
+    struct Notice {
+        img: Rendered,
+        /// The block's origin, image px.
+        o: Point,
+        scale: f32,
+        ground: Rgb,
+        words: Rgb,
+    }
+
+    impl Notice {
+        fn of(s: &Scene, mode: Mode) -> Self {
+            theme::load_fonts();
+            let img = render_in(s, Backend::TinySkia, mode).expect("render");
+            let m = theme::in_mode(mode, || Model::of(s.app().state())).expect("a panel");
+            let o = widget::origin(&m, s.size, s.regions).expect("fits");
+            let scale = s.scale;
+            let words = rgb(theme::in_mode(mode, theme::palette).panel_text);
+            let mut n = Notice {
+                img,
+                o: Point::new(o.x * scale, o.y * scale),
+                scale,
+                ground: [0; 3],
+                words,
+            };
+            n.ground = n.px(n.col(446.0), n.row(109.0));
+            n
+        }
+
+        /// The image column of block-local `x`.
+        fn col(&self, x: f32) -> u32 {
+            (self.o.x + x * self.scale).floor() as u32
+        }
+
+        /// The image row of block-local `y`.
+        fn row(&self, y: f32) -> u32 {
+            (self.o.y + y * self.scale).floor() as u32
+        }
+
+        /// Block-local `x` of image column `c`'s left edge, in the block's px (image px from the
+        /// block's left edge over the scale).
+        fn local(&self, c: u32) -> f32 {
+            (c as f32 - self.o.x) / self.scale
+        }
+
+        fn px(&self, c: u32, r: u32) -> Rgb {
+            let i = ((r * self.img.width + c) * 4) as usize;
+            [0, 1, 2].map(|k| i32::from(self.img.rgba[i + k]))
+        }
+
+        /// The live line's rows of image column `c`.
+        fn column(&self, c: u32) -> impl Iterator<Item = Rgb> + '_ {
+            (self.row(100.0)..self.row(118.0)).map(move |r| self.px(c, r))
+        }
+
+        /// Whether column `c` holds ink.
+        fn ink(&self, c: u32) -> bool {
+            let g = self.ground;
+            self.column(c)
+                .any(|p| (0..3).any(|k| (p[k] - g[k]).abs() > INK_STEP))
+        }
+
+        /// Whether column `c` holds a pixel in the words' colour (`--bc-text`, within 6).
+        fn full(&self, c: u32) -> bool {
+            let w = self.words;
+            self.column(c)
+                .any(|p| (0..3).all(|k| (p[k] - w[k]).abs() <= 6))
+        }
+
+        /// Block-local: the words' first ink column after the glyph's box (449 + 14),
+        /// the tail's first ink column (past the gap after the last column in the words' colour)
+        /// and the line's last ink column, up to 786 (the block's rounded corner reaches 789 on
+        /// rows 116 … 117 and its edge is 792).
+        fn columns(&self) -> (Option<f32>, Option<f32>, Option<f32>) {
+            let span = self.col(449.0 + 14.0)..self.col(787.0);
+            let first = span.clone().find(|&c| self.ink(c));
+            let last_full = span.clone().rev().find(|&c| self.full(c));
+            let gap = last_full.and_then(|f| (f + 1..span.end).find(|&c| !self.ink(c)));
+            let tail = gap.and_then(|g| (g..span.end).find(|&c| self.ink(c)));
+            let last = span.rev().find(|&c| self.ink(c));
+            let local = |c: Option<u32>| c.map(|c| self.local(c));
+            (local(first), local(tail), local(last))
+        }
+    }
+
+    fn within(got: Option<f32>, want: f32, tol: f32) -> bool {
+        got.is_some_and(|g| (g - want).abs() <= tol)
+    }
+
+    /// At 1312 × 668 (`panel-dyn-no-sidechain`, `panel-dyn-several-no-sidechain`) the words' first
+    /// ink column is block-local 469 ± 1 (449 + the glyph's 14 + 6) and the tail's 624 ± 1 (the
+    /// words' last ink 617, a space and 6 px). Both modes.
+    #[test]
+    fn row_c11_the_notice_gaps_as_drawn() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for id in ["panel-dyn-no-sidechain", "panel-dyn-several-no-sidechain"] {
+                let n = Notice::of(&scene(id), mode);
+                let (words, tail, last) = n.columns();
+                let at = format!("{mode:?} {id}: words {words:?} tail {tail:?} last {last:?}");
+                assert!(within(words, 469.0, 1.0), "{at}");
+                assert!(within(tail, 624.0, 1.0), "{at}");
+            }
+        }
+    }
+
+    /// The notice in the smallest window (`panel-dyn-no-sidechain-920x384`) and at 150 %
+    /// (`panel-dyn-no-sidechain-150`, read in the block's px: image px over 1.5, the words'
+    /// 469 at image px 469 × 1.5 = 703.5 from the block's edge): the words from 469 ± 1, the tail
+    /// from 624 ± 1, its last ink at or before 785 (inside the block). Both modes.
+    #[test]
+    fn row_c11_the_notice_at_other_sizes() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let n = Notice::of(&scene("panel-dyn-no-sidechain-920x384"), mode);
+            let (words, tail, last) = n.columns();
+            let at = format!("{mode:?} 920: words {words:?} tail {tail:?} last {last:?}");
+            assert!(within(words, 469.0, 1.0), "{at}");
+            assert!(within(tail, 624.0, 1.0), "{at}");
+            assert!(last.is_some_and(|l| l <= 785.0), "{at}");
+            let n = Notice::of(&scene("panel-dyn-no-sidechain-150"), mode);
+            let (words, tail, last) = n.columns();
+            let at = format!("{mode:?} 150: words {words:?} tail {tail:?} last {last:?}");
+            assert!(within(words, 469.0, 1.0), "{at}");
+            assert!(within(tail, 624.0, 1.0), "{at}");
+            assert!(last.is_some_and(|l| l <= 785.0), "{at}");
+        }
+    }
+
+    /// The live line has no shape branch: on a High Shelf, a Tilt Shelf and an Even Tilt band
+    /// (`panel-dyn-no-sidechain` with band 2 as in `panel-dyn-high-shelf`, `-tilt-shelf`,
+    /// `-even-tilt`) the notice's rows 100 … 118, x 449 … 786, are the Bell's pixel for pixel.
+    /// Both modes.
+    #[test]
+    fn row_c11_the_notice_on_every_gain_shape() {
+        let line = |n: &Notice| -> Vec<Rgb> {
+            let rows = n.row(100.0)..n.row(118.0);
+            rows.flat_map(|r| (n.col(449.0)..n.col(787.0)).map(move |c| (c, r)))
+                .map(|(c, r)| n.px(c, r))
+                .collect()
+        };
+        for mode in [Mode::Dark, Mode::Light] {
+            let bell = Notice::of(&scene("panel-dyn-no-sidechain"), mode);
+            let want = line(&bell);
+            for other in [
+                "panel-dyn-high-shelf",
+                "panel-dyn-tilt-shelf",
+                "panel-dyn-even-tilt",
+            ] {
+                let mut s = scene("panel-dyn-no-sidechain");
+                let slot = scene(other).state.snapshot.bands[1];
+                s.state.snapshot.bands[1] = slot;
+                let n = Notice::of(&s, mode);
+                assert!(n.ink(n.col(470.0)), "{mode:?} {other}: the notice drawn");
+                assert!(line(&n) == want, "{mode:?} {other}: the Bell's pixels");
+            }
+        }
+    }
+}

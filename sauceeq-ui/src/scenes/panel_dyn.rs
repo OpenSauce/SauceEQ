@@ -4,12 +4,13 @@
 //! Band 2 is a Bell at 1 kHz, +3 dB, Q 1, selected, unless a scene names another; its live values
 //! are what the backend would report for the state (the move computed by the law at Q 1).
 
-use iced::Size;
+use iced::{Point, Size};
 use sauceeq_dsp::band::Shape;
 
 use super::{PRODUCT_SIZE, SMALLEST_SIZE, Scene, SceneState, Step, band, band_id, on_dot_in};
 use crate::backend::params::BandDynamics;
 use crate::backend::{BandSlot, DynamicsLive, EqSnapshot};
+use crate::panel::{Model, widget};
 use crate::regions::Regions;
 
 /// Live values: the move (dB), the detector's level and the threshold in use (dBFS).
@@ -104,6 +105,10 @@ fn build(
 ///   reported: the notice in the live line's place.
 /// - `several-no-sidechain`: `no-sidechain` with band 4 (3 kHz, on `Input`) selected too: the
 ///   notice is the shown band's.
+/// - `source-pointed`: `moving` with the pointer on the source's `Sidechain` cell (block-local
+///   745, 52): the tint over the whole well.
+/// - `no-sidechain-920x384`, `no-sidechain-150`: `no-sidechain` in the smallest window and at
+///   150 %.
 #[must_use]
 pub fn scene(id: &'static str) -> Scene {
     let at = |shape: Shape, hz: f64, gain: f64, q: f64| band(shape, 12.0, hz, gain, q);
@@ -196,8 +201,36 @@ pub fn scene(id: &'static str) -> Scene {
             state.no_sidechain = true;
             scene
         }
+        "source-pointed" => {
+            let mut scene = s(bell, auto(), MOVING);
+            scene.state.cursor = Some(on_block(&scene, SOURCE_POINTED));
+            scene
+        }
+        "no-sidechain-920x384" => {
+            let mut scene = build(id, bell, sidechain(), None, SMALLEST_SIZE);
+            scene.state.no_sidechain = true;
+            scene
+        }
+        "no-sidechain-150" => {
+            let mut scene = s(bell, sidechain(), None);
+            scene.scale = 1.5;
+            scene.state.no_sidechain = true;
+            scene
+        }
         _ => s(bell, auto(), MOVING),
     }
+}
+
+/// The pointer of `source-pointed`, block-local: the `Sidechain` cell's centre (709 + 74 / 2, 40
+/// + 24 / 2).
+const SOURCE_POINTED: (f32, f32) = (745.0, 52.0);
+
+/// The window point of block-local `(x, y)` in `scene`'s block (the shown band's, as drawn).
+fn on_block(scene: &Scene, (x, y): (f32, f32)) -> Point {
+    let app = scene.app();
+    let m = Model::of(app.state()).expect("a panel");
+    let o = widget::origin(&m, scene.size, scene.regions).expect("the block fits");
+    Point::new(o.x + x, o.y + y)
 }
 
 /// Auto on, the detector on the sidechain.
@@ -209,7 +242,7 @@ fn sidechain() -> BandDynamics {
 }
 
 /// Every `panel-dyn-*` id, in [`super::all`]'s order.
-pub const IDS: [&str; 26] = [
+pub const IDS: [&str; 29] = [
     "panel-dyn-moving",
     "panel-dyn-rest",
     "panel-dyn-over",
@@ -236,4 +269,7 @@ pub const IDS: [&str; 26] = [
     "panel-dyn-source-sidechain",
     "panel-dyn-no-sidechain",
     "panel-dyn-several-no-sidechain",
+    "panel-dyn-source-pointed",
+    "panel-dyn-no-sidechain-920x384",
+    "panel-dyn-no-sidechain-150",
 ];
