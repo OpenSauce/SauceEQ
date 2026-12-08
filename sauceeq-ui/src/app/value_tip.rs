@@ -1,5 +1,9 @@
 //! The value tooltip in the app (issue #36): the output drawer's knob and its Depth slider show
-//! their name over their exact value; the band knobs keep their value lines and show none.
+//! their name over their exact value; the band knobs keep their value lines and show none. The
+//! band controls' dynamics section shows it over a labelled value well pointed at (Range,
+//! Threshold, Attack, Release) while that well has its help hint — so never over a dimmed one:
+//! Range and Threshold their value, Attack and Release their setting in the title over the time
+//! to 90 % of a −12 dB move for the band's shape, frequency and Q (`t90_ms`).
 //!
 //! **Which control** ([`SauceApp::value_tip_control`]): only while the output drawer is live
 //! (Appearing or Shown, as the hints read it) and no layer takes the keyboard (`keyboard_taken`:
@@ -29,7 +33,10 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, renderer};
 use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, mouse, window};
+use sauceeq_dsp::band::{Dynamics, Shape};
+use sauceeq_dsp::dynamics::time::{T90, t90_ms};
 use sauceeq_dsp::units::format::{format_depth_tooltip, format_gain};
+use std::cell::RefCell;
 
 use super::{Message, SauceApp};
 use crate::bar::hint::rest::Next;
@@ -37,7 +44,19 @@ use crate::bar::output::OUTPUT_GAIN_FLOOR_DB;
 use crate::hoverpanel::controls::{Control, control_at};
 use crate::hoverpanel::layer::panel_rect;
 use crate::hoverpanel::{Phase, Which};
+use crate::panel::dynamics::live::t90_text;
+use crate::panel::dynamics::wells::Well;
 use crate::widgets::tooltip::{self, Target, Tooltip};
+
+/// What the value tooltip is for: a drawer control, or a value well of the band controls'
+/// dynamics section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TipOn {
+    /// The output knob or the Depth slider.
+    Drawer(Control),
+    /// Range, Threshold, Attack or Release.
+    Well(Well),
+}
 
 /// From the arrival's frame to the first drawn frame, ms (our number).
 pub const DELAY_MS: u64 = 50;
@@ -49,6 +68,9 @@ const _: () = assert!(DELAY_MS == 50 && FADE_MS == 100);
 pub const GAIN_TITLE: &str = "Output gain";
 /// The slider's title.
 pub const DEPTH_TITLE: &str = "Depth";
+/// A band control's title: this word, the band's number, " · ", the control's label (the band
+/// knobs' form).
+pub const BAND_TITLE: &str = "Band";
 /// The output gain at or below its floor and at −∞.
 pub const GAIN_INF_TEXT: &str = "-INF dB";
 
@@ -82,19 +104,29 @@ enum Since {
     At(Instant),
 }
 
-/// The arrival and the fade (module text): which control the tooltip is for, since when, and
-/// the latest frame instant.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Arrival {
-    on: Option<Control>,
+/// The arrival and the fade (module text): which control the tooltip is for (`K`), since when,
+/// and the latest frame instant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Arrival<K = Control> {
+    on: Option<K>,
     since: Since,
     now: Option<Instant>,
 }
 
-impl Arrival {
+impl<K> Default for Arrival<K> {
+    fn default() -> Self {
+        Self {
+            on: None,
+            since: Since::None,
+            now: None,
+        }
+    }
+}
+
+impl<K: Copy + PartialEq> Arrival<K> {
     /// The control the tooltip belongs to now (`None`: none). Another control, or none, starts
     /// again: the old tooltip goes at once. Returns whether it changed.
-    pub fn set(&mut self, on: Option<Control>) -> bool {
+    pub fn set(&mut self, on: Option<K>) -> bool {
         if on == self.on {
             return false;
         }
@@ -118,7 +150,7 @@ impl Arrival {
 
     /// The control it is for.
     #[must_use]
-    pub fn on(&self) -> Option<Control> {
+    pub fn on(&self) -> Option<K> {
         self.on
     }
 
@@ -166,7 +198,7 @@ fn fade() -> Duration {
 /// The layer's own state: the arrival and where the pointer is (`None` once it left).
 #[derive(Debug, Default)]
 struct LayerState {
-    arrival: Arrival,
+    arrival: Arrival<TipOn>,
     pointer: Option<Point>,
 }
 
@@ -261,7 +293,7 @@ impl Widget<Message, Theme, Renderer> for Layer<'_> {
             return;
         };
         let block: Element<'_, Message> = tip.with_alpha(alpha).view();
-        let node = layout::Node::new(tooltip::SIZE).move_to(rect.position());
+        let node = layout::Node::new(rect.size()).move_to(rect.position());
         let child = Tree::new(&block);
         let at = Layout::new(&node);
         (block.as_widget()).draw(&child, renderer, theme, style, at, cursor, viewport);
@@ -284,17 +316,16 @@ impl SauceApp {
     }
 
     /// The control the value tooltip belongs to (module text), if any.
-    pub(crate) fn value_tip_control(&self, at: Option<Point>, window: Size) -> Option<Control> {
+    pub(crate) fn value_tip_control(&self, at: Option<Point>, window: Size) -> Option<TipOn> {
         if self.keyboard_taken() {
             return None;
         }
         let panels = self.hover.panels();
         let live = |w: Which| matches!(panels.phase(w), Phase::Appearing | Phase::Shown);
-        if !live(Which::Output) {
-            return None;
-        }
-        if let Some(held) = self.drawer_held_control() {
-            return Some(held);
+        if live(Which::Output)
+            && let Some(held) = self.drawer_held_control()
+        {
+            return Some(TipOn::Drawer(held));
         }
         let at = at?;
         let top = self.hover.top();
@@ -304,16 +335,26 @@ impl SauceApp {
         };
         let under = [top, other]
             .into_iter()
-            .find(|&w| live(w) && panel_rect(w, self.regions, window).contains(at))?;
-        if under != Which::Output {
-            return None;
+            .find(|&w| live(w) && panel_rect(w, self.regions, window).contains(at));
+        match under {
+            // A labelled value well that has its hint (the hints' layers and dimmed rule).
+            None => {
+                let hint = self.hint_target(at, window)?.hint;
+                super::hints::labelled_well(hint).map(TipOn::Well)
+            }
+            Some(Which::Output) => control_at(Which::Output, self.regions, window, at)
+                .filter(|c| matches!(c, Control::OutputKnob | Control::Depth))
+                .map(TipOn::Drawer),
+            Some(Which::Analyzer) => None,
         }
-        control_at(Which::Output, self.regions, window, at)
-            .filter(|c| matches!(c, Control::OutputKnob | Control::Depth))
     }
 
-    /// `control`'s tooltip and its place in `window`, read from the snapshot now.
-    fn value_tip_on(&self, control: Control, window: Size) -> Option<(Tooltip, Rectangle)> {
+    /// `on`'s tooltip and its place in `window`, read from the snapshot now.
+    fn value_tip_on(&self, on: TipOn, window: Size) -> Option<(Tooltip, Rectangle)> {
+        let control = match on {
+            TipOn::Drawer(control) => control,
+            TipOn::Well(well) => return self.well_tip(well, window),
+        };
         let o = &self.state.snapshot.output;
         let tip = match control {
             Control::OutputKnob => Tooltip::new(GAIN_TITLE, gain_text(o.gain_db)),
@@ -323,6 +364,81 @@ impl SauceApp {
         let rect = control.rect(self.regions, window)?;
         Some((tip, tooltip::place(Target::Control(rect), window)))
     }
+
+    /// The shown band's `well` tooltip (module text) and its place above the well in `window`.
+    fn well_tip(&self, well: Well, window: Size) -> Option<(Tooltip, Rectangle)> {
+        let m = crate::panel::Model::of(&self.state)?;
+        let o = crate::panel::widget::origin(&m, window, self.regions)?;
+        let d = m.dynamics;
+        let label = well.label()?;
+        let value = well.text(well.get(&d));
+        let tip = match well {
+            Well::Range | Well::Threshold => {
+                let n = m.band.index() + 1;
+                Tooltip::new(format!("{BAND_TITLE} {n} \u{b7} {label}"), value)
+            }
+            Well::Attack | Well::Release => {
+                let p = m.shown;
+                let dsp = crate::backend::params::BandDynamics { on: true, ..d }.to_dsp()?;
+                let (attack, release) = t90_cached(&dsp, p.shape, p.freq_hz, p.q)?;
+                let ms = if well == Well::Attack {
+                    attack
+                } else {
+                    release
+                };
+                // The setting in the title over its time; the setting alone when the move
+                // never reaches 90 % (crossed corners).
+                let title = format!("{label} \u{b7} {value}");
+                match ms {
+                    Some(ms) => Tooltip::new(title, t90_text(ms)),
+                    None => Tooltip::title_only(title),
+                }
+            }
+            Well::Low | Well::High => return None,
+        };
+        let [x, y, w, h] = well.rect();
+        let rect = Rectangle::new(Point::new(o.x + x, o.y + y), Size::new(w, h));
+        let size = tip.size();
+        Some((
+            tip,
+            tooltip::place_sized(Target::Control(rect), window, size),
+        ))
+    }
+}
+
+/// The inputs t90 was last computed for and its result.
+type T90Entry = ((u64, u64, Option<(u64, u64)>, Shape, u64, u64), Option<T90>);
+
+thread_local! {
+    /// The last t90 computed (it runs seconds of audio): the tooltip draws every frame.
+    static T90_LAST: RefCell<Option<T90Entry>> = const { RefCell::new(None) };
+}
+
+/// [`t90_ms`] for these inputs, computed once per change of them (about 3.4 ms in a release
+/// build: per frame only while the frequency or Q is automated under a pointed Attack or
+/// Release).
+fn t90_cached(d: &Dynamics, shape: Shape, freq_hz: f64, q: f64) -> Option<T90> {
+    let bits = |v: f64| v.to_bits();
+    let free = d.free.map(|(l, h)| (bits(l), bits(h)));
+    let key = (
+        bits(d.attack_pct),
+        bits(d.release_pct),
+        free,
+        shape,
+        bits(freq_hz),
+        bits(q),
+    );
+    T90_LAST.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        match *cached {
+            Some((k, t)) if k == key => t,
+            _ => {
+                let t = t90_ms(d, shape, freq_hz, q);
+                *cached = Some((key, t));
+                t
+            }
+        }
+    })
 }
 
 #[cfg(test)]

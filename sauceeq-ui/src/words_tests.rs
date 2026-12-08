@@ -128,6 +128,7 @@ fn words_band_menu_texts() {
     let rows = items::band_rows(&eq, band, &[]);
     let want = [
         Some("Bypass"),
+        Some("Dynamic"),
         Some("Flip gain"),
         None,
         Some("Shape"),
@@ -143,7 +144,8 @@ fn words_band_menu_texts() {
     assert!(none_checked(&rows), "no row checked at the top level");
     bypass(&mut eq, 0);
     let rows = items::band_rows(&eq, band, &[]);
-    assert_eq!(rows[1].label(), Some("Flip gain"));
+    assert_eq!(rows[1].label(), Some("Dynamic"));
+    assert_eq!(rows[2].label(), Some("Flip gain"));
     assert_eq!(command_of(&rows[0]), Some(Command::Bypass));
     let low_cut = eq_with(&[(Shape::LowCut, 50.0, 0.0)]);
     let rows = items::band_rows(&low_cut, band, &[]);

@@ -74,6 +74,11 @@ pub struct MarkLayers {
     /// The frequency labels' ramp key at the last draw ([`draw::readout::ramp_key`]), as the band
     /// canvas's `scales` cache keeps it: a label the readout hides has no plate to knock out.
     ramp: Cell<Option<f64>>,
+    /// The dynamic bands' marks under the dots ([`draw::dynamics::marks`]: tabs, range handle,
+    /// beads), each over its own label knock-out: cleared with the knock-outs, under
+    /// [`Cleared::dim`] (the global bypass's factor) and when only the moves change
+    /// ([`super::moved_only`]).
+    dynamics: canvas::Cache,
     /// The dots ([`draw::dots`], L11a, L11b), the plug-in not bypassed: cleared under
     /// [`Cleared::overlay`].
     dots: canvas::Cache,
@@ -108,20 +113,25 @@ impl MarkLayers {
         // As the band canvas's `scales`: only a change of mode returns `ALL`.
         let scales = scales_moved(&last, display) || cleared == Cleared::ALL;
         clear_named(&self.caches(&cleared, scales));
+        // The handle's pointed and dragged looks follow the pointer.
+        if super::moved_only(&last, display, &cleared) || last.dyn_pointer != display.dyn_pointer {
+            self.dynamics.clear();
+        }
         cleared
     }
 
     /// Every cache of this canvas, by name, with whether `cleared` (and `scales`: the frequency
-    /// labels moved, [`scales_moved`]) clears it — rule C's map. One trigger lies outside it, as
-    /// for the band canvas's `scales`: the knock-outs also clear when the readout's ramp key
-    /// changes ([`Self::sync_ramp`]).
+    /// labels moved, [`scales_moved`]) clears it — rule C's map. Triggers outside it, as for the
+    /// band canvas's `scales`: the knock-outs and the dynamic marks also clear when the readout's
+    /// ramp key changes ([`Self::sync_ramp`]), the dynamic marks when only the moves change.
     pub(crate) fn caches(
         &self,
         cleared: &Cleared,
         scales: bool,
-    ) -> [(&'static str, &canvas::Cache, bool); 4] {
+    ) -> [(&'static str, &canvas::Cache, bool); 5] {
         let knockouts = cleared.overlay || cleared.labels || scales;
         [
+            ("dynamics", &self.dynamics, knockouts || cleared.dim),
             ("dots", &self.dots, cleared.overlay),
             ("dots_bypassed", &self.dots_bypassed, cleared.overlay),
             // Also cleared by `sync_ramp` (the labels' ramp beside the readout), outside this map.
@@ -152,6 +162,7 @@ impl MarkLayers {
         let changed = self.ramp.replace(key) != key;
         if changed {
             self.knockouts.clear();
+            self.dynamics.clear();
         }
         changed
     }
@@ -445,6 +456,21 @@ impl canvas::Program<Message> for Marks<'_> {
                 let plates = layers.plates(&layout, readout_x, key);
                 knockouts(f, &layout, &display.bands, &plates);
             }),
+            // The dynamic marks in the nodes' layer, under the dots, each over its own knock-out.
+            layers.dynamics.draw(renderer, size, |f| {
+                let plates = layers.plates(&layout, readout_x, key);
+                let colour = theme::palette().display_bg_mid;
+                draw::dynamics::discs(&layout, &display.bands, |centre, radius| {
+                    for plate in plates.iter() {
+                        if let Some(path) = knockout(centre, radius, plate) {
+                            f.fill(&path, colour);
+                        }
+                    }
+                });
+                let k = super::bypass_factor(bypassed);
+                let state = piece_states(display.dyn_pointer);
+                draw::dynamics::marks(f, &layout, &display.bands, state, k);
+            }),
             dots.draw(renderer, size, |f| {
                 draw::dots(f, &layout, &display.bands, marks, (bypassed, size_list));
             }),
@@ -472,15 +498,17 @@ impl canvas::Program<Message> for Edges<'_> {
         let display = &self.0.display;
         let layout = layout_of(&self.0, bounds);
         layers.sync(display);
-        // Pointed at while the draw cursor is on the button's press rectangle and on no dot (a
-        // dot there takes the press, `menus::range::press_spot`; no state of its own); while its
-        // list is open the list's layer draws it.
+        // Pointed at while the draw cursor is on the button's press rectangle, on no dot and off
+        // the range handle's grab (both take the press there, `menus::range::press_spot`; no
+        // state of its own); while its list is open the list's layer draws it.
         let button = layout.range_button();
         let pointed = cursor.position_in(bounds).is_some_and(|p| {
+            use crate::graph::interaction::{Target, dynamics, hit};
             let at = crate::graph::geometry::Point::new(f64::from(p.x), f64::from(p.y));
-            let slots = &display.bands.slots;
+            let bands = &display.bands;
             crate::graph::geometry::covers(button, at)
-                && !crate::graph::interaction::hit::any_dot_at(slots, &layout, at)
+                && !hit::any_dot_at(&bands.slots, &layout, at)
+                && dynamics::grab_in(bands, &layout, at, Target::Control).is_none()
         });
         let open = display.range_open;
         layers.sync_button((pointed, open));
@@ -524,6 +552,28 @@ impl canvas::Program<Message> for Readouts<'_> {
             }
         })]
     }
+}
+
+/// The handle's and the tabs' looks for the dynamic piece pointed at or held: dragged while a
+/// press holds it, pointed at while the pointer rests on it, else at rest.
+fn piece_states(
+    pointer: Option<super::interaction::dynamics::Pointer>,
+) -> draw::dynamics::PieceStates {
+    use super::interaction::dynamics::Grab;
+    use draw::dynamics::HandleState;
+    let mut states = draw::dynamics::PieceStates::default();
+    if let Some(p) = pointer {
+        let state = if p.held {
+            HandleState::Dragged
+        } else {
+            HandleState::Pointed
+        };
+        match p.grab {
+            Grab::Range(_) => states.handle = state,
+            Grab::Corner { low, .. } => states.tabs[usize::from(!low)] = state,
+        }
+    }
+    states
 }
 
 #[cfg(test)]

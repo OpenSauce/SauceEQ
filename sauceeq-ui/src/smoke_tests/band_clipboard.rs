@@ -5,8 +5,12 @@
 //! imports iced's `clipboard`.)
 
 use iced::Rectangle;
+use sauceeq_dsp::band::BandId;
 
+use crate::backend::params::BandDynamics;
+use crate::clipboard::CopiedBand;
 use crate::menus::context::{Laid, Place, Target, items};
+use crate::preset::tests::dynamics_section::band3_dynamics;
 
 use super::*;
 
@@ -118,5 +122,130 @@ fn copy_on_a_dot_then_paste_on_the_empty_display_through_the_app() {
     assert_eq!(state.selection.bands(), [b2], "the pasted band selected");
     assert_eq!(undo_depth(&rig), 1);
     rig.mock.assert_bracketed();
+    assert_eq!(rig.mock.snapshot(), rig.app.state().snapshot);
+}
+
+/// Ctrl+`letter` through iced: Ctrl held, the key with Ctrl, Ctrl let go (one shell iteration
+/// each).
+fn ctrl(rig: &mut Rig, letter: &str) {
+    use iced::keyboard::{Event as Key, Modifiers};
+    rig.send_event(Event::Keyboard(Key::ModifiersChanged(Modifiers::COMMAND)));
+    rig.send_event(super::typed_entry::char_key(letter, Modifiers::COMMAND));
+    rig.send_event(Event::Keyboard(Key::ModifiersChanged(Modifiers::empty())));
+}
+
+/// Band `i` (0-based) a used Bell at `freq_hz`, +6 dB, carrying `dynamics`.
+fn put_bell(s: &mut EqSnapshot, i: usize, freq_hz: f64, dynamics: BandDynamics) {
+    let params = BandParams {
+        freq_hz,
+        gain_db: 6.0,
+        ..BandParams::default_for(Shape::Bell)
+    };
+    s.bands[i] = BandSlot {
+        used: true,
+        params,
+        solo: false,
+    };
+    s.dynamics[i] = dynamics;
+}
+
+fn band(i: u8) -> BandId {
+    BandId::new(i).expect("band id")
+}
+
+/// The dynamics on the clipboard (#48): band 3 dynamic (on, Auto off, range +9 dB, threshold −50
+/// dBFS, attack 10 %, release 90 %, Free on at 300 Hz … 3 kHz) selected by a click on its dot,
+/// Ctrl+C (no host call, no undo state), Ctrl+V: band 1 (the lowest free number) is created with
+/// band 3's values and exactly its nine dynamics, one undo state, the host's calls bracketed;
+/// Undo removes it.
+#[test]
+fn ctrl_c_ctrl_v_of_a_dynamic_band_carries_its_dynamics() {
+    let mut start = EqSnapshot::default();
+    put_bell(&mut start, 2, 1000.0, band3_dynamics());
+    let mut rig = Rig::product_with(start.clone());
+    let at = dot_of(&rig, band(2));
+    click_at(&mut rig, at.0, at.1);
+    assert_eq!(rig.app.state().selection.bands(), [band(2)], "selected");
+    let depth = undo_depth(&rig);
+    rig.mock.clear_calls();
+    ctrl(&mut rig, "c");
+    assert_eq!(rig.mock.calls(), [], "Copy: no host call");
+    assert_eq!(undo_depth(&rig), depth, "Copy: no undo state");
+    ctrl(&mut rig, "v");
+    let state = rig.app.state();
+    assert_eq!(state.used_bands(), [band(0), band(2)], "pasted in band 1");
+    let pasted = state.snapshot.band(band(0)).params;
+    assert_eq!(pasted, state.snapshot.band(band(2)).params);
+    assert_eq!(state.snapshot.dynamics[0], band3_dynamics(), "its nine");
+    assert_eq!(undo_depth(&rig), depth + 1, "one undo state");
+    rig.mock.assert_bracketed();
+    assert_eq!(rig.mock.snapshot(), rig.app.state().snapshot);
+    rig.app.update(crate::app::Message::Undo);
+    assert_eq!(rig.app.state().used_bands(), [band(2)], "Undo removes it");
+    assert_eq!(undo_depth(&rig), depth);
+    assert_eq!(rig.mock.snapshot(), rig.app.state().snapshot);
+}
+
+/// A static band copied and pasted into the lowest free slot, which still holds a deleted dynamic
+/// band's values, makes a static band: `Dynamic` written false in the paste's gesture. A
+/// clipboard holding values outside the ranges (another build's) pastes them clamped.
+#[test]
+fn ctrl_v_of_a_static_band_over_a_deleted_dynamic_one_is_static() {
+    let mut start = EqSnapshot::default();
+    put_bell(&mut start, 0, 200.0, BandDynamics::default());
+    // Band 2 deleted while dynamic: unused, its dynamics left as they were.
+    put_bell(&mut start, 1, 5000.0, band3_dynamics());
+    start.bands[1].used = false;
+    start.bands[1].params.enabled = false;
+    let mut rig = Rig::product_with(start);
+    let at = dot_of(&rig, band(0));
+    click_at(&mut rig, at.0, at.1);
+    ctrl(&mut rig, "c");
+    let depth = undo_depth(&rig);
+    rig.mock.clear_calls();
+    ctrl(&mut rig, "v");
+    let dynamic = ParamId::Band(band(1), BandParam::Dynamic);
+    let calls = rig.mock.calls();
+    let i = calls
+        .iter()
+        .position(|&c| c == Call::Set(dynamic, ParamValue::Bool(false)));
+    let begun = calls.iter().position(|&c| c == Call::Begin(dynamic));
+    assert!(
+        matches!((begun, i), (Some(b), Some(i)) if b < i),
+        "{calls:?}"
+    );
+    let state = rig.app.state();
+    assert_eq!(state.used_bands(), [band(0), band(1)]);
+    assert_eq!(
+        state.snapshot.dynamics[1],
+        BandDynamics::default(),
+        "static"
+    );
+    assert_eq!(undo_depth(&rig), depth + 1);
+    rig.mock.assert_bracketed();
+    assert_eq!(rig.mock.snapshot(), rig.app.state().snapshot);
+
+    let wild = BandDynamics {
+        range_db: 40.0,
+        low_hz: 5.0,
+        ..band3_dynamics()
+    };
+    let params = rig.app.state().snapshot.band(band(0)).params;
+    let copied = CopiedBand {
+        params,
+        dynamics: wild,
+    };
+    rig.app.clipboard.set(vec![copied]);
+    ctrl(&mut rig, "v");
+    let clamped = BandDynamics {
+        range_db: 30.0,
+        low_hz: 10.0,
+        ..band3_dynamics()
+    };
+    assert_eq!(
+        rig.app.state().snapshot.dynamics[2],
+        clamped,
+        "range 40 → 30, low 5 → 10"
+    );
     assert_eq!(rig.mock.snapshot(), rig.app.state().snapshot);
 }

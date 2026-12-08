@@ -13,6 +13,7 @@ use sauceeq_dsp::band::{BandId, BandParams, MAX_BANDS};
 
 use super::ab::SlotTransition;
 use super::{Selection, UndoStack};
+use crate::backend::params::BandDynamics;
 use crate::backend::{
     AbSlots, BandParam, DisplayRange, DisplaySwitches, EqSnapshot, ParamId, ParamValue,
 };
@@ -249,11 +250,23 @@ impl EqState {
     /// Selection is left to the caller.
     // A 25th band is refused silently; provisional.
     pub fn create_band(&mut self, params: BandParams) -> Option<BandId> {
+        // A new band is static, even in a slot a deleted dynamic band left.
+        self.create_band_with(params, BandDynamics::default())
+    }
+
+    /// [`EqState::create_band`] with `dynamics` (clamped, [`BandDynamics::clamp`]) instead of
+    /// the static default: a pasted band carries its copy's dynamics.
+    pub fn create_band_with(
+        &mut self,
+        params: BandParams,
+        dynamics: BandDynamics,
+    ) -> Option<BandId> {
         let band = self.next_free_band()?;
         let slot = self.snapshot.band_mut(band);
         slot.used = true;
         slot.params = params.clamp();
         slot.solo = false;
+        self.snapshot.dynamics[band.index()] = dynamics.clamp();
         Some(band)
     }
 
@@ -539,6 +552,24 @@ mod tests {
         let mut s = EqState::default();
         let id = s.create_band(bell_at(1e6)).expect("slot");
         assert_eq!(s.snapshot.band(id).params.freq_hz, FREQ_MAX);
+    }
+
+    // A new band is static: creating into a slot whose dynamics a deleted dynamic band left on
+    // gives that slot the defaults (Auto on, range −6 dB, …).
+    #[test]
+    fn create_band_resets_the_slots_dynamics() {
+        let mut s = EqState::default();
+        s.snapshot.dynamics[0] = BandDynamics {
+            on: true,
+            auto: false,
+            range_db: 9.0,
+            free: true,
+            ..BandDynamics::default()
+        };
+        let id = s.create_band(bell_at(500.0)).expect("slot");
+        assert_eq!(id, b(0));
+        assert_eq!(s.snapshot.dynamics[0], BandDynamics::default());
+        assert!(!s.snapshot.dynamics[0].on && s.snapshot.dynamics[0].auto);
     }
 
     // Display order is ascending frequency.

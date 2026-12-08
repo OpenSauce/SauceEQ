@@ -14,16 +14,21 @@
 //! ```
 //!
 //! `bands` lists the used slots by band number (1–24); a slope is dB/oct or `"brickwall"`, the
-//! output gain dB or `"-inf"`. Reading: an unknown field is ignored, a missing one takes its
-//! default (a missing slope the shape's default slope), every value is clamped
-//! ([`Preset::clamped`]); a band entry whose number is outside 1–24, or repeats an earlier
-//! one, is dropped. A `format` above 1, text that does not parse or a value of the wrong type is
-//! an error ([`PresetError`]).
+//! output gain dB or `"-inf"`. A dynamic band (or one whose dynamics are off but changed) also
+//! holds a `"dynamics"` object — `on`, `auto`, `range_db`, `threshold_dbfs`, `attack_pct`,
+//! `release_pct`, `free`, `low_hz`, `high_hz` — written only when they are not all the defaults,
+//! so a static band's text is the one SauceEQ 0.1 … 0.5 wrote; those versions read the file and
+//! ignore the section (still format 1). Reading: an unknown field is ignored, a missing one takes
+//! its default (a missing slope the shape's default slope, a missing `dynamics` every dynamics
+//! default: the band static), every value is clamped ([`Preset::clamped`]); a band entry whose
+//! number is outside 1–24, or repeats an earlier one, is dropped. A `format` above 1, text that
+//! does not parse or a value of the wrong type is an error ([`PresetError`]).
 
 use sauceeq_dsp::band::{BandId, BandParams, Shape, Slope};
 use serde::{Deserialize, Serialize};
 
-use super::{Preset, PresetError};
+use super::{Preset, PresetError, stored_dynamics_same};
+use crate::backend::params::BandDynamics;
 
 /// The format this version writes and reads.
 pub const FORMAT: u64 = 1;
@@ -69,6 +74,62 @@ struct BandV1 {
     gain_db: f64,
     q: f64,
     enabled: bool,
+    /// The band's dynamics; absent for a static band at the defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dynamics: Option<DynamicsV1>,
+}
+
+/// A band's dynamics; a missing key takes its default.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct DynamicsV1 {
+    on: bool,
+    auto: bool,
+    range_db: f64,
+    threshold_dbfs: f64,
+    attack_pct: f64,
+    release_pct: f64,
+    free: bool,
+    low_hz: f64,
+    high_hz: f64,
+}
+
+impl Default for DynamicsV1 {
+    fn default() -> Self {
+        DynamicsV1::from(BandDynamics::default())
+    }
+}
+
+impl From<BandDynamics> for DynamicsV1 {
+    fn from(d: BandDynamics) -> Self {
+        DynamicsV1 {
+            on: d.on,
+            auto: d.auto,
+            range_db: d.range_db,
+            threshold_dbfs: d.threshold_db,
+            attack_pct: d.attack_pct,
+            release_pct: d.release_pct,
+            free: d.free,
+            low_hz: d.low_hz,
+            high_hz: d.high_hz,
+        }
+    }
+}
+
+impl From<DynamicsV1> for BandDynamics {
+    fn from(d: DynamicsV1) -> Self {
+        BandDynamics {
+            on: d.on,
+            auto: d.auto,
+            range_db: d.range_db,
+            threshold_db: d.threshold_dbfs,
+            attack_pct: d.attack_pct,
+            release_pct: d.release_pct,
+            free: d.free,
+            low_hz: d.low_hz,
+            high_hz: d.high_hz,
+        }
+    }
 }
 
 impl Default for BandV1 {
@@ -82,6 +143,7 @@ impl Default for BandV1 {
             gain_db: p.gain_db,
             q: p.q,
             enabled: p.enabled,
+            dynamics: None,
         }
     }
 }
@@ -200,10 +262,15 @@ impl From<f64> for GainV1 {
 /// The text of `preset`'s file: pretty-printed format-1 JSON with a final newline.
 #[must_use]
 pub fn write(preset: &Preset) -> String {
+    // The section only off the defaults: a static band's text stays 0.1 … 0.5's, also after a
+    // host round trip moved a value within its storage precision.
+    let dynamics = |d: &BandDynamics| {
+        (!stored_dynamics_same(d, &BandDynamics::default())).then(|| DynamicsV1::from(*d))
+    };
     let bands = (0u8..)
-        .zip(&preset.bands)
-        .filter_map(|(i, p)| p.map(|p| (i, p)))
-        .map(|(i, p)| BandV1 {
+        .zip(preset.bands.iter().zip(&preset.dynamics))
+        .filter_map(|(i, (p, d))| p.map(|p| (i, p, d)))
+        .map(|(i, p, d)| BandV1 {
             band: i64::from(i) + 1,
             shape: ShapeV1::from(p.shape),
             slope: Some(match p.slope {
@@ -214,6 +281,7 @@ pub fn write(preset: &Preset) -> String {
             gain_db: p.gain_db,
             q: p.q,
             enabled: p.enabled,
+            dynamics: dynamics(d),
         })
         .collect();
     let file = FileV1 {
@@ -246,12 +314,12 @@ pub fn read(text: &str) -> Result<Preset, PresetError> {
     }
     let file: FileV1 = serde_json::from_str(text).map_err(parse)?;
     let mut preset = Preset::default();
-    for band in &file.bands {
+    for band in file.bands {
         let index = u8::try_from(band.band).ok().and_then(|n| n.checked_sub(1));
-        let id = index.and_then(BandId::new);
-        let Some(slot) = id.map(|id| &mut preset.bands[id.index()]) else {
+        let Some(id) = index.and_then(BandId::new) else {
             continue;
         };
+        let slot = &mut preset.bands[id.index()];
         if slot.is_some() {
             continue;
         }
@@ -269,6 +337,9 @@ pub fn read(text: &str) -> Result<Preset, PresetError> {
             q: band.q,
             enabled: band.enabled,
         });
+        // No section: every dynamics default (a preset band is the whole band, so it is static).
+        let dynamics = band.dynamics.unwrap_or_default();
+        preset.dynamics[id.index()] = BandDynamics::from(dynamics);
     }
     let output = &file.output;
     preset.gain_db = match output.gain_db {

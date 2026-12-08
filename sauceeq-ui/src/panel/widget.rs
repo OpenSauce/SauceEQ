@@ -36,8 +36,9 @@ use sauceeq_dsp::units::{gain, q};
 
 use super::buttons::{self as b, PanelButton};
 use super::constants as k;
+use super::dynamics::wells;
 use super::placement::{self, BASE_DIAMETER};
-use super::{Dims, KnobId, Model, gesture};
+use super::{Dims, KnobId, Model, dynamics, gesture};
 use crate::app::Message;
 use crate::chrome::constants::{BLOCK_RADIUS, BLOCK_SIZE};
 use crate::chrome::draw::{alpha, mix};
@@ -76,6 +77,10 @@ pub struct Panel {
     /// The one opacity the whole block is drawn at: 0 gone … 1
     /// shown ([`Panel::faded`]).
     fade: f32,
+    /// The block widened or narrowed a moment ago ([`Panel::settling`]).
+    settling: bool,
+    /// The shown band's live dynamics values ([`Panel::live`]).
+    live: dynamics::live::Live,
 }
 
 impl Panel {
@@ -90,7 +95,25 @@ impl Panel {
             knobs,
             regions,
             fade: 1.0,
+            settling: false,
+            live: dynamics::live::Live::default(),
         }
+    }
+
+    /// The panel with the shown band's live dynamics values: the section's bars and live line.
+    #[must_use]
+    pub fn live(mut self, live: dynamics::live::Live) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// The panel while its block settles after widening or narrowing under the pointer
+    /// (`settling`, timed by the app on its frame clock): a press on the block is taken and does
+    /// nothing; presses elsewhere pass as ever.
+    #[must_use]
+    pub fn settling(mut self, settling: bool) -> Self {
+        self.settling = settling;
+        self
     }
 
     /// The panel drawn as **one layer** at opacity `fade` ("each fade takes
@@ -113,16 +136,44 @@ impl Panel {
         centre(&self.model?, size, self.regions)
     }
 
+    /// The panel button under `at` ([`cell_at`]) for the panel centred on `centre` in a window
+    /// `h` tall, and the block's width.
+    fn cell_under(
+        &self,
+        centre: Option<f32>,
+        at: Option<Point>,
+        h: f32,
+    ) -> (Option<PanelButton>, f32) {
+        let Some(m) = self.model else {
+            return (None, BLOCK_SIZE.0);
+        };
+        let on = centre
+            .zip(at)
+            .and_then(|(c, p)| cell_at(&m, self.regions, p, origin_at(c, h, self.regions)));
+        (on, dynamics::block_width(&m, self.regions))
+    }
+
     /// The steps' and wells' pointer look ([`button_lit`]) with `buttons` and the pointer on the
     /// button `on`, on a layout that draws them (the block body; none on the reference's hump);
     /// none on the slope well while it is dimmed (Even Tilt).
     fn lit(&self, buttons: &Buttons, on: Option<PanelButton>) -> Option<Lit> {
         let m = self.model?;
         let slope = m.dims.slope;
+        // The Dynamic switch and the section's switches dim while the section is inactive.
+        let dyn_dimmed = |b: PanelButton| {
+            dynamics::inactive(&m)
+                && matches!(
+                    b,
+                    PanelButton::Dynamic
+                        | PanelButton::Auto
+                        | PanelButton::DetectorBand
+                        | PanelButton::DetectorFree
+                )
+        };
         (self.regions.panel_body == PanelBody::Block)
             .then(|| button_lit(buttons, m.menu, on, link_dimmed(&m)))
             .flatten()
-            .filter(|l| !(slope && l.button() == PanelButton::Slope))
+            .filter(|l| !(slope && l.button() == PanelButton::Slope) && !dyn_dimmed(l.button()))
     }
 }
 
@@ -147,11 +198,32 @@ pub fn centre(m: &Model, size: Size, regions: &'static Regions) -> Option<f32> {
         PanelXFrom::ShownBand => m.shown.freq_hz,
     };
     let x = DisplayLayout::new(size, regions, m.range, m.view).x_of_freq(hz);
-    Some(placement::centre_x_in(
-        x,
-        size.width,
-        regions.panel_x_clamps,
-    ))
+    // The wider block keeps its right edge W − clamp: the right clamp moves left by the wing.
+    let (lo, hi) = regions.panel_x_clamps;
+    let wing = dynamics::block_width(m, regions) - BLOCK_SIZE.0;
+    Some(placement::centre_x_in(x, size.width, (lo, hi + wing)))
+}
+
+/// The panel button under `p` for the panel showing `m` at origin `o` on `regions`: the
+/// layout's cells ([`Regions::panel_cells`]), then the dynamics section's while it is open.
+#[must_use]
+pub fn cell_at(m: &Model, regions: &Regions, p: Point, o: Point) -> Option<PanelButton> {
+    b::hit_in(regions.panel_cells, p, o.x, o.y).or_else(|| {
+        dynamics::open_on(m, regions)
+            .then(|| dynamics::hit(p, o))
+            .flatten()
+    })
+}
+
+/// Whether the product's block of the panel showing `m` in a `size` window on `regions` takes a
+/// press at `p` ([`block_takes_within`] at the block's width, [`dynamics::block_width`]).
+#[must_use]
+pub fn body_takes(m: &Model, size: Size, regions: &'static Regions, p: Point) -> bool {
+    let Some(o) = origin(m, size, regions) else {
+        return false;
+    };
+    let w = dynamics::block_width(m, regions);
+    block_takes_within(o, p, cell_at(m, regions, p, o), w)
 }
 
 /// The panel origin P in a `size` window on `regions`: its left border column (x) and top border
@@ -231,7 +303,13 @@ fn ground(m: &Model) -> Color {
 /// the corners of radius `BLOCK_RADIUS`.
 #[must_use]
 pub fn block_takes(o: Point, p: Point, on: Option<PanelButton>) -> bool {
-    let (w, h, r) = (BLOCK_SIZE.0, BLOCK_SIZE.1, BLOCK_RADIUS);
+    block_takes_within(o, p, on, BLOCK_SIZE.0)
+}
+
+/// [`block_takes`] for a block `w` wide (793 while the shown band is dynamic).
+#[must_use]
+pub fn block_takes_within(o: Point, p: Point, on: Option<PanelButton>, w: f32) -> bool {
+    let (h, r) = (BLOCK_SIZE.1, BLOCK_RADIUS);
     let (x, y) = (p.x - o.x, p.y - o.y);
     if !((0.0..w).contains(&x) && (0.0..h).contains(&y)) {
         return false;
@@ -291,7 +369,17 @@ pub fn button_lit(
     let wells = |b: &B| {
         matches!(
             b,
-            B::Previous | B::Next | B::Bypass | B::Shape | B::Slope | B::ProportionalQ | B::Delete
+            B::Previous
+                | B::Next
+                | B::Bypass
+                | B::Shape
+                | B::Slope
+                | B::ProportionalQ
+                | B::Delete
+                | B::Dynamic
+                | B::Auto
+                | B::DetectorBand
+                | B::DetectorFree
         )
     };
     let b = on.filter(wells)?;
@@ -574,8 +662,9 @@ impl Buttons {
     /// the release still clicks (› dragged off and back steps). A button that acts on
     /// its press (⏻, [`PanelButton::acts_on_press`]) also reports the press, and the end of a press
     /// off it is its cancel: a release elsewhere, the pointer leaving the window, or a new left
-    /// press elsewhere (its release was lost). A new press on ⏻ itself reports only that press;
-    /// the receiver takes back a press still held first.
+    /// press elsewhere (its release was lost). A new press on ⏻ itself, or on another button
+    /// acting on its press, reports only that press; the receiver takes back a press still held
+    /// first.
     pub fn route_button(
         &mut self,
         event: &mouse::Event,
@@ -732,6 +821,7 @@ type Face = (
     Option<MenuKind>,
     Option<Lit>,
     bool,
+    (bool, bool, bool),
     &'static theme::Palette,
 );
 
@@ -770,6 +860,40 @@ pub(crate) struct State {
     valued: Cell<Option<Values>>,
     /// The pointer look the last event left ([`button_lit`]): a change requests a redraw.
     lit: Option<Lit>,
+    /// Ctrl (Cmd on macOS) held: a press on a value well resets it.
+    command: bool,
+    /// The dynamics section's value wells: their press, their own cache (a drag redraws them,
+    /// not the block), what it drew, and the pointer look the last event left.
+    wells: wells::Press,
+    wells_cache: canvas::Cache,
+    welled: Cell<Option<WellFace>>,
+    well_lit: Option<(wells::Well, Tint)>,
+    /// The section's bars (every frame) and live line (on its clock): a cache each, and what
+    /// each drew.
+    bars_cache: canvas::Cache,
+    line_cache: canvas::Cache,
+    lived: dynamics::live::Faces,
+}
+
+/// What the value wells show besides geometry: the shown band's settings and dims, their
+/// pointer look, the band's pop and the palette.
+type WellFace = (
+    crate::backend::params::BandDynamics,
+    Dims,
+    Option<(wells::Well, Tint)>,
+    Color,
+    &'static theme::Palette,
+);
+
+/// The value well lit for `m`'s open section: the one a press holds (pressed), else the one
+/// under block-local `at` with no press held and no menu open (pointed at).
+fn well_lit(state: &State, m: &Model, at: Option<Point>) -> Option<(wells::Well, Tint)> {
+    if let Some(w) = state.wells.held() {
+        return Some((w, Tint::Pressed));
+    }
+    let free = state.buttons.taken == 0 && state.buttons.passed == 0 && m.menu.is_none();
+    let w = at.and_then(|p| wells::Well::under(p, m)).filter(|_| free)?;
+    Some((w, Tint::Pointed))
 }
 
 impl State {
@@ -807,7 +931,7 @@ impl State {
     /// with its cells routed before the corner test ([`block_takes`]).
     fn takes(
         &mut self,
-        h: f32,
+        (h, w): (f32, f32),
         regions: &Regions,
         c: f32,
         p: Point,
@@ -817,17 +941,24 @@ impl State {
             PanelBody::Hump => regions
                 .panel_outline
                 .is_some_and(|outline| self.hit_hump(h, outline, c, p)),
-            PanelBody::Block => block_takes(origin_at(c, h, regions), p, on),
+            PanelBody::Block => block_takes_within(origin_at(c, h, regions), p, on, w),
         }
     }
 
     /// [`State::takes`] without caching.
-    fn holds(&self, h: f32, regions: &Regions, c: f32, p: Point, on: Option<PanelButton>) -> bool {
+    fn holds(
+        &self,
+        (h, w): (f32, f32),
+        regions: &Regions,
+        c: f32,
+        p: Point,
+        on: Option<PanelButton>,
+    ) -> bool {
         match regions.panel_body {
             PanelBody::Hump => regions
                 .panel_outline
                 .is_some_and(|outline| self.in_hump(h, outline, c, p)),
-            PanelBody::Block => block_takes(origin_at(c, h, regions), p, on),
+            PanelBody::Block => block_takes_within(origin_at(c, h, regions), p, on, w),
         }
     }
 }
@@ -899,17 +1030,53 @@ impl Widget<Message, Theme, Renderer> for Panel {
             Event::Mouse(e) => {
                 let at = cursor.position_in(layout.bounds());
                 let (h, regions) = (size.height, self.regions);
-                let on = centre.zip(at).and_then(|(c, p)| {
-                    let o = origin_at(c, h, regions);
-                    b::hit_in(regions.panel_cells, p, o.x, o.y)
-                });
+                let (on, w) = self.cell_under(centre, at, h);
                 let inside = centre
                     .zip(at)
-                    .is_some_and(|(c, p)| state.takes(h, regions, c, p, on));
+                    .is_some_and(|(c, p)| state.takes((h, w), regions, c, p, on));
+                // The block just widened or narrowed: a press on it is taken and does nothing. It
+                // is still the panel's press, on no button: its moves and release stay here, a
+                // button left pressed by a lost release is cleared, and a held ⏻ whose release
+                // was lost is taken back (routing rule 1), and so is a value well's press (its drag
+                // ends: with no section the wells only end a held press).
+                if self.settling && inside && matches!(e, mouse::Event::ButtonPressed(_)) {
+                    let (_, button) = state.buttons.route_button(e, inside, None);
+                    if let Some(button) = button {
+                        shell.publish(button.message(size));
+                    }
+                    let cx = wells::Context::default();
+                    for (well, input) in state.wells.on_mouse(e, None, cx) {
+                        shell.publish(Message::PanelWell { well, input, size });
+                    }
+                    shell.capture_event();
+                    return;
+                }
                 let notches = state.buttons.slope_notches(e, inside, on);
                 let (route, button) = state.buttons.route_button(e, inside, on);
                 if let Some(button) = button {
                     shell.publish(button.message(size));
+                }
+                // The dynamics section's value wells: drag, wheel, reset, typed entry.
+                let section = self.model.filter(|m| dynamics::open_on(m, regions));
+                let local = centre.zip(at).map(|(c, p)| {
+                    let o = origin_at(c, h, regions);
+                    Point::new(p.x - o.x, p.y - o.y)
+                });
+                let cx = wells::Context {
+                    at: local,
+                    inside,
+                    wheel_free: route.knobs,
+                    shift: state.shift,
+                    command: state.command,
+                    t_ms: state.wheel_ms(Instant::now()) as f64,
+                };
+                for (well, input) in state.wells.on_mouse(e, section.as_ref(), cx) {
+                    shell.publish(Message::PanelWell { well, input, size });
+                }
+                let lit = section.and_then(|m| well_lit(state, &m, local));
+                if lit != state.well_lit {
+                    state.well_lit = lit;
+                    shell.request_redraw();
                 }
                 // The steps' and wells' pointed-at and pressed tints are drawn
                 // from the pointer and the press: a change redraws.
@@ -935,6 +1102,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
             _ => {
                 if let Some(m) = held {
                     state.shift = m.shift();
+                    state.command = m.command();
                 }
                 Route {
                     knobs: true,
@@ -1001,11 +1169,11 @@ impl Widget<Message, Theme, Renderer> for Panel {
         let size = layout.bounds().size();
         let at = cursor.position_in(layout.bounds());
         let (h, regions) = (size.height, self.regions);
-        let inside = self.centre(size).zip(at).is_some_and(|(c, p)| {
-            let o = origin_at(c, h, regions);
-            let on = b::hit_in(regions.panel_cells, p, o.x, o.y);
-            state.holds(h, regions, c, p, on)
-        });
+        let centre = self.centre(size);
+        let (on, w) = self.cell_under(centre, at, h);
+        let inside = centre
+            .zip(at)
+            .is_some_and(|(c, p)| state.holds((h, w), regions, c, p, on));
         // A press that began on the display and is held through the panel keeps the cursor
         // there, so its drag moves and release reach the display.
         if inside && state.buttons.passed == 0 {
@@ -1039,10 +1207,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
         // The steps' and wells' tints from the pointer (so a scene's cursor shows them) and the
         // press.
         let (h, regions) = (size.height, self.regions);
-        let on = cursor.position_in(bounds).and_then(|p| {
-            let o = origin_at(c, h, regions);
-            b::hit_in(regions.panel_cells, p, o.x, o.y)
-        });
+        let (on, _) = self.cell_under(Some(c), cursor.position_in(bounds), h);
         let lit = self.lit(&state.buttons, on);
         let face = (
             m.accent,
@@ -1054,6 +1219,7 @@ impl Widget<Message, Theme, Renderer> for Panel {
             m.menu,
             lit,
             m.gain_q,
+            (m.dynamics.on, m.dynamics.auto, m.dynamics.free),
             theme::palette(),
         );
         if state.drawn.replace(Some(face)) != Some(face) {
@@ -1064,10 +1230,48 @@ impl Widget<Message, Theme, Renderer> for Panel {
         let shift = Vector::new(bounds.x + c - a0, bounds.y);
         // The caches keep no key for the regions: a panel's are its app's, the same for the
         // state's whole life.
-        let under = state.under.draw(renderer, size, |f| {
+        // The frame reaches past the window by the wing, so a 793 block drawn at the anchor
+        // is never cut before it is moved to its place.
+        let frame = Size::new(size.width + regions.panel_wing, size.height);
+        let under = state.under.draw(renderer, frame, |f| {
             draw_under(f, size, a0, (&m, lit), regions)
         });
         renderer.with_translation(shift, |r| r.draw_geometry(under));
+        // The section's value wells, live: their own cache, so a drag redraws them only.
+        if dynamics::open_on(&m, regions) && regions.panel_body == PanelBody::Block {
+            let local = cursor.position_in(bounds).map(|p| {
+                let o = origin_at(c, h, regions);
+                Point::new(p.x - o.x, p.y - o.y)
+            });
+            let lit = well_lit(state, &m, local);
+            let face = (m.dynamics, m.dims, lit, tint(&m), theme::palette());
+            if state.welled.replace(Some(face)) != Some(face) {
+                state.wells_cache.clear();
+            }
+            let drawn = state.wells_cache.draw(renderer, frame, |f| {
+                wells::draw(f, origin_at(a0, h, regions), &m, lit, tint(&m));
+            });
+            renderer.with_translation(shift, |r| r.draw_geometry(drawn));
+            // The bars every frame and the live line on its clock: a cache each.
+            let tones = (m.accent, tint(&m));
+            let (bars, line) = state.lived.changed(&m, self.live, tones);
+            if bars {
+                state.bars_cache.clear();
+            }
+            if line {
+                state.line_cache.clear();
+            }
+            let o = origin_at(a0, h, regions);
+            let drawn = state.bars_cache.draw(renderer, frame, |f| {
+                let roles = theme::palette().dyn_roles(tones.0, tones.1);
+                dynamics::live::draw_bars(f, o, &m, self.live.bars, &roles);
+            });
+            renderer.with_translation(shift, |r| r.draw_geometry(drawn));
+            let drawn = state.line_cache.draw(renderer, frame, |f| {
+                dynamics::live::draw_line(f, o, &m, self.live.numbers);
+            });
+            renderer.with_translation(shift, |r| r.draw_geometry(drawn));
+        }
         // The value lines, live: from the shown band's values, which a knob
         // turn sets on each move.
         let palette = theme::palette();
@@ -1120,7 +1324,8 @@ fn draw_under(
 ) {
     let (h, byp) = (size.height, m.dims.bypassed);
     let o = origin_at(c, h, regions);
-    let block = Rectangle::new(o, Size::new(BLOCK_SIZE.0, BLOCK_SIZE.1));
+    let w = dynamics::block_width(m, regions);
+    let block = Rectangle::new(o, Size::new(w, BLOCK_SIZE.1));
     chrome::draw_block(frame, block, ground(m));
     // The knob labels: at rest in `--bc-text-2`; a dimmed knob's in the block's dim
     // ink at full strength; a bypassed band's in `--c-ink-2` at
@@ -1133,6 +1338,10 @@ fn draw_under(
         draw_wells(frame, o, m, lit, m.gain_q);
         draw_wide_wells(frame, o, m, lit);
         draw_number_block(frame, o, m, lit);
+        draw_switch(frame, o, m, lit);
+        if dynamics::open_on(m, regions) {
+            draw_section(frame, o, m, lit);
+        }
     }
 }
 
@@ -1253,6 +1462,144 @@ fn draw_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>, link_on:
             look.glyph,
             look.fill,
         );
+    }
+}
+
+/// The state of a toggle or segmented well of the dynamics (the switch, Auto, the detector):
+/// engaged iff `engaged`, dimmed iff `dimmed`, pointed at or pressed while `lit` names one of
+/// `buttons` (a segmented well's tint covers the whole well), never tinted dimmed.
+fn dyn_state(buttons: &[PanelButton], engaged: bool, dimmed: bool, lit: Option<Lit>) -> WellState {
+    let tint = match lit {
+        Some(Lit::Pointed(b)) if buttons.contains(&b) => Some(Tint::Pointed),
+        Some(Lit::Pressed(b)) if buttons.contains(&b) => Some(Tint::Pressed),
+        _ => None,
+    };
+    WellState {
+        engaged,
+        dimmed,
+        tint: tint.filter(|_| !dimmed),
+    }
+}
+
+/// [`well_look`] for a dynamics well; on and dimmed, its glyph or word `--bc-dyn-dim-on` over
+/// the faded engaged fill.
+fn dyn_look(state: WellState, rest: Color, m: &Model) -> WellLook {
+    let look = well_look(state, rest, tint(m));
+    if state.engaged && state.dimmed {
+        let dim_on = theme::palette().bc_dyn_dim_on;
+        WellLook {
+            glyph: dim_on,
+            ..look
+        }
+    } else {
+        look
+    }
+}
+
+/// The Dynamic switch of the block whose top-left pixel is `o`: a 26 × 26 well at
+/// [`k::WELL_DYNAMIC`], r 8, its glyph `dyn` ([`super::icons::DYN`]) at 16 px centred — off in
+/// `--bc-glyph-on`, on engaged; dimmed while the shown band has no gain or is bypassed
+/// ([`dynamics::inactive`]), keeping its state; pointed at by `lit` (no tint while pressed: the
+/// press acts at once).
+fn draw_switch(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
+    let palette = theme::palette();
+    let state = dyn_state(
+        &[PanelButton::Dynamic],
+        m.dynamics.on,
+        dynamics::inactive(m),
+        lit,
+    );
+    let look = dyn_look(state, palette.ink, m);
+    let (x, y) = k::WELL_DYNAMIC;
+    let (s, g) = (k::WELL_SIZE, k::WELL_GLYPH_PX);
+    let at = Point::new(o.x + x, o.y + y);
+    let shape = Path::rounded_rectangle(at, Size::new(s, s), k::WELL_RADIUS.into());
+    frame.fill(&shape, look.fill);
+    if let Some(t) = look.tint {
+        frame.fill(&shape, t);
+    }
+    let box_at = Point::new(at.x + (s - g) / 2.0, at.y + (s - g) / 2.0);
+    let stroke = StrokeRule::PerUnits(glyphs::GLYPH_STROKE, glyphs::GLYPH_UNITS);
+    let glyph = &super::icons::DYN;
+    glyphs::draw(
+        frame,
+        glyph,
+        box_at,
+        Size::new(g, g),
+        stroke,
+        look.glyph,
+        look.fill,
+    );
+}
+
+/// The dynamics section of the block whose top-left pixel is `o` (its 352 px right of the 4c
+/// part): the rule at x 441 on rows 16 … 110 in `--dyn-rule`, 1 px, snapped; the Auto toggle
+/// (`Auto` centred, engaged while on); the detector's segmented well (`Band` 52 · `Free` 48, the
+/// chosen cell a `--c-chip-on` block inset 2, r 6, its word `--c-chip-on-text`, the other
+/// `--bc-text`; pointed at, the tint over the whole well). Inactive ([`dynamics::inactive`]),
+/// every well dims (the block's dimmed rule) and a chosen cell's chip fades, its word `--bc-dyn-dim-on`.
+fn draw_section(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
+    let palette = theme::palette();
+    let roles = palette.dyn_roles(m.accent, tint(m));
+    let x = chrome::snap_line(o.x + dynamics::RULE_X);
+    let (y0, y1) = dynamics::RULE_Y;
+    let rule = Path::line(Point::new(x, o.y + y0), Point::new(x, o.y + y1));
+    let width = crate::chrome::constants::DYN_RULE.0;
+    frame.stroke(
+        &rule,
+        canvas::Stroke::default()
+            .with_color(roles.rule)
+            .with_width(width),
+    );
+    let dimmed = dynamics::inactive(m);
+    let well = |frame: &mut Frame, part: dynamics::Part, look: WellLook| {
+        let [x, y, w, h] = part.rect();
+        let at = Point::new(o.x + x, o.y + y);
+        let shape = Path::rounded_rectangle(at, Size::new(w, h), k::WELL_RADIUS.into());
+        frame.fill(&shape, look.fill);
+        if let Some(t) = look.tint {
+            frame.fill(&shape, t);
+        }
+        (at, Size::new(w, h))
+    };
+    // Auto.
+    let state = dyn_state(&[PanelButton::Auto], m.dynamics.auto, dimmed, lit);
+    let look = dyn_look(state, palette.ink, m);
+    let (at, size) = well(frame, dynamics::Part::Auto, look);
+    let centre = Point::new(at.x + size.width / 2.0, at.y + size.height / 2.0);
+    well_text(frame, k::DYN_AUTO, centre, Alignment::Center, look.glyph);
+    // The detector.
+    let cells = [PanelButton::DetectorBand, PanelButton::DetectorFree];
+    let look = dyn_look(dyn_state(&cells, false, dimmed, lit), palette.ink, m);
+    let (at, size) = well(frame, dynamics::Part::Detector, look);
+    let (band_w, free_w) = dynamics::DETECTOR_CELLS;
+    let words = [(k::DYN_BAND, 0.0, band_w), (k::DYN_FREE, band_w, free_w)];
+    let inset = crate::chrome::constants::DYN_SEG_INSET;
+    for (i, (word, dx, cw)) in words.into_iter().enumerate() {
+        let chosen = (i == 1) == m.dynamics.free;
+        if chosen {
+            let chip_at = Point::new(at.x + dx + inset, at.y + inset);
+            let chip_size = Size::new(cw - 2.0 * inset, size.height - 2.0 * inset);
+            let radius = crate::chrome::constants::DYN_SEG_RADIUS;
+            let chip = Path::rounded_rectangle(chip_at, chip_size, radius.into());
+            let fill = palette.bar_chip_on;
+            frame.fill(
+                &chip,
+                if dimmed {
+                    alpha(fill, theme::DIM)
+                } else {
+                    fill
+                },
+            );
+        }
+        let ink = match (chosen, dimmed) {
+            (true, false) => palette.bar_chip_on_text,
+            (true, true) => roles.dim_on,
+            (false, false) => palette.ink,
+            (false, true) => palette.panel_ink_dim,
+        };
+        let centre = Point::new(at.x + dx + cw / 2.0, at.y + size.height / 2.0);
+        well_text(frame, word, centre, Alignment::Center, ink);
     }
 }
 

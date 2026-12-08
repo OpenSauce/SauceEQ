@@ -6,6 +6,57 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-07
+
+Dynamic EQ: bands that move with the level of the signal.
+
+### Added
+
+- **Dynamic bands:** any band with gain (Bell, the shelves, Tilt Shelf, Even Tilt) can be made
+  dynamic with the band controls' Dynamic switch or the band menu's Dynamic row. Its gain then moves
+  with the level in its own frequency region: one to one above the threshold, up to its range, with
+  a soft knee that widens with the range. A negative range cuts when the signal gets loud, a
+  positive one boosts. The move adds to the band's own gain, so a Tilt Shelf's move is a tilt. The
+  switch works on the whole selection and is one undo step; a band without gain, or a bypassed one,
+  keeps its settings and ignores them.
+- **The dynamics section:** while the shown band is dynamic, the band controls widen to hold Range
+  (−30 to +30 dB, starting at −6 dB), Threshold (−80 to 0 dBFS, starting at −30 dBFS), Attack and
+  Release (0 to 100 %, starting at 50 %), an Auto toggle and the detector's Band / Free choice. Each
+  value works like the band knobs: drag, wheel, Shift for fine steps; a double-click on its number
+  types a value, a double-click elsewhere on it or Ctrl+click (Cmd+click on macOS) resets it; one
+  undo step each. With several bands selected a change moves them all; Range scales the others as
+  the gain knob does. Tab steps through the open fields. For 400 ms after the block changes width, a
+  press on it is ignored, so a quick second click cannot land on a control that moved under the
+  pointer.
+- **Auto threshold** (on for a fresh dynamic band) sets the threshold from the signal's own level;
+  Threshold is dimmed while it is on.
+- **Attack and release** set how fast a band moves toward its target and back. Pointing at either
+  shows the time the band takes to reach 90 % of a move at its shape, frequency and Q.
+- **A Free detector** listens to a region you choose instead of the band's own: its Low and High
+  corners (10 Hz to 20 kHz, starting at 100 Hz and 10 kHz) are set in the dynamics section or by
+  dragging the tabs at the region's corners on the display (a double-click on a tab resets its
+  corner).
+- **A live readout:** the dynamics section shows the band's level, the threshold in use and its
+  move, with a move bar and a level bar, refreshed every 100 ms.
+- **Dynamic bands move on the display:** while audio plays, a dynamic band's curve and fill, and the
+  summed curve, follow its move over a thin outline of where the band sits at rest. The shown band
+  draws its range as a tinted span with a handle at its far end: drag the handle to set the range of
+  the band (or the selection), double-click or Ctrl+click it to reset. A bead rides on the band's
+  column with the move.
+- **Host parameters:** each band has nine dynamics parameters (Dynamic, Auto Threshold, Range,
+  Threshold, Attack, Release, Detector Free, Detector Low, Detector High) that can be automated and
+  undone. Presets, A/B and copy / paste carry them. Sessions saved with earlier versions open with
+  every band static.
+- Help hints cover every dynamics control. A value tooltip widens to fit a long title.
+
+### Performance
+
+- Dynamic bands add no latency, and one band's move never changes another band's. 24 moving dynamic
+  bands fit the real-time budget (about 86 µs per 64-sample block in the all-boosting test case).
+- Filter changes from a band's move are ramped, never stepped, so a moving band does not click; a
+  fast attack on a low or steep band is slowed to what its filter can follow, so it never
+  overshoots.
+
 ## [0.5.1] - 2026-12-07
 
 Hands, part 2: lost mouse releases, overlapping presses, typed-entry odd cases, a value tooltip on

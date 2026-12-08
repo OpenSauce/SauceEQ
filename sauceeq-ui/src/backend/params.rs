@@ -4,7 +4,8 @@
 //! Every provisional value carries a comment saying so and,
 //! where the value is not known yet, why it is provisional.
 
-use sauceeq_dsp::band::{BandId, BandParams, MAX_BANDS, Shape, Slope};
+use sauceeq_dsp::band::{BandId, BandParams, Dynamics, MAX_BANDS, Shape, Slope};
+use sauceeq_dsp::dynamics;
 
 /// One per-band parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -26,11 +27,29 @@ pub enum BandParam {
     Q,
     /// Solo.
     Solo,
+    /// The band is dynamic ([`BandDynamics::on`]).
+    Dynamic,
+    /// The dynamic threshold follows the signal ([`BandDynamics::auto`]).
+    Auto,
+    /// Dynamic range in dB ([`BandDynamics::range_db`]).
+    Range,
+    /// Dynamic threshold in dBFS ([`BandDynamics::threshold_db`]).
+    Threshold,
+    /// Attack in per cent ([`BandDynamics::attack_pct`]).
+    Attack,
+    /// Release in per cent ([`BandDynamics::release_pct`]).
+    Release,
+    /// The detector uses the Free corners ([`BandDynamics::free`]).
+    DetFree,
+    /// The Free detector's low corner in Hz ([`BandDynamics::low_hz`]).
+    DetLow,
+    /// The Free detector's high corner in Hz ([`BandDynamics::high_hz`]).
+    DetHigh,
 }
 
 impl BandParam {
     /// Every band parameter, in emission order.
-    pub const ALL: [BandParam; 8] = [
+    pub const ALL: [BandParam; 17] = [
         BandParam::Used,
         BandParam::Enabled,
         BandParam::Shape,
@@ -39,6 +58,15 @@ impl BandParam {
         BandParam::Gain,
         BandParam::Q,
         BandParam::Solo,
+        BandParam::Dynamic,
+        BandParam::Auto,
+        BandParam::Range,
+        BandParam::Threshold,
+        BandParam::Attack,
+        BandParam::Release,
+        BandParam::DetFree,
+        BandParam::DetLow,
+        BandParam::DetHigh,
     ];
 }
 
@@ -470,11 +498,122 @@ impl Default for BandSlot {
     }
 }
 
+/// One band slot's dynamics settings as the host stores them: the switch, then the eight
+/// settings, which stay as they are while the switch is off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BandDynamics {
+    /// The band is dynamic.
+    pub on: bool,
+    /// The threshold follows the signal instead of `threshold_db`.
+    pub auto: bool,
+    /// Range in dB, −30 … +30 (negative cuts).
+    pub range_db: f64,
+    /// Manual threshold in dBFS, −80 … 0.
+    pub threshold_db: f64,
+    /// Attack in per cent, 0 … 100.
+    pub attack_pct: f64,
+    /// Release in per cent, 0 … 100.
+    pub release_pct: f64,
+    /// The detector uses `low_hz` … `high_hz` instead of following the band.
+    pub free: bool,
+    /// The Free detector's low corner in Hz, 10 … 20000.
+    pub low_hz: f64,
+    /// The Free detector's high corner in Hz, 10 … 20000.
+    pub high_hz: f64,
+}
+
+impl Default for BandDynamics {
+    /// The host defaults: static, Auto on, range −6 dB, threshold −30 dBFS, attack and
+    /// release 50 %, the detector following the band with corners 100 Hz / 10 kHz.
+    fn default() -> Self {
+        BandDynamics {
+            on: false,
+            auto: dynamics::AUTO_DEFAULT,
+            range_db: dynamics::RANGE_DEFAULT_DB,
+            threshold_db: dynamics::THRESHOLD_DEFAULT_DBFS,
+            attack_pct: dynamics::TIME_DEFAULT_PCT,
+            release_pct: dynamics::TIME_DEFAULT_PCT,
+            free: false,
+            low_hz: dynamics::CORNER_LOW_DEFAULT_HZ,
+            high_hz: dynamics::CORNER_HIGH_DEFAULT_HZ,
+        }
+    }
+}
+
+impl BandDynamics {
+    /// Every number brought into its range; NaN becomes the default.
+    #[must_use]
+    pub fn clamp(self) -> BandDynamics {
+        let d = BandDynamics::default();
+        let within = |v: f64, min: f64, max: f64, fallback: f64| {
+            if v.is_nan() {
+                fallback
+            } else {
+                v.clamp(min, max)
+            }
+        };
+        let time = |v| {
+            within(
+                v,
+                dynamics::TIME_MIN_PCT,
+                dynamics::TIME_MAX_PCT,
+                d.attack_pct,
+            )
+        };
+        let corner = |v, fallback| {
+            within(
+                v,
+                dynamics::CORNER_MIN_HZ,
+                dynamics::CORNER_MAX_HZ,
+                fallback,
+            )
+        };
+        BandDynamics {
+            range_db: within(
+                self.range_db,
+                dynamics::RANGE_MIN_DB,
+                dynamics::RANGE_MAX_DB,
+                d.range_db,
+            ),
+            threshold_db: within(
+                self.threshold_db,
+                dynamics::THRESHOLD_MIN_DBFS,
+                dynamics::THRESHOLD_MAX_DBFS,
+                d.threshold_db,
+            ),
+            attack_pct: time(self.attack_pct),
+            release_pct: time(self.release_pct),
+            low_hz: corner(self.low_hz, d.low_hz),
+            high_hz: corner(self.high_hz, d.high_hz),
+            ..self
+        }
+    }
+
+    /// The settings the EQ runs with: `None` while the band is static; else the eight,
+    /// `free` carrying the corners only with Free on, clamped ([`Dynamics::clamp`]).
+    #[must_use]
+    pub fn to_dsp(self) -> Option<Dynamics> {
+        self.on.then(|| {
+            Dynamics {
+                range_db: self.range_db,
+                threshold_db: self.threshold_db,
+                auto: self.auto,
+                attack_pct: self.attack_pct,
+                release_pct: self.release_pct,
+                free: self.free.then_some((self.low_hz, self.high_hz)),
+            }
+            .clamp()
+        })
+    }
+}
+
 /// Snapshot of every parameter the UI mirrors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EqSnapshot {
     /// The 24 band slots, indexed by [`BandId::index`].
     pub bands: [BandSlot; MAX_BANDS],
+    /// Each band slot's dynamics, indexed like `bands` (kept while the slot is unused).
+    pub dynamics: [BandDynamics; MAX_BANDS],
     /// Output section.
     pub output: OutputState,
     /// Analyzer settings.
@@ -490,6 +629,7 @@ impl Default for EqSnapshot {
     fn default() -> Self {
         EqSnapshot {
             bands: [BandSlot::default(); MAX_BANDS],
+            dynamics: [BandDynamics::default(); MAX_BANDS],
             output: OutputState::default(),
             analyzer: AnalyzerSettings::default(),
             display_range: DisplayRange::default(),
@@ -516,6 +656,7 @@ impl EqSnapshot {
         match p {
             ParamId::Band(b, bp) => {
                 let slot = self.band(b);
+                let d = &self.dynamics[b.index()];
                 match bp {
                     BandParam::Used => ParamValue::Bool(slot.used),
                     BandParam::Enabled => ParamValue::Bool(slot.params.enabled),
@@ -525,6 +666,15 @@ impl EqSnapshot {
                     BandParam::Gain => ParamValue::Float(slot.params.gain_db),
                     BandParam::Q => ParamValue::Float(slot.params.q),
                     BandParam::Solo => ParamValue::Bool(slot.solo),
+                    BandParam::Dynamic => ParamValue::Bool(d.on),
+                    BandParam::Auto => ParamValue::Bool(d.auto),
+                    BandParam::Range => ParamValue::Float(d.range_db),
+                    BandParam::Threshold => ParamValue::Float(d.threshold_db),
+                    BandParam::Attack => ParamValue::Float(d.attack_pct),
+                    BandParam::Release => ParamValue::Float(d.release_pct),
+                    BandParam::DetFree => ParamValue::Bool(d.free),
+                    BandParam::DetLow => ParamValue::Float(d.low_hz),
+                    BandParam::DetHigh => ParamValue::Float(d.high_hz),
                 }
             }
             ParamId::Output(op) => {
@@ -578,7 +728,8 @@ impl EqSnapshot {
         }
         match p {
             ParamId::Band(b, bp) => {
-                let slot = self.band_mut(b);
+                let slot = &mut self.bands[b.index()];
+                let d = &mut self.dynamics[b.index()];
                 match (bp, v) {
                     (BandParam::Used, V::Bool(x)) => slot.used = x,
                     (BandParam::Enabled, V::Bool(x)) => slot.params.enabled = x,
@@ -588,6 +739,15 @@ impl EqSnapshot {
                     (BandParam::Gain, V::Float(x)) => slot.params.gain_db = x,
                     (BandParam::Q, V::Float(x)) => slot.params.q = x,
                     (BandParam::Solo, V::Bool(x)) => slot.solo = x,
+                    (BandParam::Dynamic, V::Bool(x)) => d.on = x,
+                    (BandParam::Auto, V::Bool(x)) => d.auto = x,
+                    (BandParam::Range, V::Float(x)) => d.range_db = x,
+                    (BandParam::Threshold, V::Float(x)) => d.threshold_db = x,
+                    (BandParam::Attack, V::Float(x)) => d.attack_pct = x,
+                    (BandParam::Release, V::Float(x)) => d.release_pct = x,
+                    (BandParam::DetFree, V::Bool(x)) => d.free = x,
+                    (BandParam::DetLow, V::Float(x)) => d.low_hz = x,
+                    (BandParam::DetHigh, V::Float(x)) => d.high_hz = x,
                     _ => return false,
                 }
             }
@@ -666,17 +826,19 @@ mod tests {
     #[test]
     fn all_ids_are_unique_and_counted() {
         let ids = ParamId::all();
-        // 24 bands × 8 + 6 output + 7 analyzer + display range + piano.
-        assert_eq!(ParamId::COUNT, 207);
+        // 24 bands × 17 + 6 output + 7 analyzer + display range + piano.
+        assert_eq!(ParamId::COUNT, 423);
         assert_eq!(ids.len(), ParamId::COUNT);
         let set: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(set.len(), ids.len());
         assert_eq!(ids.first(), Some(&ParamId::Band(b(0), BandParam::Used)));
-        assert_eq!(ids[8], ParamId::Band(b(1), BandParam::Used));
-        assert_eq!(ids[191], ParamId::Band(b(23), BandParam::Solo));
-        assert_eq!(ids[192], ParamId::Output(OutputParam::Gain));
-        assert_eq!(ids[198], ParamId::Analyzer(AnalyzerParam::Pre));
-        assert_eq!(ids[205], ParamId::DisplayRange);
+        assert_eq!(ids[17], ParamId::Band(b(1), BandParam::Used));
+        assert_eq!(ids[7], ParamId::Band(b(0), BandParam::Solo));
+        assert_eq!(ids[407], ParamId::Band(b(23), BandParam::DetHigh));
+        assert_eq!(ids[398], ParamId::Band(b(23), BandParam::Solo));
+        assert_eq!(ids[408], ParamId::Output(OutputParam::Gain));
+        assert_eq!(ids[414], ParamId::Analyzer(AnalyzerParam::Pre));
+        assert_eq!(ids[421], ParamId::DisplayRange);
         assert_eq!(ids.last(), Some(&ParamId::PianoDisplay));
     }
 
@@ -880,5 +1042,184 @@ mod tests {
             a.diff(&c),
             vec![ParamId::Band(b(3), BandParam::Gain), ParamId::PianoDisplay]
         );
+    }
+
+    /// The nine dynamics ids of band 3 with a non-default value each.
+    const DYN_WRITES: [(BandParam, ParamValue); 9] = [
+        (BandParam::Dynamic, ParamValue::Bool(true)),
+        (BandParam::Auto, ParamValue::Bool(false)),
+        (BandParam::Range, ParamValue::Float(9.0)),
+        (BandParam::Threshold, ParamValue::Float(-50.0)),
+        (BandParam::Attack, ParamValue::Float(10.0)),
+        (BandParam::Release, ParamValue::Float(90.0)),
+        (BandParam::DetFree, ParamValue::Bool(true)),
+        (BandParam::DetLow, ParamValue::Float(300.0)),
+        (BandParam::DetHigh, ParamValue::Float(3000.0)),
+    ];
+
+    // Each dynamics id stores into its own field of band 3's `dynamics` entry and reads back;
+    // nothing else changes (the slot and every other band stay).
+    #[test]
+    fn dynamics_ids_get_and_set_their_fields() {
+        let mut s = EqSnapshot::default();
+        for (bp, v) in DYN_WRITES {
+            let p = ParamId::Band(b(3), bp);
+            assert!(s.set(p, v), "{bp:?}");
+            assert_eq!(s.get(p), v, "{bp:?}");
+        }
+        let want = BandDynamics {
+            on: true,
+            auto: false,
+            range_db: 9.0,
+            threshold_db: -50.0,
+            attack_pct: 10.0,
+            release_pct: 90.0,
+            free: true,
+            low_hz: 300.0,
+            high_hz: 3000.0,
+        };
+        assert_eq!(s.dynamics[3], want);
+        let mut rest = s.clone();
+        rest.dynamics[3] = BandDynamics::default();
+        assert_eq!(rest, EqSnapshot::default());
+        let changed: Vec<ParamId> = EqSnapshot::default().diff(&s);
+        let named: Vec<ParamId> = DYN_WRITES
+            .iter()
+            .map(|&(bp, _)| ParamId::Band(b(3), bp))
+            .collect();
+        assert_eq!(changed, named);
+    }
+
+    // `set` rejects NaN / ±∞ for the six dynamics numbers and a Float for a switch (and a
+    // Bool for a number), changing nothing.
+    #[test]
+    fn dynamics_set_rejects_non_finite_and_wrong_types() {
+        let mut s = EqSnapshot::default();
+        let floats = [
+            BandParam::Range,
+            BandParam::Threshold,
+            BandParam::Attack,
+            BandParam::Release,
+            BandParam::DetLow,
+            BandParam::DetHigh,
+        ];
+        for bp in floats {
+            let p = ParamId::Band(b(0), bp);
+            for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(!s.set(p, ParamValue::Float(x)), "{bp:?} {x}");
+            }
+            assert!(!s.set(p, ParamValue::Bool(true)), "{bp:?} Bool");
+        }
+        for bp in [BandParam::Dynamic, BandParam::Auto, BandParam::DetFree] {
+            let p = ParamId::Band(b(0), bp);
+            assert!(!s.set(p, ParamValue::Float(1.0)), "{bp:?} Float");
+            assert!(!s.set(p, ParamValue::Int(1)), "{bp:?} Int");
+        }
+        assert_eq!(s, EqSnapshot::default());
+    }
+
+    // The host defaults (Auto on), literally.
+    #[test]
+    fn band_dynamics_default_literals() {
+        let d = BandDynamics::default();
+        assert_eq!(
+            d,
+            BandDynamics {
+                on: false,
+                auto: true,
+                range_db: -6.0,
+                threshold_db: -30.0,
+                attack_pct: 50.0,
+                release_pct: 50.0,
+                free: false,
+                low_hz: 100.0,
+                high_hz: 10_000.0,
+            }
+        );
+        assert!(
+            EqSnapshot::default()
+                .dynamics
+                .iter()
+                .all(|&x| x == BandDynamics::default())
+        );
+    }
+
+    // `to_dsp`: `None` while off; on, the settings with `free` carrying the corners only with
+    // Free on.
+    #[test]
+    fn band_dynamics_to_dsp() {
+        let off = BandDynamics {
+            free: true,
+            range_db: 9.0,
+            ..BandDynamics::default()
+        };
+        assert_eq!(off.to_dsp(), None);
+        let on = BandDynamics { on: true, ..off };
+        assert_eq!(
+            on.to_dsp(),
+            Some(Dynamics {
+                range_db: 9.0,
+                threshold_db: -30.0,
+                auto: true,
+                attack_pct: 50.0,
+                release_pct: 50.0,
+                free: Some((100.0, 10_000.0)),
+            })
+        );
+        let follow = BandDynamics { free: false, ..on };
+        assert_eq!(follow.to_dsp().map(|d| d.free), Some(None));
+        let wild = BandDynamics {
+            on: true,
+            range_db: 99.0,
+            ..BandDynamics::default()
+        };
+        assert_eq!(wild.to_dsp().map(|d| d.range_db), Some(30.0));
+    }
+
+    // `clamp`: every number into its range, NaN to the default; switches untouched.
+    #[test]
+    fn band_dynamics_clamp() {
+        let wild = BandDynamics {
+            on: true,
+            auto: false,
+            range_db: -40.0,
+            threshold_db: 5.0,
+            attack_pct: -1.0,
+            release_pct: 150.0,
+            free: true,
+            low_hz: 5.0,
+            high_hz: 30_000.0,
+        };
+        assert_eq!(
+            wild.clamp(),
+            BandDynamics {
+                on: true,
+                auto: false,
+                range_db: -30.0,
+                threshold_db: 0.0,
+                attack_pct: 0.0,
+                release_pct: 100.0,
+                free: true,
+                low_hz: 10.0,
+                high_hz: 20_000.0,
+            }
+        );
+        let nan = BandDynamics {
+            range_db: f64::NAN,
+            threshold_db: f64::NAN,
+            attack_pct: f64::NAN,
+            release_pct: f64::NAN,
+            low_hz: f64::NAN,
+            high_hz: f64::NAN,
+            ..BandDynamics::default()
+        };
+        assert_eq!(nan.clamp(), BandDynamics::default());
+        let up = BandDynamics {
+            range_db: 31.0,
+            threshold_db: -81.0,
+            ..BandDynamics::default()
+        }
+        .clamp();
+        assert_eq!((up.range_db, up.threshold_db), (30.0, -80.0));
     }
 }

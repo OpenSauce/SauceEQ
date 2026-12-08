@@ -229,9 +229,9 @@ mod b {
     const MODES: [(Mode, &Palette); 2] = [(Mode::Dark, &DARK), (Mode::Light, &LIGHT)];
 
     /// One form — h = 8 + Σ (21 · rows + 4) + 4 · (wells − 1) at the token widths: the
-    /// band menu 150 × 204 (a Low Cut's 183), the background menu 155 × 183, the `?` menu 190 × 75,
+    /// band menu 150 × 225 (a Low Cut's 204), the background menu 155 × 183, the `?` menu 190 × 75,
     /// the shape submenu 150 × 222, the slope submenu 124 × 180 (eight slopes); the band menu's
-    /// wells x 4 … 146 at y 4 … 50, 54 … 100, 104 … 171, 175 … 200.
+    /// wells x 4 … 146 at y 4 … 71, 75 … 121, 125 … 192, 196 … 221.
     #[test]
     fn list_one_form_heights() {
         crate::theme::load_fonts();
@@ -244,10 +244,10 @@ mod b {
         let eq = shell.app.state();
         let band = eq.used_bands()[0];
         let band_rows = items::rows(eq, Target::Band(band));
-        assert_eq!(size(&band_rows), (150.0, 204.0), "the band menu");
+        assert_eq!(size(&band_rows), (150.0, 225.0), "the band menu");
         let low_cut = Shell::with(BandParams::default_for(Shape::LowCut), Mode::Dark);
         let cut_rows = items::rows(low_cut.app.state(), Target::Band(band));
-        assert_eq!(size(&cut_rows), (150.0, 183.0), "a Low Cut's");
+        assert_eq!(size(&cut_rows), (150.0, 204.0), "a Low Cut's");
         let background = items::rows(eq, Target::Background);
         assert_eq!(size(&background), (155.0, 183.0), "the background menu");
         let help = items::rows(eq, Target::Help(Some(Lists::fresh())));
@@ -258,10 +258,10 @@ mod b {
         let items = items::menu_items(&band_rows);
         let wells = list::wells(
             p.lists.form(),
-            Rectangle::new(Point::ORIGIN, Size::new(150.0, 204.0)),
+            Rectangle::new(Point::ORIGIN, Size::new(150.0, 225.0)),
             &items,
         );
-        let want = [(4.0, 46.0), (54.0, 46.0), (104.0, 67.0), (175.0, 25.0)]
+        let want = [(4.0, 67.0), (75.0, 46.0), (125.0, 67.0), (196.0, 25.0)]
             .map(|(y, h)| Rectangle::new(Point::new(4.0, y), Size::new(142.0, h)));
         assert_eq!(wells, want);
     }
@@ -363,8 +363,8 @@ mod b {
                     "{mode:?}: no fill"
                 );
             }
-            // The gap under the first well: block y 50 … 53, list x 8 … 141.
-            for dy in 50..54 {
+            // The gap under the first well: block y 71 … 74, list x 8 … 141.
+            for dy in 71..75 {
                 for dx in 8..142 {
                     let at = (place.outer.x + dx as f32, place.outer.y + dy as f32);
                     assert_eq!(px(&img, at), rgb(p.menu_bg), "{mode:?}: the gap at {at:?}");
@@ -828,9 +828,10 @@ mod b {
     /// undo state, no parameter change, and the list stays open. Pressing on a row's first or last
     /// column (list x 6, w − 7) or its first or last pixel row runs that row's command. The rows
     /// tested are the band menu's `Bypass`, `Flip gain` and `Delete` and the shape submenu's
-    /// `Low Shelf`. The offsets are the clause's: the band menu is 150 × 204,
-    /// with rows from y 6 at the 21 pitch in wells y 4 … 49, 54 … 99, 104 … 170 and 175 … 199,
-    /// separators at y 48, 98 and 169; the shape submenu is 150 × 222, ten rows in one well.
+    /// `Low Shelf`. The offsets are the clause's: the band menu is 150 × 225 (`Bypass`,
+    /// `Dynamic`, `Flip gain` in its first well),
+    /// with rows from y 6 at the 21 pitch in wells y 4 … 70, 75 … 120, 125 … 191 and 196 … 220,
+    /// separators at y 69, 119 and 190; the shape submenu is 150 × 222, ten rows in one well.
     #[test]
     fn list_press_areas_on_the_product() {
         crate::theme::load_fonts();
@@ -866,7 +867,7 @@ mod b {
         let mut shell = Shell::with(bell(), Mode::Dark);
         let (rows, laid, place) = shell.band_menu();
         let o = place.outer;
-        assert_eq!((o.width, o.height), (150.0, 204.0));
+        assert_eq!((o.width, o.height), (150.0, 225.0));
         let rects = place.rows(&laid);
         let seps: Vec<f32> = (0..rows.len())
             .filter(|&i| rows[i].label().is_none())
@@ -875,16 +876,16 @@ mod b {
                 rects[i].y - o.y
             })
             .collect();
-        assert_eq!(seps, [48.0, 98.0, 169.0]);
+        assert_eq!(seps, [69.0, 119.0, 190.0]);
         let pads = [
             ((2.0, 16.0), "the block's pad, left"),
             ((147.0, 16.0), "the block's pad, right"),
             ((75.0, 2.0), "the block's pad, top"),
-            ((75.0, 201.0), "the block's pad, bottom"),
+            ((75.0, 222.0), "the block's pad, bottom"),
             ((5.0, 16.0), "a well's pad, left"),
             ((144.0, 16.0), "a well's pad, right"),
             ((75.0, 5.0), "a well's pad, a row's top − 1"),
-            ((75.0, 198.0), "a well's pad, its last row + 1"),
+            ((75.0, 219.0), "a well's pad, its last row + 1"),
         ];
         for ((dx, dy), what) in pads {
             nothing(&mut shell, at(o, dx, dy), what);
@@ -897,25 +898,26 @@ mod b {
 
         // The band menu: a row's first and last column and pixel row run its command.
         assert_eq!(rows[0].command(), Some(Command::Bypass));
-        assert_eq!(rows[1].command(), Some(Command::InvertGain));
+        assert_eq!(rows[1].command(), Some(Command::Dynamic));
+        assert_eq!(rows[2].command(), Some(Command::InvertGain));
         for (dx, dy) in [(6.0, 16.0), (143.0, 16.0), (75.0, 6.0), (75.0, 26.0)] {
             assert!(!command(dx, dy).params.enabled, "Bypass at ({dx}, {dy})");
         }
-        for dy in [27.0, 47.0] {
+        for dy in [48.0, 68.0] {
             assert_eq!(command(75.0, dy).params.gain_db, -6.0, "Flip gain at {dy}");
         }
-        assert_eq!(rows[10].command(), Some(Command::Delete));
-        for dy in [177.0, 197.0] {
+        assert_eq!(rows[11].command(), Some(Command::Delete));
+        for dy in [198.0, 218.0] {
             assert!(!command(75.0, dy).used, "Delete at {dy}");
         }
 
-        // The shape submenu, opened by pointing at the `Shape` row (y 56 … 76).
+        // The shape submenu, opened by pointing at the `Shape` row (y 77 … 97).
         let shape_i = index(&rows, items::SHAPE);
         let sub_rows = rows[shape_i].submenu().expect("the shape submenu");
         assert_eq!(sub_rows[1].command(), Some(Command::Shape(Shape::LowShelf)));
         let open_sub = |s: &mut Shell| {
             let (_, _, place) = s.menu(None);
-            s.to(at(place.outer, 75.0, 66.0));
+            s.to(at(place.outer, 75.0, 87.0));
             let (_, _, place) = s.menu(Some(shape_i));
             place.sub.expect("the submenu is open").1
         };
@@ -1100,11 +1102,11 @@ mod b {
                 && o.y + o.height <= window.height - 4.0
         }
 
-        /// The band menu (Bell 150 × 204, Low Cut 150 × 183): from a dot, down while
-        /// the press ≤ H − 208 (504; a Low Cut's 525) with the box above, up while it is ≥ 208
+        /// The band menu (Bell 150 × 225, Low Cut 150 × 204): from a dot, down while
+        /// the press ≤ H − 229 (483; a Low Cut's 504) with the box above, up while it is ≥ 229
         /// with the box below, flipped left past W − 4 (press x > 1033), beside the box (its
         /// right edge + 4, else its left edge − 4) when that side has no room, its top the press
-        /// row then the window margin; H 384: down while the press ≤ 176. From the button: its top 2 px
+        /// row then the window margin; H 384: down while the press ≤ 155. From the button: its top 2 px
         /// under the box, its left at box x 106; over the box (bottom = its top − 2) with no room
         /// below; flipped to the button's right edge past W − 4; beside with no room either way.
         /// Never on the box, always 4 px inside.
@@ -1113,8 +1115,8 @@ mod b {
             crate::theme::load_fonts();
             let bell = band_laid(bell());
             let cut = band_laid(BandParams::default_for(Shape::LowCut));
-            assert_eq!(bell.size(), Size::new(150.0, 204.0));
-            assert_eq!(cut.size(), Size::new(150.0, 183.0));
+            assert_eq!(bell.size(), Size::new(150.0, 225.0));
+            assert_eq!(cut.size(), Size::new(150.0, 204.0));
             let (above, below) = (boxed(300.0, 400.0, false), boxed(300.0, 230.0, true));
             let (right, far) = (boxed(900.0, 230.0, false), boxed(1000.0, 120.0, true));
             let (low, small) = (boxed(300.0, 460.0, false), boxed(300.0, 100.0, false));
@@ -1124,16 +1126,16 @@ mod b {
             // (what, menu, the pressed pixel, window, box, the menu's top-left)
             let cases = [
                 (
-                    "down at H − 208",
+                    "down at H − 229",
                     b,
-                    [320.0, 504.0],
+                    [320.0, 483.0],
                     w,
                     above,
-                    [320.0, 504.0],
+                    [320.0, 483.0],
                 ),
-                ("beside at 505", b, [320.0, 505.0], w, above, [430.0, 504.0]),
-                ("up at 208", b, [320.0, 208.0], w, below, [320.0, 4.0]),
-                ("beside at 207", b, [320.0, 207.0], w, below, [430.0, 207.0]),
+                ("beside at 484", b, [320.0, 484.0], w, above, [430.0, 483.0]),
+                ("up at 229", b, [320.0, 229.0], w, below, [320.0, 4.0]),
+                ("beside at 228", b, [320.0, 228.0], w, below, [430.0, 228.0]),
                 (
                     "down at x 1033",
                     b,
@@ -1159,36 +1161,36 @@ mod b {
                     [846.0, 100.0],
                 ),
                 (
-                    "Low Cut down at 525",
+                    "Low Cut down at 504",
                     c,
-                    [320.0, 525.0],
+                    [320.0, 504.0],
                     w,
                     above,
-                    [320.0, 525.0],
+                    [320.0, 504.0],
                 ),
                 (
-                    "Low Cut beside at 526",
+                    "Low Cut beside at 505",
                     c,
-                    [320.0, 526.0],
+                    [320.0, 505.0],
                     w,
                     above,
-                    [430.0, 525.0],
+                    [430.0, 504.0],
                 ),
                 (
-                    "H 384: down at 176",
+                    "H 384: down at 155",
                     b,
-                    [320.0, 176.0],
+                    [320.0, 155.0],
                     s,
                     small,
-                    [320.0, 176.0],
+                    [320.0, 155.0],
                 ),
                 (
-                    "H 384: beside at 177",
+                    "H 384: beside at 156",
                     b,
-                    [320.0, 177.0],
+                    [320.0, 156.0],
                     s,
                     small,
-                    [430.0, 176.0],
+                    [430.0, 155.0],
                 ),
                 (
                     "button: under the box",
@@ -1204,7 +1206,7 @@ mod b {
                     [406.0, 510.0],
                     w,
                     low,
-                    [406.0, 254.0],
+                    [406.0, 233.0],
                 ),
                 (
                     "button: flipped left",
@@ -1220,7 +1222,7 @@ mod b {
                     [406.0, 210.0],
                     s,
                     tight,
-                    [430.0, 176.0],
+                    [430.0, 155.0],
                 ),
             ];
             for (what, laid, [x, y], window, shown, [left, top]) in cases {
@@ -1233,7 +1235,7 @@ mod b {
             // No box shown (the `Hover box` switch off): at the press, as the background menu.
             assert_eq!(
                 at(&bell, (320.0, 505.0), WINDOW, None),
-                r(320.0, 301.0, 150.0, 204.0)
+                r(320.0, 280.0, 150.0, 225.0)
             );
         }
 
@@ -1342,7 +1344,7 @@ mod b {
             let b = shown.rect;
             assert_eq!(
                 place.outer,
-                r(button.x, b.y + b.height + 2.0, 150.0, 204.0),
+                r(button.x, b.y + b.height + 2.0, 150.0, 225.0),
                 "under the box"
             );
         }
@@ -1422,8 +1424,8 @@ mod b {
             }
             // Past W − 4: 2 px left of the parent block.
             let laid = band_laid(bell());
-            let outer = r(1033.0, 200.0, 150.0, 204.0);
-            let (_, sub) = Place::around(outer, &laid, Some(3), WINDOW)
+            let outer = r(1033.0, 200.0, 150.0, 225.0);
+            let (_, sub) = Place::around(outer, &laid, Some(4), WINDOW)
                 .sub
                 .expect("open");
             assert_eq!(sub.x + sub.width, 1033.0 - 2.0, "2 px left");
@@ -1431,8 +1433,8 @@ mod b {
             // puts its right edge exactly on W − 4 (881 + 150 + 2 + 150) and it stays right; at
             // x 882 it would pass W − 4 by 1 px and flips 2 px left.
             let sub_at = |x: f32| {
-                let outer = r(x, 200.0, 150.0, 204.0);
-                let (_, sub) = Place::around(outer, &laid, Some(3), WINDOW)
+                let outer = r(x, 200.0, 150.0, 225.0);
+                let (_, sub) = Place::around(outer, &laid, Some(4), WINDOW)
                     .sub
                     .expect("open");
                 sub
@@ -1884,9 +1886,10 @@ mod b {
             }
         }
 
-        /// The band menu's four wells `Bypass`, `Flip gain` · `Shape` ▸, `Slope` ▸ ·
+        /// The band menu's four wells `Bypass`, `Dynamic`, `Flip gain` · `Shape` ▸, `Slope` ▸ ·
         /// `Cut`, `Copy`, `Paste` · `Delete`; `Paste` disabled until a Copy; a Low Cut drops
-        /// `Flip gain`; a shape with no slope (`Even Tilt`) has its `Slope` ▸ disabled.
+        /// `Flip gain` and keeps `Dynamic` disabled; a shape with no slope (`Even Tilt`) has its
+        /// `Slope` ▸ disabled.
         #[test]
         fn band_menu_list() {
             let eq = eq_with(bell());
@@ -1895,6 +1898,7 @@ mod b {
             let labels: Vec<_> = rows.iter().map(Row::label).collect();
             let want = [
                 Some("Bypass"),
+                Some("Dynamic"),
                 Some("Flip gain"),
                 None,
                 Some("Shape"),
@@ -1909,7 +1913,7 @@ mod b {
             assert_eq!(labels, want);
             let paste = index(&rows, items::PASTE);
             assert_eq!(rows[paste].command(), None, "Paste disabled before a Copy");
-            let copied = items::band_rows(&eq, band, &[bell()]);
+            let copied = items::band_rows(&eq, band, &[bell().into()]);
             assert_eq!(
                 copied[paste].command(),
                 Some(Command::Paste),
@@ -1918,6 +1922,11 @@ mod b {
             let cut = eq_with(BandParams::default_for(Shape::LowCut));
             let rows = items::band_rows(&cut, band, &[]);
             assert!(!rows.iter().any(|r| r.label() == Some("Flip gain")));
+            assert_eq!(
+                rows[index(&rows, items::DYNAMIC)].command(),
+                None,
+                "Dynamic disabled on a Low Cut"
+            );
             let tilt = eq_with(BandParams::default_for(Shape::FlatTilt));
             let rows = items::band_rows(&tilt, band, &[]);
             assert_eq!(
@@ -2026,7 +2035,7 @@ mod b {
             );
             let paste = index(&rows, items::PASTE);
             assert_eq!(rows[paste].command(), None, "before a Copy");
-            let copied = items::background_rows(&eq, &[bell()]);
+            let copied = items::background_rows(&eq, &[bell().into()]);
             assert_eq!(
                 copied[paste].command(),
                 Some(Command::Paste),
@@ -2062,7 +2071,7 @@ mod b {
                 enabled.is_empty(),
                 "all disabled before a Copy: {enabled:?}"
             );
-            let copied = items::background_rows(&none, &[bell()]);
+            let copied = items::background_rows(&none, &[bell().into()]);
             let enabled: Vec<_> = copied.iter().filter_map(Row::command).collect();
             assert_eq!(enabled, [Command::Paste], "only Paste after a Copy");
             for (mode, p) in MODES {

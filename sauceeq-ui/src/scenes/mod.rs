@@ -20,6 +20,9 @@ pub mod edge_dots;
 pub mod entry_states;
 pub mod knob_states;
 pub mod overlay_states;
+pub mod panel_dyn;
+#[cfg(all(test, feature = "render"))]
+mod panel_dyn_tests;
 #[cfg(all(test, feature = "render"))]
 mod preset_tag_tests;
 #[cfg(feature = "render")]
@@ -61,6 +64,9 @@ pub struct SceneState {
     pub cursor: Option<Point>,
     /// Parameter values the scene's [`MockBackend`] starts with.
     pub snapshot: EqSnapshot,
+    /// The live dynamics values the scene's [`MockBackend`] reports for these bands, read by
+    /// the settle's frame ticks (the band controls' live line and bars); empty: none.
+    pub live: Vec<(BandId, crate::backend::DynamicsLive)>,
     /// Bands to select, as a set: the first is selected with
     /// [`EqState::select_only`](crate::model::EqState::select_only) (it
     /// becomes the anchor), the rest are added. Every entry must be a used
@@ -100,6 +106,9 @@ pub struct SceneState {
     /// The spectrum's colour style the scene's app draws in (its settings); Two-tone, the
     /// default, in every scene but the style scenes ([`analyzer_style`]).
     pub analyzer_style: crate::graph::draw::analyzer::AnalyzerStyle,
+    /// The moves (dB) the scene's [`MockBackend`] reports for these bands, read by the frame
+    /// ticks of the settle; empty (every scene but the dynamic ones): nothing reported.
+    pub dyn_moves: Vec<(BandId, f64)>,
 }
 
 /// A user action a scene replays, as the widgets publish it.
@@ -405,6 +414,9 @@ impl Scene {
         debug_assert_eq!(self.check(), Ok(()), "invalid scene definition");
         let backend = MockBackend::new(self.state.snapshot.clone());
         backend.set_monitor_size(self.state.monitor);
+        for &(band, live) in &self.state.live {
+            backend.set_dynamics_live(band, Some(live));
+        }
         if let Some(window) = self.state.window {
             backend.set_window_state(window);
         }
@@ -431,6 +443,18 @@ impl Scene {
             }
         }
         self.replay_steps(&mut app);
+        for &(band, move_db) in &self.state.dyn_moves {
+            let live = crate::backend::DynamicsLive {
+                move_db,
+                level_dbfs: -18.0,
+                threshold_dbfs: -30.0,
+            };
+            backend.set_dynamics_live(band, Some(live));
+        }
+        if !self.state.dyn_moves.is_empty() {
+            // The frame ticks read the reported moves.
+            crate::param_display::run_out_fade(&mut app);
+        }
         self.settle(&mut app);
         // After the settle: its ticks run on the wall clock (`param_display::run_out_fade`) and
         // would move a running meter.
@@ -2160,6 +2184,30 @@ pub fn all() -> Vec<Scene> {
         bypass_restored,
         hp_12db_100hz_bypassed(),
         panel_multi_two(),
+        // The band controls of a dynamic band (`panel-dyn-*`).
+        panel_dyn::scene("panel-dyn-moving"),
+        panel_dyn::scene("panel-dyn-rest"),
+        panel_dyn::scene("panel-dyn-over"),
+        panel_dyn::scene("panel-dyn-knee"),
+        panel_dyn::scene("panel-dyn-under"),
+        panel_dyn::scene("panel-dyn-boost"),
+        panel_dyn::scene("panel-dyn-zero"),
+        panel_dyn::scene("panel-dyn-free"),
+        panel_dyn::scene("panel-dyn-crossed"),
+        panel_dyn::scene("panel-dyn-low-corner"),
+        panel_dyn::scene("panel-dyn-gainless"),
+        panel_dyn::scene("panel-dyn-bypassed"),
+        panel_dyn::scene("panel-dyn-several"),
+        panel_dyn::scene("panel-dyn-low-shelf"),
+        panel_dyn::scene("panel-dyn-high-shelf"),
+        panel_dyn::scene("panel-dyn-tilt-shelf"),
+        panel_dyn::scene("panel-dyn-even-tilt"),
+        panel_dyn::scene("panel-dyn-global-bypass"),
+        panel_dyn::scene("panel-dyn-depth-0"),
+        panel_dyn::scene("panel-dyn-off"),
+        panel_dyn::scene("panel-dyn-920x384"),
+        panel_dyn::scene("panel-dyn-150"),
+        panel_dyn::scene("panel-dyn-band-menu"),
         analyzer_pink(),
         analyzer_form(true, false),
         analyzer_form(false, true),
@@ -2231,6 +2279,189 @@ pub fn all() -> Vec<Scene> {
         analyzer_panel_open(),
         analyzer_list_open(),
     ]
+    .into_iter()
+    .chain(dyn_scenes())
+    .collect()
+}
+
+/// A dynamic band on the product's plot at display 12: `bands` as `(index, slot, range dB)`,
+/// each dynamic, the first selected (shown), with the backend reporting `moves`.
+fn dyn_scene(
+    id: &'static str,
+    bands: &[(u8, BandSlot, f64)],
+    moves: &[(u8, f64)],
+    edit: impl FnOnce(&mut SceneState),
+) -> Scene {
+    let mut snapshot = EqSnapshot::default();
+    for &(i, slot, range_db) in bands {
+        snapshot.bands[usize::from(i)] = slot;
+        snapshot.dynamics[usize::from(i)].on = true;
+        snapshot.dynamics[usize::from(i)].range_db = range_db;
+    }
+    let mut state = SceneState {
+        snapshot,
+        selection: bands.first().map(|b| band_id(b.0)).into_iter().collect(),
+        dyn_moves: moves.iter().map(|&(i, m)| (band_id(i), m)).collect(),
+        ..SceneState::default()
+    };
+    edit(&mut state);
+    Scene {
+        id,
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state,
+        demo: None,
+        regions: &Regions::PRODUCT,
+    }
+}
+
+/// The dynamic band's scenes (`dyn-*`): band 2 a Bell at 1 kHz unless named otherwise.
+///
+/// - `dyn-rest`: +6 dB, range −9, nothing reported: span, its dashed far edge, the handle on its
+///   true row, the bead parked hollow 14 px under the node.
+/// - `dyn-move`: the same moved −6 dB: the curve and its fill at 0 dB over the static reference,
+///   the summed curve with it, the bead filled at the moved place.
+/// - `dyn-pin-box`: −1 dB, range −3: the handle's place lies on the hover box's rows (box
+///   below), pinned 82 px under the node with its notch up.
+/// - `dyn-pin-block`: −6 dB, range −20: pinned 8 px over the band controls' block, notch down.
+/// - `dyn-pin-edge`: display 3, +2 dB, range +20: pinned at the plot's top + 7, notch up.
+/// - `dyn-free`: `dyn-move` with a Free detector 300 Hz … 3 kHz: the region and its dashed
+///   corner lines under the fills, the `[` and `]` tabs.
+/// - `dyn-free-zoomed`: `dyn-free` with corners 100 Hz / 10 kHz in a view zoomed on 1 kHz
+///   (a 150 px strip drag): both tabs pinned 7 px in with an outward chevron, the region to the
+///   edges.
+/// - `dyn-several`: band 2 shown and moving, band 4 (5 kHz +4 dB) moving and not selected, band 1
+///   (120 Hz) bypassed — its bead dimmed and parked — and band 3 a Notch (no gain: nothing).
+/// - `dyn-solo`: `dyn-several` with band 4 soloed: the others dim, band 4 keeps its pieces.
+/// - `dyn-global-bypass`: `dyn-several` with the plug-in bypassed: everything dims, every curve
+///   static, every bead parked.
+/// - `dyn-depth-0`: `dyn-move` at Depth 0: curves flat, no span or handle, the bead parked.
+/// - `dyn-tail`: `dyn-move` with Dynamic switched off while the move releases: the moved curve
+///   and the filled bead, no span or handle.
+/// - `dyn-range-used`: `dyn-move` with the move at the whole range (−9): the curve on the span's
+///   far edge, the bead on it.
+/// - `dyn-bead-parked`: `dyn-move` with a move of −0.5 (8 px): the bead filled but parked 14 px
+///   under the node.
+/// - `dyn-free-crossed`: `dyn-free` with the corners crossed (3 kHz low, 300 Hz high): `]` left
+///   of `[` (it reads `][`), the region between the two columns.
+/// - `dyn-bypassed`: `dyn-move` with band 2 bypassed and shown: curve static, no span or handle,
+///   the bead dimmed and parked.
+/// - `dyn-handle-pointed`: `dyn-rest` with the pointer on the handle: its ring.
+/// - `dyn-handle-dragged`: `dyn-rest` with the handle pressed and dragged 30 px down, held: ring
+///   and pill filled, the range 30 px further.
+/// - `dyn-tab-pointed`: `dyn-rest` with a Free detector 300 Hz … 3 kHz and the pointer on the low
+///   tab: its ring.
+/// - `dyn-tab-dragged`: the same with the low tab pressed and dragged 30 px left, held: ring and
+///   tab filled, the low corner 30 px lower.
+#[must_use]
+pub fn dyn_scenes() -> Vec<Scene> {
+    let bell = |gain_db: f64| band(Shape::Bell, 12.0, 1000.0, gain_db, 1.0);
+    let b2 = |gain_db: f64, range_db: f64| [(1u8, bell(gain_db), range_db)];
+    let free = |lo: f64, hi: f64| {
+        move |s: &mut SceneState| {
+            let d = &mut s.snapshot.dynamics[1];
+            (d.free, d.low_hz, d.high_hz) = (true, lo, hi);
+        }
+    };
+    let mut bypassed = band(Shape::Bell, 12.0, 120.0, 4.0, 1.0);
+    bypassed.params.enabled = false;
+    let several = [
+        (1u8, bell(6.0), -9.0),
+        (3, band(Shape::Bell, 12.0, 5000.0, 4.0, 1.4), -8.0),
+        (0, bypassed, -6.0),
+        (2, band(Shape::Notch, 12.0, 300.0, 0.0, 4.0), -6.0),
+    ];
+    let several_moves = [(1u8, -6.0), (3, -5.0), (0, -4.0)];
+    vec![
+        dyn_scene("dyn-rest", &b2(6.0, -9.0), &[], |_| {}),
+        dyn_scene("dyn-move", &b2(6.0, -9.0), &[(1, -6.0)], |_| {}),
+        dyn_scene("dyn-pin-box", &b2(-1.0, -3.0), &[], |_| {}),
+        dyn_scene("dyn-pin-block", &b2(-6.0, -20.0), &[], |_| {}),
+        dyn_scene("dyn-pin-edge", &b2(2.0, 20.0), &[], |s| {
+            s.snapshot.display_range = DisplayRange::Db3;
+        }),
+        dyn_scene(
+            "dyn-free",
+            &b2(6.0, -9.0),
+            &[(1, -6.0)],
+            free(300.0, 3000.0),
+        ),
+        dyn_scene("dyn-free-zoomed", &b2(6.0, -9.0), &[(1, -6.0)], |s| {
+            free(100.0, 10_000.0)(s);
+            let from = zoom_1k_press_in(PRODUCT_SIZE);
+            let to = Point::new(from.x, from.y - 150.0);
+            s.steps = vec![Step::Drag { from, to }];
+        }),
+        dyn_scene("dyn-several", &several, &several_moves, |_| {}),
+        dyn_scene("dyn-solo", &several, &several_moves, |s| {
+            s.snapshot.bands[3].solo = true;
+        }),
+        dyn_scene("dyn-global-bypass", &several, &several_moves, |s| {
+            s.snapshot.output.bypass = true;
+        }),
+        dyn_scene("dyn-depth-0", &b2(6.0, -9.0), &[(1, -6.0)], |s| {
+            s.snapshot.output.gain_scale = 0.0;
+        }),
+        dyn_scene("dyn-tail", &b2(6.0, -9.0), &[(1, -4.0)], |s| {
+            s.snapshot.dynamics[1].on = false;
+        }),
+        dyn_scene("dyn-range-used", &b2(6.0, -9.0), &[(1, -9.0)], |_| {}),
+        dyn_scene("dyn-bead-parked", &b2(6.0, -9.0), &[(1, -0.5)], |_| {}),
+        dyn_scene(
+            "dyn-free-crossed",
+            &b2(6.0, -9.0),
+            &[(1, -6.0)],
+            free(3000.0, 300.0),
+        ),
+        dyn_scene("dyn-bypassed", &b2(6.0, -9.0), &[(1, -6.0)], |s| {
+            s.snapshot.bands[1].params.enabled = false;
+        }),
+        dyn_scene("dyn-handle-pointed", &b2(6.0, -9.0), &[], |s| {
+            s.cursor = Some(dyn_piece_at(s, None));
+        }),
+        dyn_scene("dyn-handle-dragged", &b2(6.0, -9.0), &[], |s| {
+            let from = dyn_piece_at(s, None);
+            let to = Point::new(from.x, from.y + 30.0);
+            (s.cursor, s.steps) = (Some(to), vec![Step::HeldDrag { from, to }]);
+        }),
+        dyn_scene("dyn-tab-pointed", &b2(6.0, -9.0), &[], |s| {
+            free(300.0, 3000.0)(s);
+            s.cursor = Some(dyn_piece_at(s, Some(true)));
+        }),
+        dyn_scene("dyn-tab-dragged", &b2(6.0, -9.0), &[], |s| {
+            free(300.0, 3000.0)(s);
+            let from = dyn_piece_at(s, Some(true));
+            let to = Point::new(from.x - 30.0, from.y);
+            (s.cursor, s.steps) = (Some(to), vec![Step::HeldDrag { from, to }]);
+        }),
+    ]
+}
+
+/// The pointer on the centre of the scene's shown band's range handle (`tab` `None`) or of its
+/// low (`Some(true)`) or high Free tab, in the product window: the places the display draws and
+/// presses from (`graph::dynamics`), on the scene's snapshot and selection.
+fn dyn_piece_at(s: &SceneState, tab: Option<bool>) -> Point {
+    use crate::graph::dynamics as places;
+    use crate::graph::layout::{FreqView, Layout};
+    let mut eq = crate::model::EqState::new(s.snapshot.clone());
+    if let Some(&band) = s.selection.first() {
+        eq.select_only(band);
+    }
+    let range = s.snapshot.display_range;
+    let layout = Layout::new(PRODUCT_SIZE, &Regions::PRODUCT, range, FreqView::full());
+    let bands = crate::graph::placed_bands(&eq);
+    // The places are canvas coordinates (a pixel's centre at index + 0.5).
+    let centre = match tab {
+        None => places::handle(&layout, &bands, places::block(&layout, &bands)).map(|h| h.at),
+        Some(low) => places::detector(&layout, &bands).map(|d| {
+            let t = d.tabs[usize::from(!low)];
+            let row =
+                layout.plot_top() + crate::graph::interaction::constants::TAB_GRAB_CENTRE_BELOW_TOP;
+            Point::new(t.x, row as f32 + 0.5)
+        }),
+    };
+    let c = centre.expect("a dynamic piece to point at");
+    Point::new(c.x - 0.5, c.y - 0.5)
 }
 
 /// The files `preset-list-open` lists: three that read, one long name cut in its row (P-4), and

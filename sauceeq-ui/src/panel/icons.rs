@@ -174,3 +174,22 @@ pub fn draw(frame: &mut Frame, prims: &[Prim], colour: Color) {
         }
     }
 }
+
+/// The Dynamic switch's glyph `dyn` (SauceEQ's own): a hump under a level bar, 16 × 16 units,
+/// both parts stroked by the glyph rule (`--sw-glyph`, round caps).
+pub static DYN: crate::glyphs::Glyph = crate::glyphs::Glyph::new(
+    16.0,
+    16.0,
+    &[
+        dyn_part("M1.8 12.6 C4.6 12.6 5.6 7.2 8 7.2 C10.4 7.2 11.4 12.6 14.2 12.6"),
+        dyn_part("M4.6 3.2 L11.4 3.2"),
+    ],
+);
+
+/// A stroked part of [`DYN`].
+const fn dyn_part(data: &'static str) -> crate::glyphs::Part {
+    crate::glyphs::Part {
+        shape: crate::glyphs::Shape::Path(data),
+        paint: crate::glyphs::Paint::Stroke,
+    }
+}

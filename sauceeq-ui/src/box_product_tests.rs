@@ -737,6 +737,8 @@ fn scenes_with_a_box() {
     let expected = [
         "bell-1k-plus6-selected",
         "bell-1k-hover",
+        // The band menu opened on a dynamic band's dot: the band is hovered.
+        "panel-dyn-band-menu",
         "hp-48db-80hz",
         "paramdisplay-below",
         "paramdisplay-clamped-right",

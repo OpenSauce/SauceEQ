@@ -28,7 +28,7 @@ const SMALL: Size = Size::new(920.0, 384.0);
 
 /// Every id's text and its line count at the 111 px column (1: a one-line hint).
 #[rustfmt::skip]
-const WORDS: [(Hint, &str, usize); 45] = [
+const WORDS: [(Hint, &str, usize); 56] = [
     (Hint::W110, "Undoes the last change (Ctrl+Z).", 1),
     (Hint::W111, "Redoes the last undone change (Ctrl+Y or Ctrl+Shift+Z).", 4),
     (Hint::W112, "A/B. Two slots, each with its own settings; click to switch.", 4),
@@ -74,6 +74,17 @@ const WORDS: [(Hint, &str, usize); 45] = [
     (Hint::W168, "Shape. Click for every shape (Ctrl+Alt+click on its dot steps it).", 4),
     (Hint::W169, "Peak level. The highest level so far; click to reset it.", 3),
     (Hint::W170, "Frequency scale. Drag to zoom and pan; double-click shows all.", 4),
+    (Hint::W172, "Dynamic. The gain follows the level above a threshold.", 3),
+    (Hint::W174, "Range. How far the gain may move: below 0 cuts, above boosts.", 4),
+    (Hint::W176, "Auto. The threshold follows the signal by itself.", 3),
+    (Hint::W178, "Threshold. The level above which the gain moves.", 3),
+    (Hint::W180, "Attack. How fast the gain moves once over the threshold.", 4),
+    (Hint::W182, "Release. How fast the gain comes back.", 3),
+    (Hint::W184, "Detector. What the band listens to: its own area or a free range.", 4),
+    (Hint::W185, "Low corner. Where the free range starts.", 3),
+    (Hint::W186, "High corner. Where the free range ends.", 3),
+    (Hint::W189Low, "Low corner. At or above high, the detector hears a narrow band.", 4),
+    (Hint::W189High, "High corner. At or below low, the detector hears a narrow band.", 4),
 ];
 
 /// The table holds every id once, with its approved text and form; each fits at most 4 lines at
@@ -386,6 +397,21 @@ fn every_hint_found_inside_the_window_off_its_control() {
         let light = SauceApp::new(Arc::new(MockBackend::new(EqSnapshot::default())))
             .with_mode(theme::Mode::Light);
         count(sweep(&light, window));
+        // A dynamic band's section, Auto off and Free, then with its corners crossed.
+        for low_hz in [100.0, 12_000.0] {
+            let mut snapshot = one_band(bell);
+            snapshot.dynamics[0] = crate::backend::params::BandDynamics {
+                on: true,
+                auto: false,
+                free: true,
+                low_hz,
+                ..Default::default()
+            };
+            let mut rig = product(snapshot);
+            let first = sauceeq_dsp::band::BandId::new(0).expect("band 1");
+            rig.app.state_mut().select_only(first);
+            count(sweep(&rig.app, window));
+        }
     }
     let missing: Vec<_> = TABLE.iter().filter(|r| !all.contains_key(&r.0)).collect();
     assert!(missing.is_empty(), "never found: {missing:?}");

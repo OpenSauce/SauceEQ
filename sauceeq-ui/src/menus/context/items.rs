@@ -22,11 +22,12 @@
 // background menu: Select All,
 // Disable All, Flip gain, Cut, Copy, Paste, Delete All.
 
-use sauceeq_dsp::band::{BandId, BandParams, Shape, Slope};
+use sauceeq_dsp::band::{BandId, Shape, Slope};
 use sauceeq_dsp::units::format::format_slope;
 
 use super::Target;
 use crate::backend::DisplaySwitch;
+use crate::clipboard::CopiedBand;
 use crate::graph::draw::analyzer::AnalyzerStyle;
 use crate::menus::{Item, help, shape, slope, window_size};
 use crate::model::EqState;
@@ -56,6 +57,8 @@ pub const DELETE: &str = "Delete";
 pub const SELECT_ALL: &str = "Select all";
 /// Background menu: bypass every band (some band is enabled).
 pub const BYPASS_ALL: &str = "Bypass all bands";
+/// Band menu: the band dynamic (a check row, checked while it is).
+pub const DYNAMIC: &str = "Dynamic";
 /// Background menu: enable every band (every band is bypassed).
 pub const ENABLE_ALL: &str = "Enable all";
 /// Background menu: every gain → −gain.
@@ -72,6 +75,9 @@ pub const DELETE_ALL: &str = "Delete all bands";
 pub enum Command {
     /// The menu's band, and the selection with it, to the opposite of the band's bypass state.
     Bypass,
+    /// The menu's band, and the selection with it, made dynamic or static: the opposite of the
+    /// band's state, as the band controls' Dynamic switch.
+    Dynamic,
     /// Gain → −gain on the menu's band, and the selection with it.
     InvertGain,
     /// This shape ([`crate::menus::choose`]).
@@ -204,7 +210,7 @@ impl Row {
 pub fn rows_for(
     eq: &EqState,
     target: Target,
-    clipboard: &[BandParams],
+    clipboard: &[CopiedBand],
     style: AnalyzerStyle,
 ) -> Vec<Row> {
     match target {
@@ -254,10 +260,18 @@ pub fn analyzer_colours_rows(current: AnalyzerStyle) -> Vec<Row> {
 
 /// The band menu of `band` (module docs), the clipboard holding `clipboard`.
 #[must_use]
-pub fn band_rows(eq: &EqState, band: BandId, clipboard: &[BandParams]) -> Vec<Row> {
+pub fn band_rows(eq: &EqState, band: BandId, clipboard: &[CopiedBand]) -> Vec<Row> {
     let p = eq.snapshot.band(band).params;
     let bypass = if p.enabled { BYPASS } else { ENABLE };
     let mut rows = vec![Row::action(bypass, Command::Bypass, true)];
+    // Checked while the band is dynamic; dimmed where the switch is: a shape without gain, or
+    // the band bypassed.
+    rows.push(Row::Action {
+        label: DYNAMIC.to_owned(),
+        command: Command::Dynamic,
+        enabled: p.shape.has_gain() && p.enabled,
+        checked: eq.snapshot.dynamics[band.index()].on,
+    });
     // A Low Cut's band menu has no Flip gain:
     // the row follows `Shape::has_gain`.
     if p.shape.has_gain() {
@@ -292,7 +306,7 @@ pub fn band_rows(eq: &EqState, band: BandId, clipboard: &[BandParams]) -> Vec<Ro
 
 /// The background menu (module docs), the clipboard holding `clipboard`.
 #[must_use]
-pub fn background_rows(eq: &EqState, clipboard: &[BandParams]) -> Vec<Row> {
+pub fn background_rows(eq: &EqState, clipboard: &[CopiedBand]) -> Vec<Row> {
     let used = eq.used_bands();
     let any = !used.is_empty();
     let enabled = |b: &BandId| eq.snapshot.band(*b).params.enabled;
@@ -331,7 +345,7 @@ fn checked(label: String, command: Command, current: bool) -> Row {
 // while nothing was copied and enabled after a Copy, in the background menu and in another band's
 // menu. INFERRED (24 bands is unmeasured): dim too with every band used,
 // as nothing could be pasted.
-fn can_paste(eq: &EqState, clipboard: &[BandParams]) -> bool {
+fn can_paste(eq: &EqState, clipboard: &[CopiedBand]) -> bool {
     !clipboard.is_empty() && eq.next_free_band().is_some()
 }
 
@@ -339,7 +353,7 @@ fn can_paste(eq: &EqState, clipboard: &[BandParams]) -> bool {
 /// (`cut_copy`, enabled when `enabled`), then "Paste" ([`can_paste`]).
 fn clipboard_rows(
     eq: &EqState,
-    clipboard: &[BandParams],
+    clipboard: &[CopiedBand],
     cut_copy: [(&str, Command); 2],
     enabled: bool,
 ) -> [Row; 3] {

@@ -12,7 +12,7 @@
 //!   ([`slots_equal`]).
 
 use crate::backend::{AbSlots, BandSlot, EqSnapshot, OutputState, ParamId, ParamValue};
-use crate::preset::{STORED_FREQ_Q_REL, STORED_GAIN_ABS, stored_slope_same};
+use crate::preset::{STORED_FREQ_Q_REL, STORED_GAIN_ABS, stored_dynamics_same, stored_slope_same};
 
 use super::EqState;
 use super::undo::SlotSwitch;
@@ -112,7 +112,7 @@ impl EqState {
 /// Whether two slots hold the same state: every slot member except band Solo. A used band
 /// compares as `Preset::is_in` does — shape and the on switch exactly, the slope by
 /// [`stored_slope_same`], frequency and Q within [`STORED_FREQ_Q_REL`] (relative), gain within
-/// [`STORED_GAIN_ABS`] — so a slot read back
+/// [`STORED_GAIN_ABS`], its dynamics by [`stored_dynamics_same`] — so a slot read back
 /// through the host's f32 storage still equals the one written; an unused band slot compares only
 /// on being unused. Output gain and Depth compare within [`STORED_GAIN_ABS`]; everything
 /// else (the output switches, the analyzer, the display range, the piano display) exactly.
@@ -123,6 +123,7 @@ pub fn slots_equal(a: &EqSnapshot, b: &EqSnapshot) -> bool {
     // Exhaustive destructuring: a member added to a slot fails to compile here until compared.
     let EqSnapshot {
         bands,
+        dynamics,
         output,
         analyzer,
         display_range,
@@ -165,7 +166,12 @@ pub fn slots_equal(a: &EqSnapshot, b: &EqSnapshot) -> bool {
         metering,
     } = output;
     let o = &b.output;
-    bands.iter().zip(&b.bands).all(|(x, y)| band(x, y))
+    bands
+        .iter()
+        .zip(&b.bands)
+        .zip(dynamics.iter().zip(&b.dynamics))
+        // A used band also compares its dynamics; an unused one never does.
+        .all(|((x, y), (dx, dy))| band(x, y) && (!x.used || stored_dynamics_same(dx, dy)))
         && abs(*gain_db, o.gain_db)
         && abs(*gain_scale, o.gain_scale)
         && (auto_gain, phase_invert, bypass, metering)

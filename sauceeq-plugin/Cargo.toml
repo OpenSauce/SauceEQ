@@ -74,6 +74,7 @@ sauceeq-ui = { path = "../sauceeq-ui" }
 x11rb = { version = "0.13.2", default-features = false, features = ["randr", "resource_manager"] }
 
 [dev-dependencies]
+serde_json = "1.0.154"
 # `assert_process_allocs` arms nice-plug's own `process_wrapper` (the wrapper around the
 # CLAP/VST3/standalone `process` entry points) in debug builds only. It does NOT check a test
 # that calls `SauceEq::process` directly; such a test wraps the call in

@@ -417,6 +417,7 @@ fn a_mode_change_clears_every_layer() {
         param_box: _,
         size_list: _,
         analyzer_style: _,
+        dyn_pointer: _,
     } = Display::default();
 
     let (band, back) = (Layers::default(), BackdropLayers::default());

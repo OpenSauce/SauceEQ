@@ -119,6 +119,7 @@ use sauceeq_ui::window::{MIN_UI_SIZE, Saved, SystemScale, UiSize, WindowState};
 use crate::SauceEqParams;
 use crate::audio::{AnalyzerConsumers, SharedAnalyzerConsumers, take_consumers};
 use crate::backend::PluginBackend;
+use crate::dynamics_live::DynamicsSlots;
 use crate::meter::MeterPeaks;
 use crate::window_editor::{
     AtLeast, Open, Opener, RESIZE_HINT, WindowEditor, WindowModel, same_scale, xft_scale,
@@ -204,8 +205,8 @@ pub type SauceEditor = WindowEditor<IcedOpener>;
 /// ([`IcedOpener`]). `model` lives for the instance's lifetime and survives close/reopen;
 /// `SauceApp` does not.
 /// `consumers` is the slot `activate` publishes the analyzer ring consumers in
-/// (module docs "Analyzer wake path"); `meter` the output meter's peak slots, which every
-/// window's backend takes from.
+/// (module docs "Analyzer wake path"); `meter` the output meter's peak slots and `dynamics`
+/// the dynamic bands' live values, which every window's backend takes from.
 #[must_use]
 pub fn create(
     model: Arc<WindowModel>,
@@ -213,12 +214,14 @@ pub fn create(
     notifier: PollSubNotifier,
     consumers: SharedAnalyzerConsumers,
     meter: Arc<MeterPeaks>,
+    dynamics: Arc<DynamicsSlots>,
 ) -> Option<SauceEditor> {
     let opener = IcedOpener {
         params,
         notifier,
         consumers,
         meter,
+        dynamics,
     };
     WindowEditor::new(opener, model)
 }
@@ -241,6 +244,7 @@ pub struct IcedOpener {
     notifier: PollSubNotifier,
     consumers: SharedAnalyzerConsumers,
     meter: Arc<MeterPeaks>,
+    dynamics: Arc<DynamicsSlots>,
 }
 
 impl Opener for IcedOpener {
@@ -254,6 +258,7 @@ impl Opener for IcedOpener {
         let state = IcedEditorState::from_size(size, zoom as f32);
         let consumers = Arc::clone(&self.consumers);
         let meter = Arc::clone(&self.meter);
+        let dynamics = Arc::clone(&self.dynamics);
         let notifier = self.notifier.clone();
         create_iced_editor(
             state,
@@ -263,13 +268,18 @@ impl Opener for IcedOpener {
             move |persistent_state, ctx| {
                 let consumers = Arc::clone(&consumers);
                 let meter = Arc::clone(&meter);
+                let dynamics = Arc::clone(&dynamics);
                 let model = Arc::clone(&model);
                 let notifier = notifier.clone();
                 Ok(application(
                     persistent_state,
                     ctx,
                     move |params, ctx| {
-                        PluginApp::new(params, ctx, &consumers, &meter, &model, &notifier)
+                        let live = Live {
+                            meter: &meter,
+                            dynamics: &dynamics,
+                        };
+                        PluginApp::new(params, ctx, &consumers, live, &model, &notifier)
                     },
                     PluginApp::update,
                     PluginApp::view,
@@ -421,12 +431,18 @@ struct PluginApp {
     app: SauceApp,
 }
 
+/// The slots the audio thread publishes into, for one window's backend.
+struct Live<'a> {
+    meter: &'a Arc<MeterPeaks>,
+    dynamics: &'a Arc<DynamicsSlots>,
+}
+
 impl PluginApp {
     fn new(
         params: PersistentState<Arc<SauceEqParams>>,
         ctx: IcedNiceContext,
         consumers: &SharedAnalyzerConsumers,
-        meter: &Arc<MeterPeaks>,
+        live: Live<'_>,
         model: &Arc<WindowModel>,
         notifier: &PollSubNotifier,
     ) -> (Self, Task<Message>) {
@@ -435,7 +451,8 @@ impl PluginApp {
                 .with_window(ctx.clone())
                 .with_window_model(Arc::clone(model), SettingsFile::user())
                 .with_monitor_query(crate::screen::usable_area)
-                .with_meter(Arc::clone(meter)),
+                .with_meter(Arc::clone(live.meter))
+                .with_dynamics(Arc::clone(live.dynamics)),
         );
         // The build runs on the window thread before `spawn` returns (review condition 3).
         let zoom = ctx.user_scale_factor();

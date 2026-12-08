@@ -106,14 +106,16 @@ use sauceeq_dsp::band::{
     slope_index,
 };
 use sauceeq_dsp::units::q;
+use sauceeq_ui::backend::params::BandDynamics;
 use sauceeq_ui::backend::{
-    AbSlots, AnalyzerParam, BandParam, DisplaySwitch, DisplaySwitches, EqSnapshot, OutputParam,
-    ParamBackend, ParamId, ParamValue, PendingSwitch, PresetNamePort, SetOutcome,
+    AbSlots, AnalyzerParam, BandParam, DisplaySwitch, DisplaySwitches, DynamicsLive, EqSnapshot,
+    OutputParam, ParamBackend, ParamId, ParamValue, PendingSwitch, PresetNamePort, SetOutcome,
 };
 use sauceeq_ui::preset::Preset;
 use sauceeq_ui::settings::SettingsFile;
 use sauceeq_ui::window::{DEFAULT_UI_SIZE, PhysicalSize, Scaling, UiSize, WindowState};
 
+use crate::dynamics_live::DynamicsSlots;
 use crate::meter::MeterPeaks;
 use crate::params::{OUTPUT_GAIN_MIN_DB, SauceEqParams};
 use crate::window_editor::WindowModel;
@@ -138,6 +140,14 @@ const _: () = assert!(CHOICE_WAIT.as_nanos() < DRAG_SETTLE.as_nanos());
 /// opened right after the drag gets its size.
 pub const DRAG_SETTLE: Duration = Duration::from_millis(500);
 const _: () = assert!(DRAG_SETTLE.as_millis() == 500);
+
+/// How long the dynamic bands' published values may go without a new publication before
+/// [`ParamBackend::dynamics_live`] reads every band as `None` (the host stopped calling
+/// `process` without deactivating: nothing moves any more). SauceEQ's own value: longer than
+/// the longest block a host sends (8192 frames at 22.05 kHz, 372 ms), short enough that a
+/// stopped display clears at once to the eye.
+pub const DYNAMICS_STALE: Duration = Duration::from_millis(500);
+const _: () = assert!(DYNAMICS_STALE.as_millis() == 500);
 
 /// The open window as the backend drives it: the editor's context, a fake in tests.
 pub trait WindowPort: Send + Sync {
@@ -194,10 +204,10 @@ fn same_px(a: PhysicalSize, b: PhysicalSize) -> bool {
     (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
 }
 
-/// Host parameters per band slot (Used, Enabled, Frequency, Gain, Q, Shape,
-/// Slope).
-const BAND_HOST_PARAMS: usize = 7;
-/// Watch slot of `output_gain`; band slot `i` param `k` is `i * 7 + k`.
+/// Host parameters per band slot (Used, Enabled, Frequency, Gain, Q, Shape, Slope, then
+/// Dynamic, Auto, Range, Threshold, Attack, Release, Detector Free, Low, High).
+const BAND_HOST_PARAMS: usize = 16;
+/// Watch slot of `output_gain`; band slot `i` param `k` is `i * 16 + k`.
 const OUTPUT_GAIN_SLOT: usize = MAX_BANDS * BAND_HOST_PARAMS;
 /// Watch slot of `bypass`.
 const BYPASS_SLOT: usize = OUTPUT_GAIN_SLOT + 1;
@@ -207,10 +217,10 @@ const GAIN_SCALE_SLOT: usize = BYPASS_SLOT + 1;
 const PHASE_INVERT_SLOT: usize = GAIN_SCALE_SLOT + 1;
 /// Watch slot of `auto_gain`.
 const AUTO_GAIN_SLOT: usize = PHASE_INVERT_SLOT + 1;
-/// Number of watched host parameters (24 × 7 + output gain, bypass, gain
+/// Number of watched host parameters (24 × 16 + output gain, bypass, gain
 /// scale, phase invert, auto gain): every host parameter.
 const HOST_PARAM_COUNT: usize = AUTO_GAIN_SLOT + 1;
-const _: () = assert!(HOST_PARAM_COUNT == 173);
+const _: () = assert!(HOST_PARAM_COUNT == 389);
 
 /// Polls (1/64 s each) an unconfirmed UI write waits for the host to apply
 /// it before a different host value is reported: 125 ms covers a process
@@ -255,7 +265,7 @@ struct Watched {
     held: bool,
 }
 
-/// Host-change detector over the 173 host parameters' normalised values
+/// Host-change detector over the 389 host parameters' normalised values
 /// (module docs "Host → UI", "Echoes"). Pure: the values come in as a
 /// closure, so it is tested without a host.
 #[derive(Debug)]
@@ -435,6 +445,15 @@ fn host_slot(p: ParamId) -> Option<usize> {
                 BandParam::Q => 4,
                 BandParam::Shape => 5,
                 BandParam::Slope => 6,
+                BandParam::Dynamic => 7,
+                BandParam::Auto => 8,
+                BandParam::Range => 9,
+                BandParam::Threshold => 10,
+                BandParam::Attack => 11,
+                BandParam::Release => 12,
+                BandParam::DetFree => 13,
+                BandParam::DetLow => 14,
+                BandParam::DetHigh => 15,
                 BandParam::Solo => return None,
             };
             Some(b.index() * BAND_HOST_PARAMS + k)
@@ -466,7 +485,16 @@ fn host_param(params: &SauceEqParams, slot: usize) -> Option<HostParam<'_>> {
         3 => HostParam::Float(&band.gain),
         4 => HostParam::Float(&band.q),
         5 => HostParam::Int(&band.shape),
-        _ => HostParam::Float(&band.slope),
+        6 => HostParam::Float(&band.slope),
+        7 => HostParam::Bool(&band.dynamic),
+        8 => HostParam::Bool(&band.auto),
+        9 => HostParam::Float(&band.range),
+        10 => HostParam::Float(&band.threshold),
+        11 => HostParam::Float(&band.attack),
+        12 => HostParam::Float(&band.release),
+        13 => HostParam::Bool(&band.det_free),
+        14 => HostParam::Float(&band.det_low),
+        _ => HostParam::Float(&band.det_high),
     })
 }
 
@@ -476,7 +504,17 @@ fn host_param(params: &SauceEqParams, slot: usize) -> Option<HostParam<'_>> {
 fn host_plain(p: ParamId, v: ParamValue) -> Option<Plain> {
     let finite = |x: f64| x.is_finite().then_some(x);
     Some(match (p, v) {
-        (ParamId::Band(_, BandParam::Used | BandParam::Enabled), ParamValue::Bool(x))
+        (
+            ParamId::Band(
+                _,
+                BandParam::Used
+                | BandParam::Enabled
+                | BandParam::Dynamic
+                | BandParam::Auto
+                | BandParam::DetFree,
+            ),
+            ParamValue::Bool(x),
+        )
         | (
             ParamId::Output(OutputParam::Bypass | OutputParam::PhaseInvert | OutputParam::AutoGain),
             ParamValue::Bool(x),
@@ -484,12 +522,21 @@ fn host_plain(p: ParamId, v: ParamValue) -> Option<Plain> {
         (ParamId::Output(OutputParam::GainScale), ParamValue::Float(scale)) => {
             Plain::Float(finite(scale)? as f32)
         }
-        (ParamId::Band(_, BandParam::Freq), ParamValue::Float(hz)) => {
-            Plain::Float(finite(hz).filter(|&hz| hz > 0.0)?.log2() as f32)
-        }
-        (ParamId::Band(_, BandParam::Gain), ParamValue::Float(db)) => {
-            Plain::Float(finite(db)? as f32)
-        }
+        (
+            ParamId::Band(_, BandParam::Freq | BandParam::DetLow | BandParam::DetHigh),
+            ParamValue::Float(hz),
+        ) => Plain::Float(finite(hz).filter(|&hz| hz > 0.0)?.log2() as f32),
+        (
+            ParamId::Band(
+                _,
+                BandParam::Gain
+                | BandParam::Range
+                | BandParam::Threshold
+                | BandParam::Attack
+                | BandParam::Release,
+            ),
+            ParamValue::Float(x),
+        ) => Plain::Float(finite(x)? as f32),
         (ParamId::Band(_, BandParam::Q), ParamValue::Float(value)) => {
             Plain::Float(q::q_to_normalized(finite(value).filter(|&q| q > 0.0)?) as f32)
         }
@@ -712,6 +759,11 @@ pub struct PluginBackend {
     drags_written: AtomicU32,
     /// The output meter's peak slots; `None` in tests: no audio, zeros.
     meter: Option<Arc<MeterPeaks>>,
+    /// The dynamic bands' live values; `None` in tests: no audio, every band `None`.
+    dynamics: Option<Arc<DynamicsSlots>>,
+    /// The slots' sequence number this backend last saw change, and when (the stale rule,
+    /// [`DYNAMICS_STALE`]); UI thread only, so the lock is never contended.
+    dynamics_seen: Mutex<Option<(u64, Instant)>>,
 }
 
 /// The instance's [`PresetNamePort`]: `params.preset_name` alone, never the window's backend, so
@@ -811,6 +863,8 @@ impl PluginBackend {
             solo_written: AtomicU8::new(0),
             drags_written: AtomicU32::new(0),
             meter: None,
+            dynamics: None,
+            dynamics_seen: Mutex::new(None),
         }
     }
 
@@ -989,6 +1043,34 @@ impl PluginBackend {
         self
     }
 
+    /// Attaches the dynamic bands' live-value slots the audio thread fills.
+    #[must_use]
+    pub fn with_dynamics(mut self, dynamics: Arc<DynamicsSlots>) -> Self {
+        self.dynamics = Some(dynamics);
+        self
+    }
+
+    /// [`ParamBackend::dynamics_live`] at the UI clock's `now`: the published values, or `None`
+    /// for every band once the slots' sequence number has stood still for [`DYNAMICS_STALE`]
+    /// (counted from the first read that saw its current value). A new publication shows the
+    /// values again at once.
+    fn dynamics_live_at(&self, band: BandId, now: Instant) -> Option<DynamicsLive> {
+        let slots = self.dynamics.as_ref()?;
+        let seq = slots.sequence();
+        {
+            let mut seen = lock(&self.dynamics_seen);
+            match *seen {
+                Some((s, at)) if s == seq => {
+                    if now.saturating_duration_since(at) >= DYNAMICS_STALE {
+                        return None;
+                    }
+                }
+                _ => *seen = Some((seq, now)),
+            }
+        }
+        slots.read(band.index())
+    }
+
     /// Called on every host poll event: bumps the generation if a host
     /// parameter or the persisted UI state changed behind the UI's back.
     /// Returns whether it did.
@@ -1021,8 +1103,22 @@ impl ParamBackend for PluginBackend {
         let mut snap = EqSnapshot::default();
         let solo = usize::from(params.solo.load(Ordering::Relaxed));
         let watch = lock(&self.watch);
-        for (i, (slot, set)) in snap.bands.iter_mut().zip(&params.bands).enumerate() {
+        let slots = snap.bands.iter_mut().zip(snap.dynamics.iter_mut());
+        for (i, ((slot, dynamics), set)) in slots.zip(&params.bands).enumerate() {
             let at = i * BAND_HOST_PARAMS;
+            // Corners raw log2 → Hz, as the frequency (no 6-digit rounding).
+            *dynamics = BandDynamics {
+                on: plain_of(&watch, at + 7, &set.dynamic),
+                auto: plain_of(&watch, at + 8, &set.auto),
+                range_db: f64::from(plain_of(&watch, at + 9, &set.range)),
+                threshold_db: f64::from(plain_of(&watch, at + 10, &set.threshold)),
+                attack_pct: f64::from(plain_of(&watch, at + 11, &set.attack)),
+                release_pct: f64::from(plain_of(&watch, at + 12, &set.release)),
+                free: plain_of(&watch, at + 13, &set.det_free),
+                low_hz: f64::from(plain_of(&watch, at + 14, &set.det_low)).exp2(),
+                high_hz: f64::from(plain_of(&watch, at + 15, &set.det_high)).exp2(),
+            }
+            .clamp();
             slot.solo = solo == i + 1;
             slot.used = plain_of(&watch, at, &set.used);
             // Raw log2 → Hz (no 6-digit rounding); clamp only to the range.
@@ -1141,6 +1237,13 @@ impl ParamBackend for PluginBackend {
         let bit = 1u32 << band.index();
         self.params.slope_drags.fetch_or(bit, Ordering::Relaxed);
         self.drags_written.fetch_or(bit, Ordering::Relaxed);
+    }
+
+    /// The audio thread's last published values for `band` (`DynamicsSlots::read`: the
+    /// `Acquire` fence, then three relaxed loads); `None` without the slots, and `None` once no
+    /// block has been published for [`DYNAMICS_STALE`] ([`PluginBackend::dynamics_live_at`]).
+    fn dynamics_live(&self, band: BandId) -> Option<DynamicsLive> {
+        self.dynamics_live_at(band, Instant::now())
     }
 
     fn window_state(&self) -> WindowState {
@@ -2618,17 +2721,26 @@ mod tests {
     /// frequency (1000 Hz: ln 100 / ln 3000 = 0.5751881) and gain (+6 dB: 36 / 60 = 0.6), then for
     /// bands 2 – 24 their Enabled (on: 1.0) and frequency (1000 Hz) — A's values as the host holds
     /// them, which slot B, a default snapshot elsewhere, holds otherwise (its Enabled, and 1000 Hz
-    /// exactly where the host reads back its f32 round-off), so the switch sent them too.
+    /// exactly where the host reads back its f32 round-off), so the switch sent them too. Every
+    /// band's Free detector corners follow its frequency for the same reason (100 Hz and 10 kHz
+    /// read back through f32 log2): low 100 Hz = log2 10 / log2 2000 = 0.302936, high 10 kHz =
+    /// log2 1000 / log2 2000 = 0.908807.
     #[track_caller]
     fn assert_rollback_calls(calls: &[(&'static str, String, f32)]) {
         const FREQ_1K: f32 = 0.575_188_1;
+        const LOW_100: f32 = 0.302_936;
+        const HIGH_10K: f32 = 0.908_807;
         let mut sent = vec![
             ("band_freq_1".to_owned(), FREQ_1K),
             ("band_gain_1".to_owned(), 0.6),
+            ("band_det_low_1".to_owned(), LOW_100),
+            ("band_det_high_1".to_owned(), HIGH_10K),
         ];
         for n in 2..=MAX_BANDS {
             sent.push((format!("band_enabled_{n}"), 1.0));
             sent.push((format!("band_freq_{n}"), FREQ_1K));
+            sent.push((format!("band_det_low_{n}"), LOW_100));
+            sent.push((format!("band_det_high_{n}"), HIGH_10K));
         }
         let expected: Vec<(&str, &str, f32)> = (["begin", "set", "end"].into_iter())
             .flat_map(|k| sent.iter().map(move |(id, v)| (k, id.as_str(), *v)))
@@ -3116,6 +3228,180 @@ mod tests {
             shape(&calls),
             [("begin", gain()), ("set", gain()), ("end", gain())],
             "the drop ends the gesture"
+        );
+    }
+
+    // The nine dynamics ids of band 1 write their host ids in begin/set/end with the host's
+    // normalised value: switches 1 / 0; Range 9 dB → 39/60 = 0.65; Threshold −50 dBFS →
+    // 30/80 = 0.375; Attack 10 % → 0.1; Release 90 % → 0.9; the corners as log2 Hz over
+    // log2 10 … log2 20000: 300 Hz → log2 30 / log2 2000 = 0.447473, 3 kHz → log2 300 /
+    // log2 2000 = 0.750409.
+    #[test]
+    fn dynamics_gestures_write_host_values() {
+        use ParamValue::{Bool, Float};
+        let band = |bp| ParamId::Band(b(0), bp);
+        let cases = [
+            (BandParam::Dynamic, Bool(true), "band_dyn_1", 1.0),
+            (BandParam::Auto, Bool(false), "band_auto_1", 0.0),
+            (BandParam::Range, Float(9.0), "band_range_1", 0.65),
+            (
+                BandParam::Threshold,
+                Float(-50.0),
+                "band_threshold_1",
+                0.375,
+            ),
+            (BandParam::Attack, Float(10.0), "band_attack_1", 0.1),
+            (BandParam::Release, Float(90.0), "band_release_1", 0.9),
+            (BandParam::DetFree, Bool(true), "band_det_free_1", 1.0),
+            (BandParam::DetLow, Float(300.0), "band_det_low_1", 0.447_473),
+            (
+                BandParam::DetHigh,
+                Float(3000.0),
+                "band_det_high_1",
+                0.750_409,
+            ),
+        ];
+        for (bp, v, id, n) in cases {
+            assert_gesture(band(bp), v, id, n);
+        }
+    }
+
+    // `dynamics_live` returns exactly what the audio thread published: bands 3 and 24 their
+    // three values, every other band `None`, a band published `None` again `None`; no host
+    // call. Without the slots (tests, no audio) every band is `None`.
+    #[test]
+    fn dynamics_live_reads_the_published_values() {
+        use crate::dynamics_live::DynamicsTap;
+        use nice_plug_iced::iced::PollSubNotifier;
+        use sauceeq_dsp::process::DynamicReadout;
+        use sauceeq_ui::backend::DynamicsLive;
+        let tap = DynamicsTap::new(PollSubNotifier::new());
+        let (be, rec) = backend(SauceEqParams::default());
+        assert_eq!(be.dynamics_live(b(2)), None, "no slots");
+        let be = be.with_dynamics(tap.shared());
+        let readout = |m, l, t| DynamicReadout {
+            move_db: m,
+            level_db: l,
+            threshold_db: t,
+        };
+        tap.publish(|i| match i {
+            2 => Some(readout(-4.5, -21.25, -30.0)),
+            23 => Some(readout(2.0, -60.5, -47.75)),
+            _ => None,
+        });
+        let live = |m, l, t| DynamicsLive {
+            move_db: m,
+            level_dbfs: l,
+            threshold_dbfs: t,
+        };
+        assert_eq!(be.dynamics_live(b(2)), Some(live(-4.5, -21.25, -30.0)));
+        assert_eq!(be.dynamics_live(b(23)), Some(live(2.0, -60.5, -47.75)));
+        assert!(
+            (0..24)
+                .filter(|&i| i != 2 && i != 23)
+                .all(|i| be.dynamics_live(b(i)).is_none())
+        );
+        tap.publish(|i| (i == 23).then(|| readout(1.0, -61.0, -47.75)));
+        assert_eq!(be.dynamics_live(b(2)), None, "released to static");
+        assert_eq!(be.dynamics_live(b(23)), Some(live(1.0, -61.0, -47.75)));
+        assert!(lock(&rec.calls).is_empty(), "no host call");
+    }
+
+    // The stale rule on the UI's clock: blocks published every 400 ms (longer than the longest
+    // host block) keep band 3's values; with no publication for 600 ms every band reads `None`
+    // (499 ms still reads them, 500 ms does not); the next publication, even with unchanged
+    // values, shows them again at once.
+    #[test]
+    fn dynamics_live_goes_none_when_publications_stop() {
+        use crate::dynamics_live::DynamicsTap;
+        use nice_plug_iced::iced::PollSubNotifier;
+        use sauceeq_dsp::process::DynamicReadout;
+        let tap = DynamicsTap::new(PollSubNotifier::new());
+        let (be, _rec) = backend(SauceEqParams::default());
+        let be = be.with_dynamics(tap.shared());
+        let ms = Duration::from_millis;
+        let block = || {
+            tap.publish(|i| {
+                (i == 2).then_some(DynamicReadout {
+                    move_db: -4.5,
+                    level_db: -21.25,
+                    threshold_db: -30.0,
+                })
+            });
+        };
+        let t0 = Instant::now();
+        block();
+        assert!(be.dynamics_live_at(b(2), t0).is_some());
+        for k in 1..=5 {
+            block();
+            assert!(
+                be.dynamics_live_at(b(2), t0 + ms(400 * k)).is_some(),
+                "block {k}"
+            );
+        }
+        let last = t0 + ms(2000);
+        assert!(be.dynamics_live_at(b(2), last + ms(499)).is_some());
+        assert_eq!(be.dynamics_live_at(b(2), last + ms(500)), None);
+        assert_eq!(be.dynamics_live_at(b(2), last + ms(600)), None);
+        assert!((0..24).all(|i| be.dynamics_live_at(b(i), last + ms(600)).is_none()));
+        block();
+        assert_eq!(
+            be.dynamics_live_at(b(2), last + ms(601)).map(|l| l.move_db),
+            Some(-4.5),
+            "a new block reports again"
+        );
+    }
+
+    // A host change to band 24's Range (watch slot 23 · 16 + 9 = 377) is reported by
+    // `poll_host` and read by `read_all`; normalised 0.75 is +15 dB.
+    #[test]
+    fn host_range_change_on_band_24_is_seen() {
+        assert_eq!(host_slot(ParamId::Band(b(23), BandParam::Range)), Some(377));
+        assert_eq!(host_slot(ParamId::Band(b(0), BandParam::DetHigh)), Some(15));
+        assert_eq!(host_slot(ParamId::Band(b(1), BandParam::Used)), Some(16));
+        let (be, _) = backend(SauceEqParams::default());
+        assert!(!be.poll_host());
+        host_apply(be.params.bands[23].range.as_ptr(), 0.75);
+        assert!(be.poll_host(), "band 24 range moved");
+        let snap = be.read_all();
+        assert_eq!(snap.dynamics[23].range_db, 15.0);
+        assert_eq!(snap.dynamics[22].range_db, -6.0);
+    }
+
+    // `read_all` reads every dynamics value the host holds; the corners come back raw from
+    // log2 (no 6-digit rounding), within 1e-6 relative of the Hz written.
+    #[test]
+    fn read_all_reads_the_dynamics() {
+        let mut params = SauceEqParams::default();
+        let band = &mut params.bands[2];
+        band.dynamic = BoolParam::new("d", true);
+        band.auto = BoolParam::new("a", false);
+        band.det_free = BoolParam::new("f", true);
+        let float = |p: &FloatParam, v: f32| FloatParam::new("x", v, p.range());
+        band.range = float(&band.range, 9.0);
+        band.threshold = float(&band.threshold, -50.0);
+        band.attack = float(&band.attack, 10.0);
+        band.release = float(&band.release, 90.0);
+        band.det_low = float(&band.det_low, 300f64.log2() as f32);
+        band.det_high = float(&band.det_high, 3000f64.log2() as f32);
+        let (be, _) = backend(params);
+        let d = be.read_all().dynamics[2];
+        assert!(d.on && !d.auto && d.free);
+        assert_eq!(
+            (d.range_db, d.threshold_db, d.attack_pct, d.release_pct),
+            (9.0, -50.0, 10.0, 90.0)
+        );
+        for (got, want) in [(d.low_hz, 300.0), (d.high_hz, 3000.0)] {
+            assert!((got - want).abs() <= 1e-6 * want, "{got} vs {want}");
+        }
+        let fresh = backend(SauceEqParams::default()).0.read_all();
+        let defaults = BandDynamics::default();
+        assert!(
+            fresh
+                .dynamics
+                .iter()
+                .all(|d| sauceeq_ui::preset::stored_dynamics_same(d, &defaults)),
+            "a fresh instance reads the defaults"
         );
     }
 

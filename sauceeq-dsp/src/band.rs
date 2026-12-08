@@ -2,6 +2,7 @@
 //! Plain `Copy` data plus the per-shape rules
 //! of the band model. No DSP.
 
+use crate::dynamics;
 use crate::units::{freq, gain, q};
 
 /// Maximum number of bands.
@@ -421,6 +422,101 @@ impl BandParams {
 impl Default for BandParams {
     fn default() -> Self {
         BandParams::default_for(Shape::Bell)
+    }
+}
+
+/// A band's dynamics settings (used when the band is dynamic and its shape can be:
+/// [`crate::dynamics::supports`]). Plain `Copy` data; the processor takes them beside the
+/// band's [`BandParams`], which stay unchanged.
+///
+/// Like [`BandParams`], equality is only meaningful after [`Dynamics::clamp`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dynamics {
+    /// Range in dB, [`dynamics::RANGE_MIN_DB`]..=[`dynamics::RANGE_MAX_DB`]: negative cuts,
+    /// positive boosts; 0 moves nothing.
+    pub range_db: f64,
+    /// Manual threshold in dBFS,
+    /// [`dynamics::THRESHOLD_MIN_DBFS`]..=[`dynamics::THRESHOLD_MAX_DBFS`]; ignored while
+    /// `auto` is on.
+    pub threshold_db: f64,
+    /// The threshold follows the signal (Auto) instead of `threshold_db`.
+    pub auto: bool,
+    /// Attack setting in percent, [`dynamics::TIME_MIN_PCT`]..=[`dynamics::TIME_MAX_PCT`].
+    pub attack_pct: f64,
+    /// Release setting in percent, [`dynamics::TIME_MIN_PCT`]..=[`dynamics::TIME_MAX_PCT`].
+    pub release_pct: f64,
+    /// `Some((low, high))`: the Free detector with these corners in Hz, each
+    /// [`dynamics::CORNER_MIN_HZ`]..=[`dynamics::CORNER_MAX_HZ`] (low ≥ high is allowed and
+    /// runs as given); `None`: the detector follows the band.
+    pub free: Option<(f64, f64)>,
+}
+
+impl Dynamics {
+    /// A fresh dynamic band's settings: range −6 dB, threshold −30 dBFS, Auto on, attack and
+    /// release 50 %, the detector following the band.
+    pub const DEFAULT: Dynamics = Dynamics {
+        range_db: dynamics::RANGE_DEFAULT_DB,
+        threshold_db: dynamics::THRESHOLD_DEFAULT_DBFS,
+        auto: dynamics::AUTO_DEFAULT,
+        attack_pct: dynamics::TIME_DEFAULT_PCT,
+        release_pct: dynamics::TIME_DEFAULT_PCT,
+        free: None,
+    };
+
+    /// Every field brought into its range; NaNs become the defaults.
+    pub fn clamp(self) -> Dynamics {
+        fn within(v: f64, min: f64, max: f64, fallback: f64) -> f64 {
+            if v.is_nan() {
+                fallback
+            } else {
+                v.clamp(min, max)
+            }
+        }
+        let corner = |v, fallback| {
+            within(
+                v,
+                dynamics::CORNER_MIN_HZ,
+                dynamics::CORNER_MAX_HZ,
+                fallback,
+            )
+        };
+        let time = |v| {
+            within(
+                v,
+                dynamics::TIME_MIN_PCT,
+                dynamics::TIME_MAX_PCT,
+                dynamics::TIME_DEFAULT_PCT,
+            )
+        };
+        Dynamics {
+            range_db: within(
+                self.range_db,
+                dynamics::RANGE_MIN_DB,
+                dynamics::RANGE_MAX_DB,
+                dynamics::RANGE_DEFAULT_DB,
+            ),
+            threshold_db: within(
+                self.threshold_db,
+                dynamics::THRESHOLD_MIN_DBFS,
+                dynamics::THRESHOLD_MAX_DBFS,
+                dynamics::THRESHOLD_DEFAULT_DBFS,
+            ),
+            auto: self.auto,
+            attack_pct: time(self.attack_pct),
+            release_pct: time(self.release_pct),
+            free: self.free.map(|(low, high)| {
+                (
+                    corner(low, dynamics::CORNER_LOW_DEFAULT_HZ),
+                    corner(high, dynamics::CORNER_HIGH_DEFAULT_HZ),
+                )
+            }),
+        }
+    }
+}
+
+impl Default for Dynamics {
+    fn default() -> Self {
+        Dynamics::DEFAULT
     }
 }
 

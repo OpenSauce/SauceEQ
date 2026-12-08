@@ -18,19 +18,33 @@
 use sauceeq_dsp::band::{BandId, BandParams};
 use sauceeq_dsp::units::{freq, gain, q};
 
+use super::dynamics;
+use super::dynamics::wells::{self, Input, Well};
 use super::{Dims, KnobId};
+use crate::backend::params::BandDynamics;
 use crate::backend::{BandParam, ParamId};
 use crate::graph::geometry::Point;
 use crate::graph::interaction::Action;
-use crate::graph::interaction::constants::CTRL_DRAG_Q_PER_PX;
+use crate::graph::interaction::constants::{CTRL_DRAG_Q_PER_PX, MULTI_DRAG_ZERO_DB};
 use crate::graph::interaction::drag::{self, Axis, Drag, Kind};
 use crate::graph::layout::Layout;
 use crate::knob::KnobAction;
 use crate::model::EqState;
+use crate::widgets::drag_value::{Delta, normalised_delta};
 
-/// The open knob gesture, if any.
+/// The open knob gesture, if any, and the open drag of a dynamics value well ([`well`]).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Gesture(Option<(KnobId, Drag)>);
+pub struct Gesture(Option<(KnobId, Drag)>, Option<WellDrag>);
+
+/// A dynamics value well's drag: the well, the bands it moves with their settings at its begin
+/// (the shown band first) and the normalised travel so far, kept so the shown band stays in
+/// its range (a drag past an end and back moves at once, as a knob's).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WellDrag {
+    well: Well,
+    start: Vec<(BandId, BandDynamics)>,
+    travel: f64,
+}
 
 /// The band the knobs show: [`EqState::shown_band`], the first-clicked selected used band
 /// (`Selection::clicked`; a Shift+click range starts with its Shift+clicked band). It is the knob
@@ -77,17 +91,20 @@ fn lone_band(eq: &EqState) -> Option<BandParams> {
 /// Closes an open knob gesture once nothing is selected any more (the panel hid mid-turn:
 /// host sync, a later delete button), so its parameters are never left open.
 pub fn close_if_hidden(g: &mut Gesture, eq: &EqState) -> Vec<Action> {
-    match &g.0 {
-        Some(_) if shown_band(eq).is_none() => close(g),
-        _ => Vec::new(),
+    if (g.0.is_some() || g.1.is_some()) && shown_band(eq).is_none() {
+        close(g)
+    } else {
+        Vec::new()
     }
 }
 
+/// Ends the open knob turn and the open well drag (at most one is open).
 fn close(g: &mut Gesture) -> Vec<Action> {
-    let open =
+    let knob =
         g.0.take()
             .map(|(_, d)| Action::EndGesture(drag::params(&d)));
-    open.into_iter().collect()
+    let well = g.1.take().map(|d| Action::EndGesture(well_ids(&d)));
+    knob.into_iter().chain(well).collect()
 }
 
 /// The value `knob` shows for `p`, normalised 0..=1 (`sauceeq_dsp::units`).
@@ -404,4 +421,196 @@ fn travel(d: &Drag, layout: &Layout, knob: KnobId, target: f64) -> Point {
         KnobId::Q => (0.0, -(target / a.q).ln() / CTRL_DRAG_Q_PER_PX.ln()),
     };
     Point::new(d.origin.x + dx, d.origin.y + dy)
+}
+
+/// The bands a dynamics value well of `eq` moves, the shown band first, then the other selected
+/// used bands (the section's rule for several bands); none unless the shown band's section is
+/// open and `well` takes input there (`dynamics::active`: not under Auto for Threshold, Attack and
+/// Release, the corners only while Free; nothing on a shape without gain or a bypassed band).
+fn well_bands(eq: &EqState, well: Well) -> Vec<BandId> {
+    let Some(band) = shown_band(eq).filter(|_| wells::takes(eq, well)) else {
+        return Vec::new();
+    };
+    let others = super::buttons::selected(eq).into_iter();
+    std::iter::once(band)
+        .chain(others.filter(|&b| b != band))
+        .collect()
+}
+
+/// The host ids of `d`: the well's parameter of each of its bands.
+fn well_ids(d: &WellDrag) -> Vec<ParamId> {
+    let param = d.well.param();
+    d.start
+        .iter()
+        .map(|&(b, _)| ParamId::Band(b, param))
+        .collect()
+}
+
+/// `travel` plus `delta` (normalised), limited so the shown band's value, `from`, stays inside
+/// `well`'s range: travel past an end is not kept.
+fn limited(well: Well, from: f64, travel: f64, delta: f64) -> f64 {
+    let (lo, hi) = well.bounds();
+    let to = travel + delta;
+    match well.offset(from, to) {
+        v if v < lo => well.norm(lo) - well.norm(from),
+        v if v > hi => well.norm(hi) - well.norm(from),
+        _ => to,
+    }
+}
+
+/// How the shown band's change of a well moves the other bands: the shown band goes from `from`
+/// to `to` (clamped), a `travel` on the well's scale.
+#[derive(Clone, Copy, Debug)]
+struct Follow {
+    from: f64,
+    to: f64,
+    travel: f64,
+}
+
+impl Follow {
+    /// The shown band at `from` moved by `travel` (limited to the range, [`limited`]).
+    fn by(well: Well, from: f64, travel: f64) -> Self {
+        let to = clamped(well, well.offset(from, travel));
+        Follow { from, to, travel }
+    }
+
+    /// The shown band at `from` set to `value`, clamped.
+    fn to(well: Well, from: f64, value: f64) -> Self {
+        let to = clamped(well, value);
+        let travel = well.norm(to) - well.norm(from);
+        Follow { from, to, travel }
+    }
+
+    /// Another band's settings `d` moved with the shown band, clamped: Range as the GAIN knob's
+    /// turn moves the others' gains (`drag`'s gain rule for a knob: by the shown band's ratio, or
+    /// adding its change while the shown band is within `MULTI_DRAG_ZERO_DB` of 0 dB — so under a
+    /// ratio a band at 0 dB stays there), the other wells by the same travel on their scale.
+    fn other(self, well: Well, d: BandDynamics) -> BandDynamics {
+        let g = well.get(&d);
+        let v = match well {
+            Well::Range if self.from.abs() < MULTI_DRAG_ZERO_DB => g + (self.to - self.from),
+            Well::Range => g * (self.to / self.from),
+            _ => well.offset(g, self.travel),
+        };
+        well.with(d, v).clamp()
+    }
+}
+
+/// `v` in `well`'s range (`BandDynamics::clamp`).
+fn clamped(well: Well, v: f64) -> f64 {
+    well.get(&well.with(BandDynamics::default(), v).clamp())
+}
+
+/// A dynamics value well's pointer input (`panel::dynamics::wells::Press`) as host writes, for
+/// `graph::interaction::apply` as `Owner::Panel`: a drag is one gesture on the well's parameter of
+/// every band it moves ([`well_bands`]) — `Begin` opens it, each `Drag` names those ids
+/// (`ContinueGesture`) and moves the bands from their values at the begin ([`Follow`]: Range as
+/// the GAIN knob, the others by the same travel), `End` closes it; a wheel turn and a reset are
+/// each one gesture on the bands they change (none: nothing; a reset sends each to its default).
+/// Every rate is the well's ([`Well::rates`]). Opening the typed field (`Input::Entry`) is the
+/// app's; its commit is [`well_typed`].
+pub fn well(g: &mut Gesture, eq: &EqState, well: Well, input: Input) -> Vec<Action> {
+    match input {
+        Input::Begin => {
+            // A begin while a turn or drag is open means its end was lost: close that first.
+            let mut actions = close(g);
+            let bands = well_bands(eq, well);
+            if !bands.is_empty() {
+                let start = bands
+                    .iter()
+                    .map(|&b| (b, eq.snapshot.dynamics[b.index()]))
+                    .collect();
+                let d = WellDrag {
+                    well,
+                    start,
+                    travel: 0.0,
+                };
+                actions.push(Action::BeginGesture(well_ids(&d)));
+                g.1 = Some(d);
+            }
+            actions
+        }
+        Input::Drag { delta, fine } => {
+            let Some(d) = g.1.as_mut().filter(|d| d.well == well) else {
+                return Vec::new();
+            };
+            let from = well.get(&d.start[0].1);
+            let step = normalised_delta(delta, fine, &well.rates());
+            d.travel = limited(well, from, d.travel, step);
+            let rule = Follow::by(well, from, d.travel);
+            let mut actions = vec![Action::ContinueGesture(well_ids(d))];
+            let sets = d.start.iter().enumerate().map(|(i, &(b, s))| {
+                let to = if i == 0 {
+                    well.with(s, rule.to)
+                } else {
+                    rule.other(well, s)
+                };
+                Action::SetDynamics(b, to)
+            });
+            actions.extend(sets);
+            actions
+        }
+        Input::End => match &g.1 {
+            Some(d) if d.well == well => close(g),
+            _ => Vec::new(),
+        },
+        Input::Wheel { notches, fine } => {
+            let mut actions = close(g);
+            let bands = well_bands(eq, well);
+            if let Some(&anchor) = bands.first() {
+                let now = eq.snapshot.dynamics[anchor.index()];
+                let from = well.get(&now);
+                let step = normalised_delta(Delta::Notches(notches), fine, &well.rates());
+                let rule = Follow::by(well, from, limited(well, from, 0.0, step));
+                actions.extend(group_write(eq, &bands, well, now, rule));
+            }
+            actions
+        }
+        Input::Reset => {
+            let mut actions = close(g);
+            let to = |d| well.with(d, well.default_value());
+            actions.extend(dynamics::write(eq, &well_bands(eq, well), well.param(), to));
+            actions
+        }
+        Input::Entry => Vec::new(),
+    }
+}
+
+/// A typed `value` committed on a dynamics value well's field: closes a turn or drag still open,
+/// then one gesture in which the shown band gets `value` through the settings' clamp
+/// (`BandDynamics::clamp`: typed `40` in Range is +30 dB, `5` in Low is 10 Hz) and the other
+/// selected bands follow as a drag to it would move them ([`Follow`]);
+/// bands already there are left out, and with none left nothing is sent. A NaN `value`, or a well
+/// that takes no input, changes nothing.
+pub fn well_typed(g: &mut Gesture, eq: &EqState, well: Well, value: f64) -> Vec<Action> {
+    let mut actions = close(g);
+    let bands = well_bands(eq, well);
+    let Some(&anchor) = bands.first().filter(|_| !value.is_nan()) else {
+        return actions;
+    };
+    let now = eq.snapshot.dynamics[anchor.index()];
+    let rule = Follow::to(well, well.get(&now), value);
+    actions.extend(group_write(eq, &bands, well, now, rule));
+    actions
+}
+
+/// One gesture on `well` of `bands` (the shown band first, at `now`): the shown band to the
+/// rule's value exactly, the others as it moves them ([`Follow::other`]); bands left where they
+/// are send nothing.
+fn group_write(
+    eq: &EqState,
+    bands: &[BandId],
+    well: Well,
+    now: BandDynamics,
+    rule: Follow,
+) -> Vec<Action> {
+    // A band with the shown band's very settings ends where the shown band does.
+    let to = |d: BandDynamics| {
+        if d == now {
+            well.with(d, rule.to)
+        } else {
+            rule.other(well, d)
+        }
+    };
+    dynamics::write(eq, bands, well.param(), to)
 }

@@ -20,6 +20,7 @@ use sauceeq_dsp::band::{BandId, BandParams, MAX_BANDS};
 use super::Target;
 use super::items::Command;
 use crate::backend::{BandParam, ParamId};
+use crate::clipboard::CopiedBand;
 use crate::graph::interaction::Action;
 use crate::menus::{self, Item};
 use crate::model::EqState;
@@ -29,7 +30,7 @@ use crate::panel;
 /// `clipboard`; none for a band no longer used, a command the menu does not have, or one with
 /// nothing to change. What Cut and Copy put on the clipboard is [`copied`].
 #[must_use]
-pub fn of(eq: &EqState, target: Target, command: Command, clipboard: &[BandParams]) -> Vec<Action> {
+pub fn of(eq: &EqState, target: Target, command: Command, clipboard: &[CopiedBand]) -> Vec<Action> {
     match target {
         Target::Band(band) if !eq.is_used(band) => Vec::new(),
         // The Help menu's switches and the window size lists' choices are the app's (`SauceApp`):
@@ -51,7 +52,7 @@ pub fn of(eq: &EqState, target: Target, command: Command, clipboard: &[BandParam
 // The manual, VERIFIED: Copy on a dot copies that band or the selection; Copy
 // on the background copies all bands.
 #[must_use]
-pub fn copied(eq: &EqState, target: Target, command: Command) -> Option<Vec<BandParams>> {
+pub fn copied(eq: &EqState, target: Target, command: Command) -> Option<Vec<CopiedBand>> {
     let mut copied = match (target, command) {
         (Target::Band(band), Command::Cut | Command::Copy) if eq.is_used(band) => bands(eq, band),
         (Target::Background, Command::CutAll | Command::CopyAll) => eq.used_bands(),
@@ -64,21 +65,22 @@ pub fn copied(eq: &EqState, target: Target, command: Command) -> Option<Vec<Band
 /// What Ctrl+C copies: the selected used bands' values in ascending band number; none
 /// with nothing selected.
 #[must_use]
-pub fn selected(eq: &EqState) -> Vec<BandParams> {
+pub fn selected(eq: &EqState) -> Vec<CopiedBand> {
     let used = eq.used_bands().into_iter();
     let bands: Vec<BandId> = used.filter(|&b| eq.selection.contains(b)).collect();
     values(eq, &bands)
 }
 
 /// Paste (both menus and Ctrl+V): each band of `clipboard`, in its order, created as a new band
-/// with exactly its values, in the lowest free band numbers, then the created bands made the
+/// with exactly its values and dynamics (a static copy's written switched off, even in a slot a
+/// deleted dynamic band left), in the lowest free band numbers, then the created bands made the
 /// selection (in band order, the lowest shown). The creations are the double-click's and the curve
 /// drag's ([`Action::CreateBand`]): one host gesture per created band, and the app carries the
 /// batch out as one undo state. With fewer free bands than copied ones the first that fit; with
 /// none, or nothing copied, no action. The clipboard is left as it is (a second Paste makes
 /// another copy).
 #[must_use]
-pub fn paste(eq: &EqState, clipboard: &[BandParams]) -> Vec<Action> {
+pub fn paste(eq: &EqState, clipboard: &[CopiedBand]) -> Vec<Action> {
     let ids = (0..MAX_BANDS).filter_map(|i| BandId::try_from(i).ok());
     // INFERRED (paste placement and "add or replace" are unmeasured):
     // the copies are added as new bands in the lowest free numbers, the free number
@@ -92,8 +94,9 @@ pub fn paste(eq: &EqState, clipboard: &[BandParams]) -> Vec<Action> {
         return Vec::new();
     }
     // `select: false`: the batch's selection comes last, as one selection of every copy.
-    let create = |&params: &BandParams| Action::CreateBand {
+    let create = |&CopiedBand { params, dynamics }: &CopiedBand| Action::CreateBand {
         params,
+        dynamics,
         select: false,
     };
     let mut actions: Vec<Action> = clipboard[..fit].iter().map(create).collect();
@@ -103,9 +106,13 @@ pub fn paste(eq: &EqState, clipboard: &[BandParams]) -> Vec<Action> {
     actions
 }
 
-/// The values of `bands` (Solo is no band value: never copied).
-fn values(eq: &EqState, bands: &[BandId]) -> Vec<BandParams> {
-    bands.iter().map(|&b| eq.snapshot.band(b).params).collect()
+/// The values and dynamics of `bands` (Solo is no band value: never copied).
+fn values(eq: &EqState, bands: &[BandId]) -> Vec<CopiedBand> {
+    let copy = |&b: &BandId| CopiedBand {
+        params: eq.snapshot.band(b).params,
+        dynamics: eq.snapshot.dynamics[b.index()],
+    };
+    bands.iter().map(copy).collect()
 }
 
 /// The bands a band-menu item acts on: `band`, then the other selected used bands when `band` is
@@ -136,6 +143,15 @@ fn band_item(eq: &EqState, band: BandId, command: Command) -> Vec<Action> {
             gesture(eq, &bands(eq, band), |p| BandParams { enabled, ..p })
         }
         Command::InvertGain => gesture(eq, &bands(eq, band), inverted),
+        // The Dynamic switch's act for the menu's band and the selection with it; nothing where
+        // the switch is dimmed, a shape without gain or the band bypassed (the row is dimmed).
+        Command::Dynamic
+            if eq.snapshot.band(band).params.shape.has_gain()
+                && eq.snapshot.band(band).params.enabled =>
+        {
+            let on = !eq.snapshot.dynamics[band.index()].on;
+            panel::dynamics::set_on(eq, &bands(eq, band), on)
+        }
         Command::Shape(shape) => item(Item::Shape(shape)),
         Command::Slope(slope) => item(Item::Slope(slope)),
         // INFERRED: the panel's ✕: the selection deleted and the band

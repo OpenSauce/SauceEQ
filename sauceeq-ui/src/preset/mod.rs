@@ -1,8 +1,8 @@
 //! Presets: SauceEQ's own.
 //!
-//! - [`Preset`]: what a preset holds — every slot's use and parameters, the output gain, Gain
-//!   Scale, Auto Gain's switch and phase invert; not Bypass, metering, the analyzer, the display
-//!   range, the piano switch, zoom, solo or the selection.
+//! - [`Preset`]: what a preset holds — every slot's use, parameters and dynamics, the output
+//!   gain, Depth, Auto Gain's switch and phase invert; not Bypass, metering, the analyzer,
+//!   the display range, the piano switch, zoom, solo or the selection.
 //! - [`file`]: the versioned JSON text of one preset, through file structs of its own.
 //! - [`store`]: the directory of preset files ([`Store`]), the built-in [`BUILT_IN`] entry and
 //!   the default marker.
@@ -14,11 +14,13 @@ pub mod file;
 pub mod store;
 
 #[cfg(test)]
+mod frozen_v1;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use sauceeq_dsp::band::{BandParams, MAX_BANDS, SLOPE_STEP_TOLERANCE, Slope};
 
-use crate::backend::params::{GAIN_SCALE_MAX, GAIN_SCALE_MIN};
+use crate::backend::params::{BandDynamics, GAIN_SCALE_MAX, GAIN_SCALE_MIN};
 use crate::backend::{BandSlot, EqSnapshot, OutputState};
 pub use store::{Entry, Listing, Store};
 
@@ -32,6 +34,9 @@ pub struct Preset {
     /// The 24 slots, indexed by `BandId::index`: the parameters of a used slot, `None` for an
     /// unused one (a load resets it to [`BandSlot::default`]).
     pub bands: [Option<BandParams>; MAX_BANDS],
+    /// Each slot's dynamics, indexed as `bands`: meaningful for a used slot (a load writes them),
+    /// [`BandDynamics::default`] for an unused one (a load resets it to that).
+    pub dynamics: [BandDynamics; MAX_BANDS],
     /// Output gain in dB (`f64::NEG_INFINITY` = −∞).
     pub gain_db: f64,
     /// Depth factor (1.0 = 100 %).
@@ -48,6 +53,7 @@ impl Default for Preset {
         let output = OutputState::default();
         Preset {
             bands: [None; MAX_BANDS],
+            dynamics: [BandDynamics::default(); MAX_BANDS],
             gain_db: output.gain_db,
             gain_scale: output.gain_scale,
             auto_gain: output.auto_gain,
@@ -80,8 +86,37 @@ pub fn stored_slope_same(a: Slope, b: Slope) -> bool {
     }
 }
 
+/// Whether two bands' dynamics are the same stored values: the three switches exactly, range,
+/// threshold, attack and release within [`STORED_GAIN_ABS`], the Free corners within
+/// [`STORED_FREQ_Q_REL`] (relative) — the host's f32 storage of each, as for the band's own.
+#[must_use]
+pub fn stored_dynamics_same(a: &BandDynamics, b: &BandDynamics) -> bool {
+    let rel = |x: f64, y: f64| x == y || (x - y).abs() <= STORED_FREQ_Q_REL * x.abs().max(y.abs());
+    let abs = |x: f64, y: f64| x == y || (x - y).abs() <= STORED_GAIN_ABS;
+    // Exhaustive destructuring: a field added fails to compile here until compared.
+    let BandDynamics {
+        on,
+        auto,
+        range_db,
+        threshold_db,
+        attack_pct,
+        release_pct,
+        free,
+        low_hz,
+        high_hz,
+    } = *a;
+    (on, auto, free) == (b.on, b.auto, b.free)
+        && abs(range_db, b.range_db)
+        && abs(threshold_db, b.threshold_db)
+        && abs(attack_pct, b.attack_pct)
+        && abs(release_pct, b.release_pct)
+        && rel(low_hz, b.low_hz)
+        && rel(high_hz, b.high_hz)
+}
+
 impl Preset {
-    /// The preset fields of `snapshot`: used slots with their parameters, the output's four.
+    /// The preset fields of `snapshot`: used slots with their parameters and dynamics (an unused
+    /// slot's dynamics the default), the output's four.
     #[must_use]
     pub fn of(snapshot: &EqSnapshot) -> Self {
         let output = &snapshot.output;
@@ -89,6 +124,13 @@ impl Preset {
             bands: std::array::from_fn(|i| {
                 let slot = &snapshot.bands[i];
                 slot.used.then_some(slot.params)
+            }),
+            dynamics: std::array::from_fn(|i| {
+                if snapshot.bands[i].used {
+                    snapshot.dynamics[i]
+                } else {
+                    BandDynamics::default()
+                }
             }),
             gain_db: output.gain_db,
             gain_scale: output.gain_scale,
@@ -98,12 +140,16 @@ impl Preset {
     }
 
     /// Every value in its range: band parameters through [`BandParams::clamp`], the output gain
-    /// through `bar::output::clamp_gain`, Depth to its range (NaN: the default). A cut's
-    /// Brickwall stays Brickwall; on any other shape it becomes 96 dB/oct (the band's clamp).
+    /// through `bar::output::clamp_gain`, Depth to its range (NaN: the default), dynamics through
+    /// [`BandDynamics::clamp`]. A cut's Brickwall stays Brickwall; on any other shape it becomes
+    /// 96 dB/oct (the band's clamp).
     #[must_use]
     pub fn clamped(mut self) -> Self {
         for params in self.bands.iter_mut().flatten() {
             *params = params.clamp();
+        }
+        for dynamics in &mut self.dynamics {
+            *dynamics = dynamics.clamp();
         }
         self.gain_db = if self.gain_db.is_nan() {
             OutputState::default().gain_db
@@ -118,18 +164,24 @@ impl Preset {
         self
     }
 
-    /// Writes the preset into `snapshot`: each used slot takes its parameters, each unused one
-    /// [`BandSlot::default`], no slot soloed; the output's four. Bypass, metering, the analyzer,
-    /// the display range and the piano switch stay.
+    /// Writes the preset into `snapshot`: each used slot takes its parameters and dynamics, each
+    /// unused one [`BandSlot::default`] and [`BandDynamics::default`] (static, even where a
+    /// deleted dynamic band left its values), no slot soloed; the output's four. Bypass,
+    /// metering, the analyzer, the display range and the piano switch stay.
     pub fn apply(&self, snapshot: &mut EqSnapshot) {
-        for (slot, params) in snapshot.bands.iter_mut().zip(&self.bands) {
-            *slot = match params {
-                Some(params) => BandSlot {
-                    used: true,
-                    params: *params,
-                    solo: false,
-                },
-                None => BandSlot::default(),
+        let slots = snapshot.bands.iter_mut().zip(&mut snapshot.dynamics);
+        for ((slot, dynamics), (params, stored)) in slots.zip(self.bands.iter().zip(&self.dynamics))
+        {
+            (*slot, *dynamics) = match params {
+                Some(params) => (
+                    BandSlot {
+                        used: true,
+                        params: *params,
+                        solo: false,
+                    },
+                    *stored,
+                ),
+                None => (BandSlot::default(), BandDynamics::default()),
             };
         }
         let output = &mut snapshot.output;
@@ -141,7 +193,8 @@ impl Preset {
 
     /// Whether `snapshot` holds this preset: the same slots used with the same shape and
     /// switches, the same output switches, and every number within the host's storage precision
-    /// ([`STORED_FREQ_Q_REL`], [`STORED_GAIN_ABS`], the slope [`stored_slope_same`]).
+    /// ([`STORED_FREQ_Q_REL`], [`STORED_GAIN_ABS`], the slope [`stored_slope_same`]); each used
+    /// slot's dynamics [`stored_dynamics_same`].
     #[must_use]
     pub fn is_in(&self, snapshot: &EqSnapshot) -> bool {
         let rel =
@@ -155,8 +208,10 @@ impl Preset {
                 && abs(a.gain_db, b.gain_db)
         };
         let now = Preset::of(snapshot);
-        let bands = self.bands.iter().zip(&now.bands).all(|pair| match pair {
-            (Some(a), Some(b)) => band(a, b),
+        let slots = self.bands.iter().zip(&now.bands);
+        let dynamics = self.dynamics.iter().zip(&now.dynamics);
+        let bands = slots.zip(dynamics).all(|(pair, (da, db))| match pair {
+            (Some(a), Some(b)) => band(a, b) && stored_dynamics_same(da, db),
             (None, None) => true,
             _ => false,
         });

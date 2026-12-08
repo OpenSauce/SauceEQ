@@ -1,5 +1,6 @@
 //! Host-visible parameters: 24 band
-//! slots × {Exists, Active, Frequency, Gain, Q, Shape, Slope}, Output gain,
+//! slots × {Exists, Active, Frequency, Gain, Q, Shape, Slope, Dynamic, Auto Threshold, Range,
+//! Threshold, Attack, Release, Detector Free, Detector Low, Detector High}, Output gain,
 //! Bypass, Depth, Phase invert and Auto gain, with these host
 //! value semantics:
 //!
@@ -8,14 +9,15 @@
 //!   Frequency is log2(Hz), Q is a 0…1 log position, Shape is a menu index,
 //!   Slope a continuous index over the slope list (`sauceeq_dsp::band::slope_index`:
 //!   0, 6, 12 … 96 dB/oct at 0 … 9, linear between them; 9.5 … 10 is Brickwall). Host
-//!   automation is therefore linear in log-frequency and log-Q.
+//!   automation is therefore linear in log-frequency and log-Q. The dynamics: Range dB,
+//!   Threshold dBFS, Attack / Release per cent, the Free detector's corners log2(Hz).
 //! - Display strings and typed-entry parsing come from `sauceeq_dsp::units`,
 //!   so the host shows exactly the UI's strings and parses text like the UI
 //!   (numbers clamp to the range, impossible tokens reject).
 //! - Band params have no smoothers: coefficient transitions belong to the EQ
 //!   processor. Nor has `output_gain`: `SauceEq::run` ramps it.
-//! - [`SauceEqParams::band`] / [`SauceEqParams::band_used`] are the snapshot
-//!   API for the audio path and the UI backend: pure and allocation-free.
+//! - [`SauceEqParams::band`] / [`SauceEqParams::band_used`] / [`SauceEqParams::dynamics`]
+//!   are the snapshot API for the audio path and the UI backend: pure and allocation-free.
 //!
 //! Ids are stable (hosts key saved state on them): the derive suffixes the
 //! per-band ids with the 1-based slot, `band_freq_1` … `band_freq_24`; the
@@ -27,8 +29,13 @@ use std::sync::{Arc, Mutex};
 
 use nice_plug::prelude::*;
 use sauceeq_dsp::band::{
-    BandParams, DEFAULT_FREQ_HZ, DEFAULT_GAIN_DB, MAX_BANDS, SLOPE_INDEX_MAX, Shape, Slope,
-    slope_from_index, slope_index,
+    BandParams, DEFAULT_FREQ_HZ, DEFAULT_GAIN_DB, Dynamics, MAX_BANDS, SLOPE_INDEX_MAX, Shape,
+    Slope, slope_from_index, slope_index,
+};
+use sauceeq_dsp::dynamics::{
+    AUTO_DEFAULT, CORNER_HIGH_DEFAULT_HZ, CORNER_LOW_DEFAULT_HZ, CORNER_MAX_HZ, CORNER_MIN_HZ,
+    RANGE_DEFAULT_DB, RANGE_MAX_DB, RANGE_MIN_DB, THRESHOLD_DEFAULT_DBFS, THRESHOLD_MAX_DBFS,
+    THRESHOLD_MIN_DBFS, TIME_DEFAULT_PCT, TIME_MAX_PCT, TIME_MIN_PCT,
 };
 use sauceeq_dsp::units::{format, freq, gain, parse, q};
 use sauceeq_ui::backend::AbKept;
@@ -189,6 +196,38 @@ pub struct BandParamSet {
     /// 0.1 – 0.3 saved this id as an integer, which `filter_state` rewrites to the same index.
     #[id = "band_slope"]
     pub slope: FloatParam,
+    /// "Band n Dynamic": whether the band is dynamic. Default off. Turning it off writes
+    /// nothing else: the eight settings below stay and come back with it.
+    #[id = "band_dyn"]
+    pub dynamic: BoolParam,
+    /// "Band n Auto Threshold": the threshold follows the signal. Default on
+    /// (`dynamics::AUTO_DEFAULT`).
+    #[id = "band_auto"]
+    pub auto: BoolParam,
+    /// "Band n Range": dB, linear −30 … +30, default −6.
+    #[id = "band_range"]
+    pub range: FloatParam,
+    /// "Band n Threshold": dBFS, linear −80 … 0, default −30.
+    #[id = "band_threshold"]
+    pub threshold: FloatParam,
+    /// "Band n Attack": per cent, linear 0 … 100, default 50.
+    #[id = "band_attack"]
+    pub attack: FloatParam,
+    /// "Band n Release": per cent, linear 0 … 100, default 50.
+    #[id = "band_release"]
+    pub release: FloatParam,
+    /// "Band n Detector Free": the detector uses the corners below instead of following the
+    /// band. Default off.
+    #[id = "band_det_free"]
+    pub det_free: BoolParam,
+    /// "Band n Detector Low": the Free detector's low corner, log2(Hz), linear over
+    /// log2(10) … log2(20000), default log2(100).
+    #[id = "band_det_low"]
+    pub det_low: FloatParam,
+    /// "Band n Detector High": the Free detector's high corner, log2(Hz), same range,
+    /// default log2(10000).
+    #[id = "band_det_high"]
+    pub det_high: FloatParam,
 }
 
 impl SauceEqParams {
@@ -210,6 +249,15 @@ impl SauceEqParams {
     #[must_use]
     pub fn band_used(&self, i: usize) -> bool {
         self.bands.get(i).is_some_and(|b| b.used.value())
+    }
+
+    /// Band slot `i`'s (0-based) dynamics as clamped values: `None` when its Dynamic switch is
+    /// off or `i` ≥ [`MAX_BANDS`]; else range, threshold, Auto, attack, release and, with
+    /// Detector Free on, the corners in Hz, through [`Dynamics::clamp`]. Pure and
+    /// allocation-free; called per block.
+    #[must_use]
+    pub fn dynamics(&self, i: usize) -> Option<Dynamics> {
+        self.bands.get(i).and_then(BandParamSet::dynamics)
     }
 }
 
@@ -277,7 +325,60 @@ impl BandParamSet {
             .with_string_to_value(Arc::new(|text| {
                 parse::parse_slope(text).map(typed_slope_index)
             })),
+            dynamic: BoolParam::new(name("Dynamic"), false),
+            auto: BoolParam::new(name("Auto Threshold"), AUTO_DEFAULT),
+            range: linear_param(
+                name("Range"),
+                (RANGE_MIN_DB, RANGE_MAX_DB, RANGE_DEFAULT_DB),
+                format::format_range,
+                parse::parse_range,
+            ),
+            threshold: linear_param(
+                name("Threshold"),
+                (
+                    THRESHOLD_MIN_DBFS,
+                    THRESHOLD_MAX_DBFS,
+                    THRESHOLD_DEFAULT_DBFS,
+                ),
+                format::format_threshold,
+                parse::parse_threshold,
+            ),
+            attack: linear_param(
+                name("Attack"),
+                (TIME_MIN_PCT, TIME_MAX_PCT, TIME_DEFAULT_PCT),
+                format::format_time_percent,
+                parse::parse_time_percent,
+            ),
+            release: linear_param(
+                name("Release"),
+                (TIME_MIN_PCT, TIME_MAX_PCT, TIME_DEFAULT_PCT),
+                format::format_time_percent,
+                parse::parse_time_percent,
+            ),
+            det_free: BoolParam::new(name("Detector Free"), false),
+            det_low: corner_param(name("Detector Low"), CORNER_LOW_DEFAULT_HZ),
+            det_high: corner_param(name("Detector High"), CORNER_HIGH_DEFAULT_HZ),
         }
+    }
+
+    /// This slot's dynamics (`None` with Dynamic off), clamped.
+    fn dynamics(&self) -> Option<Dynamics> {
+        self.dynamic.value().then(|| {
+            Dynamics {
+                range_db: f64::from(self.range.value()),
+                threshold_db: f64::from(self.threshold.value()),
+                auto: self.auto.value(),
+                attack_pct: f64::from(self.attack.value()),
+                release_pct: f64::from(self.release.value()),
+                free: self.det_free.value().then(|| {
+                    (
+                        log2_to_corner_hz(self.det_low.value(), CORNER_LOW_DEFAULT_HZ),
+                        log2_to_corner_hz(self.det_high.value(), CORNER_HIGH_DEFAULT_HZ),
+                    )
+                }),
+            }
+            .clamp()
+        })
     }
 
     /// This slot's unsmoothed values as clamped [`BandParams`].
@@ -291,6 +392,69 @@ impl BandParamSet {
             self.enabled.value(),
         )
     }
+}
+
+/// `v` into `min ..= max`; NaN gives `fallback`.
+fn within(v: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if v.is_nan() {
+        fallback
+    } else {
+        v.clamp(min, max)
+    }
+}
+
+/// A linear float parameter over `(min, max, default)` whose plain value is the unit's own
+/// number (dB, dBFS, %): text through `to_text`, typed text through `from_text`, a parsed
+/// number clamped into the range (NaN → the default), impossible text → `None`.
+fn linear_param(
+    name: String,
+    (min, max, default): (f64, f64, f64),
+    to_text: fn(f64) -> String,
+    from_text: fn(&str) -> Option<f64>,
+) -> FloatParam {
+    FloatParam::new(
+        name,
+        default as f32,
+        FloatRange::Linear {
+            min: min as f32,
+            max: max as f32,
+        },
+    )
+    .with_value_to_string(Arc::new(move |v| to_text(f64::from(v))))
+    .with_string_to_value(Arc::new(move |text| {
+        typed_plain(from_text, text, (min, max, default))
+    }))
+}
+
+/// Typed text → a linear parameter's plain value: `from_text`'s number clamped into
+/// `min ..= max` (NaN → `default`); impossible text → `None`.
+fn typed_plain(
+    from_text: fn(&str) -> Option<f64>,
+    text: &str,
+    (min, max, default): (f64, f64, f64),
+) -> Option<f32> {
+    from_text(text).map(|v| within(v, min, max, default) as f32)
+}
+
+/// A Free detector corner parameter: log2(Hz) linear over log2(10) … log2(20000); its text is
+/// the decoded Hz through `format_corner`, typed text through `parse_corner`, clamped into
+/// the corner range (NaN → the default).
+fn corner_param(name: String, default_hz: f64) -> FloatParam {
+    FloatParam::new(
+        name,
+        hz_to_log2(default_hz),
+        FloatRange::Linear {
+            min: hz_to_log2(CORNER_MIN_HZ),
+            max: hz_to_log2(CORNER_MAX_HZ),
+        },
+    )
+    .with_value_to_string(Arc::new(move |v| {
+        format::format_corner(log2_to_corner_hz(v, default_hz))
+    }))
+    .with_string_to_value(Arc::new(move |text| {
+        parse::parse_corner(text)
+            .map(|hz| hz_to_log2(within(hz, CORNER_MIN_HZ, CORNER_MAX_HZ, default_hz)))
+    }))
 }
 
 /// Host plain values → clamped [`BandParams`]. Pure, allocation-free.
@@ -331,17 +495,29 @@ const FREQ_SIGNIFICANT_DIGITS: i32 = 6;
 /// [`SauceEqParams::band`] both use it, so the host string is the UI's
 /// string of the value `band()` returns. Allocation-free.
 fn log2_to_hz(v: f32) -> f64 {
+    freq::clamp_hz(round_decoded_hz(v), DEFAULT_FREQ_HZ)
+}
+
+/// Host log2(Hz) plain value → Hz rounded to [`FREQ_SIGNIFICANT_DIGITS`], not clamped
+/// (non-finite and non-positive values pass through). [`log2_to_hz`] and
+/// [`log2_to_corner_hz`] share it.
+fn round_decoded_hz(v: f32) -> f64 {
     let hz = f64::from(v).exp2();
-    let rounded = if hz.is_finite() && hz > 0.0 {
-        // `exponent` is 0…5 inside the clamp range, so `scale` is an exact
+    if hz.is_finite() && hz > 0.0 {
+        // `exponent` is 0…5 inside the clamp ranges, so `scale` is an exact
         // power of ten and the division is correctly rounded.
         let exponent = hz.log10().floor() as i32;
         let scale = 10f64.powi(FREQ_SIGNIFICANT_DIGITS - 1 - exponent);
         (hz * scale).round() / scale
     } else {
         hz
-    };
-    freq::clamp_hz(rounded, DEFAULT_FREQ_HZ)
+    }
+}
+
+/// Host Detector Low / High plain value (log2 Hz) → Hz: rounded as the band frequency is,
+/// then clamped to the corner range (NaN → `fallback`). Allocation-free.
+fn log2_to_corner_hz(v: f32, fallback: f64) -> f64 {
+    within(round_decoded_hz(v), CORNER_MIN_HZ, CORNER_MAX_HZ, fallback)
 }
 
 /// Host Q plain value (0…1) → Q, clamped.
@@ -446,8 +622,8 @@ mod tests {
     use super::*;
 
     /// Per-band ids in the per-band order (Used, Enabled, Frequency,
-    /// Gain, Q, Shape, Slope), before the derive's `_<n>` suffix (`band_freq_1`).
-    const BAND_IDS: [&str; 7] = [
+    /// Gain, Q, Shape, Slope, then the nine dynamics), before the derive's `_<n>` suffix (`band_freq_1`).
+    const BAND_IDS: [&str; 16] = [
         "band_used",
         "band_enabled",
         "band_freq",
@@ -455,6 +631,15 @@ mod tests {
         "band_q",
         "band_shape",
         "band_slope",
+        "band_dyn",
+        "band_auto",
+        "band_range",
+        "band_threshold",
+        "band_attack",
+        "band_release",
+        "band_det_free",
+        "band_det_low",
+        "band_det_high",
     ];
 
     const fn db(s: f32) -> Slope {
@@ -494,7 +679,7 @@ mod tests {
         }
     }
 
-    // Spec: 24 × 7 band ids + output_gain + bypass + gain_scale +
+    // Spec: 24 × 16 band ids + output_gain + bypass + gain_scale +
     // phase_invert + auto_gain, unique, exact
     // strings; per-band ids carry the 1-based slot suffix, groups are "Band n".
     #[test]
@@ -515,11 +700,22 @@ mod tests {
             expected.push(id.to_owned());
         }
         assert_eq!(ids, expected);
-        assert_eq!(ids.len(), 173);
-        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 173, "ids unique");
+        assert_eq!(ids.len(), 389);
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 389, "ids unique");
+        assert_eq!(
+            ids[384..389],
+            [
+                "output_gain",
+                "bypass",
+                "gain_scale",
+                "phase_invert",
+                "auto_gain"
+            ]
+        );
+        assert_eq!(ids[383], "band_det_high_24");
         // The id constants `SauceEq::filter_state` fills are the attributes'.
         assert_eq!(
-            [ids[170], ids[171], ids[172]],
+            [ids[386], ids[387], ids[388]],
             [GAIN_SCALE_ID, PHASE_INVERT_ID, AUTO_GAIN_ID]
         );
         for id in [
@@ -552,15 +748,15 @@ mod tests {
         let cases = [
             (
                 0,
-                "Band 1 Exists|Band 1 Active|Band 1 Frequency|Band 1 Gain|Band 1 Q|Band 1 Shape|Band 1 Slope",
+                "Band 1 Exists|Band 1 Active|Band 1 Frequency|Band 1 Gain|Band 1 Q|Band 1 Shape|Band 1 Slope|Band 1 Dynamic|Band 1 Auto Threshold|Band 1 Range|Band 1 Threshold|Band 1 Attack|Band 1 Release|Band 1 Detector Free|Band 1 Detector Low|Band 1 Detector High",
             ),
             (
                 11,
-                "Band 12 Exists|Band 12 Active|Band 12 Frequency|Band 12 Gain|Band 12 Q|Band 12 Shape|Band 12 Slope",
+                "Band 12 Exists|Band 12 Active|Band 12 Frequency|Band 12 Gain|Band 12 Q|Band 12 Shape|Band 12 Slope|Band 12 Dynamic|Band 12 Auto Threshold|Band 12 Range|Band 12 Threshold|Band 12 Attack|Band 12 Release|Band 12 Detector Free|Band 12 Detector Low|Band 12 Detector High",
             ),
             (
                 23,
-                "Band 24 Exists|Band 24 Active|Band 24 Frequency|Band 24 Gain|Band 24 Q|Band 24 Shape|Band 24 Slope",
+                "Band 24 Exists|Band 24 Active|Band 24 Frequency|Band 24 Gain|Band 24 Q|Band 24 Shape|Band 24 Slope|Band 24 Dynamic|Band 24 Auto Threshold|Band 24 Range|Band 24 Threshold|Band 24 Attack|Band 24 Release|Band 24 Detector Free|Band 24 Detector Low|Band 24 Detector High",
             ),
         ];
         for (i, names) in cases {
@@ -573,6 +769,15 @@ mod tests {
                 b.q.name(),
                 b.shape.name(),
                 b.slope.name(),
+                b.dynamic.name(),
+                b.auto.name(),
+                b.range.name(),
+                b.threshold.name(),
+                b.attack.name(),
+                b.release.name(),
+                b.det_free.name(),
+                b.det_low.name(),
+                b.det_high.name(),
             ];
             assert_eq!(actual.join("|"), names);
         }
@@ -957,6 +1162,20 @@ mod tests {
             assert!(matches!(b.q.smoothed.style, SmoothingStyle::None));
             assert!(matches!(b.shape.smoothed.style, SmoothingStyle::None));
             assert!(matches!(b.slope.smoothed.style, SmoothingStyle::None));
+            for p in [
+                &b.range,
+                &b.threshold,
+                &b.attack,
+                &b.release,
+                &b.det_low,
+                &b.det_high,
+            ] {
+                assert!(
+                    matches!(p.smoothed.style, SmoothingStyle::None),
+                    "{}",
+                    p.name()
+                );
+            }
         }
         assert!(matches!(
             params.output_gain.smoothed.style,
@@ -1006,7 +1225,7 @@ mod tests {
 
     // The Gain-Q switch is off when the instance is
     // created and is neither a host parameter nor a saved field: with it on, the host parameter
-    // list is still the 24 × 7 + 5 ids `id_list_is_exact_unique_and_stable` pins, and the saved
+    // list is still the 24 × 16 + 5 ids `id_list_is_exact_unique_and_stable` pins, and the saved
     // fields are still the two attributes' ("preset", "ui") with the values of a new instance.
     #[test]
     fn gain_q_is_off_and_neither_a_host_parameter_nor_saved() {
@@ -1014,10 +1233,165 @@ mod tests {
         let params = SauceEqParams::default();
         assert!(!params.gain_q.load(Ordering::Relaxed), "off when created");
         params.gain_q.store(true, Ordering::Relaxed);
-        assert_eq!(params.param_map().len(), 24 * 7 + 5);
+        assert_eq!(params.param_map().len(), 24 * 16 + 5);
         let fields = params.serialize_fields();
         let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
         assert_eq!(keys, ["preset", "ui"]);
         assert_eq!(fields, SauceEqParams::default().serialize_fields());
+    }
+
+    /// A float parameter's linear range ends, plain default and normalised default.
+    fn assert_linear(p: &FloatParam, (min, max): (f64, f64), default: f64, norm: f64) {
+        let FloatRange::Linear { min: lo, max: hi } = p.range() else {
+            panic!("{} is not linear", p.name());
+        };
+        assert_close(f64::from(lo), min, 1e-6, p.name());
+        assert_close(f64::from(hi), max, 1e-6, p.name());
+        assert_close(f64::from(p.default_plain_value()), default, 1e-6, p.name());
+        assert_close(f64::from(p.value()), default, 1e-6, p.name());
+        let n = p.preview_normalized(p.default_plain_value());
+        assert_close(f64::from(n), norm, 1e-6, p.name());
+    }
+
+    // The nine dynamics parameters of every band: kinds, range ends and defaults (plain and
+    // normalised). Dynamic off, Auto on, Free off; Range −30 … +30 dB at −6;
+    // Threshold −80 … 0 dBFS at −30; Attack / Release 0 … 100 % at 50; corners log2 Hz over
+    // log2 10 … log2 20000 at log2 100 / log2 10000.
+    #[test]
+    fn dynamics_params_kinds_ranges_and_defaults() {
+        let params = SauceEqParams::default();
+        for b in &params.bands {
+            for (p, on) in [(&b.dynamic, false), (&b.auto, true), (&b.det_free, false)] {
+                assert_eq!(p.default_plain_value(), on, "{}", p.name());
+                assert_eq!(p.value(), on, "{}", p.name());
+                let n = p.preview_normalized(p.default_plain_value());
+                assert_eq!(n, if on { 1.0 } else { 0.0 }, "{}", p.name());
+            }
+            assert_linear(&b.range, (-30.0, 30.0), -6.0, 0.4);
+            assert_linear(&b.threshold, (-80.0, 0.0), -30.0, 0.625);
+            assert_linear(&b.attack, (0.0, 100.0), 50.0, 0.5);
+            assert_linear(&b.release, (0.0, 100.0), 50.0, 0.5);
+            let corners = (LOG2_10, 14.287_712);
+            assert_linear(&b.det_low, corners, 6.643_856, 0.302_936);
+            assert_linear(&b.det_high, corners, 13.287_712, 0.908_807);
+        }
+    }
+
+    // Host text: the dynamics units of `sauceeq_dsp::units` (Range as a gain, Threshold in
+    // dBFS, Attack / Release in per cent, corners as the decoded Hz); typed numbers
+    // clamp to the range, impossible text rejects.
+    #[test]
+    fn dynamics_params_text_round_trips_and_clamps() {
+        let params = SauceEqParams::default();
+        let b = &params.bands[4];
+        assert_float_round_trip(&b.range, &[-30.0, -6.0, 0.0, 9.0, 30.0], 0.005);
+        assert_eq!(display(&b.range, -6.0), "-6.00 dB");
+        assert_eq!(display(&b.range, 9.0), "+9.00 dB");
+        assert_float_round_trip(&b.threshold, &[-80.0, -50.0, -30.0, -12.3, 0.0], 0.05);
+        assert_eq!(display(&b.threshold, -30.0), "-30.0 dBFS");
+        for p in [&b.attack, &b.release] {
+            assert_float_round_trip(p, &[0.0, 12.5, 50.0, 100.0], 0.05);
+            assert_eq!(display(p, 50.0), "50%");
+            assert_eq!(display(p, 12.5), "12.5%");
+        }
+        for p in [&b.det_low, &b.det_high] {
+            for hz in [10.0_f64, 100.0, 447.2, 10_000.0, 20_000.0] {
+                let v = hz.log2() as f32;
+                assert_float_round_trip(p, &[v], 1e-4);
+                assert_eq!(display(p, v), format::format_corner(hz), "{hz} Hz");
+            }
+        }
+        let close = |got: Option<f32>, want: f64, what: &str| {
+            let got = got.unwrap_or_else(|| panic!("{what} parses"));
+            assert_close(f64::from(got), want, 1e-5, what);
+        };
+        close(parse(&b.range, "40"), 30.0, "Range 40");
+        close(parse(&b.threshold, "-90"), -80.0, "Threshold -90");
+        close(parse(&b.threshold, "50%"), -40.0, "Threshold 50%");
+        close(parse(&b.attack, "150"), 100.0, "Attack 150");
+        close(parse(&b.det_low, "5"), LOG2_10, "Low 5 Hz");
+        // The clamp itself (nice-plug's own normalising clamps too, so the host path alone
+        // would not show a missing one).
+        let range = (RANGE_MIN_DB, RANGE_MAX_DB, RANGE_DEFAULT_DB);
+        assert_eq!(typed_plain(parse::parse_range, "40", range), Some(30.0));
+        assert_eq!(typed_plain(parse::parse_range, "-45", range), Some(-30.0));
+        assert_eq!(typed_plain(parse::parse_range, "abc", range), None);
+        let threshold = (
+            THRESHOLD_MIN_DBFS,
+            THRESHOLD_MAX_DBFS,
+            THRESHOLD_DEFAULT_DBFS,
+        );
+        assert_eq!(
+            typed_plain(parse::parse_threshold, "-90", threshold),
+            Some(-80.0)
+        );
+        let time = (TIME_MIN_PCT, TIME_MAX_PCT, TIME_DEFAULT_PCT);
+        assert_eq!(
+            typed_plain(parse::parse_time_percent, "150", time),
+            Some(100.0)
+        );
+        for p in [
+            &b.range,
+            &b.threshold,
+            &b.attack,
+            &b.release,
+            &b.det_low,
+            &b.det_high,
+        ] {
+            assert_eq!(parse(p, "abc"), None, "{}", p.name());
+        }
+    }
+
+    // `dynamics(i)`: `None` with Dynamic off; on, the eight settings exactly (the corners
+    // decoded with the 6-digit rounding); turning Dynamic off writes nothing else, so on again
+    // gives the same values. The params are rebuilt with the values as defaults (nice-plug's
+    // setters are `unsafe`); `dynamics()` reads them like any host value.
+    #[test]
+    fn dynamics_snapshot_off_on_off_on() {
+        fn float(p: &FloatParam, v: f32) -> FloatParam {
+            FloatParam::new("set", v, p.range())
+        }
+        let mut params = SauceEqParams::default();
+        let b = &mut params.bands[2];
+        b.range = float(&b.range, 9.0);
+        b.threshold = float(&b.threshold, -50.0);
+        b.auto = BoolParam::new("set", false);
+        b.det_free = BoolParam::new("set", true);
+        b.det_low = float(&b.det_low, 300f64.log2() as f32);
+        b.det_high = float(&b.det_high, 3000f64.log2() as f32);
+        assert_eq!(params.dynamics(2), None, "Dynamic off");
+        let want = Dynamics {
+            range_db: 9.0,
+            threshold_db: -50.0,
+            auto: false,
+            attack_pct: 50.0,
+            release_pct: 50.0,
+            free: Some((300.0, 3000.0)),
+        };
+        for _ in 0..2 {
+            params.bands[2].dynamic = BoolParam::new("set", true);
+            assert_eq!(params.dynamics(2), Some(want));
+            params.bands[2].dynamic = BoolParam::new("set", false);
+            assert_eq!(params.dynamics(2), None, "off again");
+        }
+        params.bands[2].det_free = BoolParam::new("set", false);
+        params.bands[2].dynamic = BoolParam::new("set", true);
+        assert_eq!(params.dynamics(2).map(|d| d.free), Some(None), "Free off");
+        assert_eq!(params.dynamics(MAX_BANDS), None);
+        let fresh = SauceEqParams::default();
+        assert!((0..MAX_BANDS).all(|i| fresh.dynamics(i).is_none()));
+    }
+
+    // The corner decode shares the band frequency's rounding and clamps to 10 … 20000 Hz;
+    // `log2_to_hz` is unchanged (10 … 30000 Hz).
+    #[test]
+    fn corner_decode_rounds_and_clamps() {
+        assert_eq!(log2_to_corner_hz(1000f64.log2() as f32, 100.0), 1000.0);
+        assert_eq!(log2_to_corner_hz(447.2f64.log2() as f32, 100.0), 447.2);
+        assert_eq!(log2_to_corner_hz(15.0, 100.0), 20_000.0);
+        assert_eq!(log2_to_corner_hz(2.0, 100.0), 10.0);
+        assert_eq!(log2_to_corner_hz(f32::NAN, 100.0), 100.0);
+        assert_eq!(log2_to_hz(15.0), 30_000.0);
+        assert_eq!(log2_to_hz(1000f64.log2() as f32), 1000.0);
     }
 }

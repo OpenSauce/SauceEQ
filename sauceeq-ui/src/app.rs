@@ -521,6 +521,15 @@ pub enum Message {
     /// A wheel turn on the panel's slope text: its notches (up positive), Shift
     /// (`panel::widget::slope_wheel`) and its time, whole ms on the panel's own clock.
     PanelSlopeWheel { notches: f32, fine: bool, t_ms: u64 },
+    /// A pointer input on a dynamics value well (`panel::dynamics::wells::Press`), with the window
+    /// size: `panel::gesture::well`, or its typed field opened.
+    PanelWell {
+        well: panel::dynamics::wells::Well,
+        input: panel::dynamics::wells::Input,
+        size: Size,
+    },
+    /// The open dynamics well field's layer (`entry::dynamics`).
+    DynEntry(entry::dynamics::Event),
     /// The open menu's layer: a row chosen or a press outside (`crate::menus`).
     Menu(menus::Event),
     /// The window was resized to this logical size (the editor persists it;
@@ -829,7 +838,8 @@ impl UndoGate {
                         self.flush(&mut chunk, eq, backend);
                     }
                 }
-                Action::SetBand(band, _) if !self.continues(owner, &chunk, *band) => {}
+                Action::SetBand(band, _) | Action::SetDynamics(band, _)
+                    if !self.continues(owner, &chunk, *band) => {}
                 _ => chunk.push(action.clone()),
             }
         }
@@ -1189,8 +1199,18 @@ fn host_value_same(p: ParamId, a: &EqSnapshot, b: &EqSnapshot) -> bool {
         {
             true
         }
-        ParamId::Band(_, BandParam::Freq | BandParam::Q) => within(&rel),
-        ParamId::Band(_, BandParam::Gain)
+        ParamId::Band(
+            _,
+            BandParam::Freq | BandParam::Q | BandParam::DetLow | BandParam::DetHigh,
+        ) => within(&rel),
+        ParamId::Band(
+            _,
+            BandParam::Gain
+            | BandParam::Range
+            | BandParam::Threshold
+            | BandParam::Attack
+            | BandParam::Release,
+        )
         | ParamId::Output(OutputParam::Gain | OutputParam::GainScale) => within(&abs),
         ParamId::Band(_, BandParam::Slope) => match (a.get(p), b.get(p)) {
             (ParamValue::Slope(x), ParamValue::Slope(y)) => stored_slope_same(x, y),
@@ -1236,7 +1256,7 @@ fn lone_gesture(actions: &[Action]) -> bool {
     !begun.is_empty()
         && loop {
             match rest.next() {
-                Some(Action::SetBand(..)) => {}
+                Some(Action::SetBand(..) | Action::SetDynamics(..)) => {}
                 Some(Action::EndGesture(ids)) => break same(ids) && rest.next().is_none(),
                 _ => break false,
             }
@@ -1353,6 +1373,9 @@ pub struct SauceApp {
     /// The open output gain or Depth field (`entry::output`; never open beside [`Self::entry`] or
     /// the save field: opening it closes a value field, and an open field takes every press).
     output_entry: Option<entry::output::Open>,
+    /// The open field of a dynamics value well (`entry::dynamics`; opening it closes a value
+    /// field and an output field).
+    dyn_entry: Option<entry::dynamics::Open>,
     /// The open preset save field (never open beside [`Self::entry`]: opening it closes that
     /// field, and while it is open its layer takes every press, so no value field opens).
     save_field: Option<entry::save::Open>,
@@ -1377,6 +1400,17 @@ pub struct SauceApp {
     /// Whether the meter drives the frame loop right now: metering on, a bar or hold mark above
     /// its floor.
     meter_active: bool,
+    /// Each band's live dynamics values as the backend last reported them
+    /// (`ParamBackend::dynamics_live`), read again on every frame tick: what the band controls'
+    /// live line and the plot's moving pieces show.
+    dyn_live: [Option<crate::backend::DynamicsLive>; sauceeq_dsp::band::MAX_BANDS],
+    /// The band controls' live numbers: [`Self::dyn_live`] taken on a 100 ms clock.
+    dyn_numbers: crate::panel::dynamics::live::NumberClock,
+    /// When the shown band's block last widened or narrowed: `Some(None)` until the next frame
+    /// tick, then that tick's instant, cleared on the first tick
+    /// [`panel::dynamics::SETTLE_MS`] later. While set, the panel takes a press on its block and
+    /// does nothing (its controls just moved under the pointer).
+    block_moved: Option<Option<Instant>>,
     /// The meter's own clock: the previous tick of its running loop (not the analyzer's);
     /// `None` when the loop stops, so its first tick advances by 0.
     meter_tick: Option<Instant>,
@@ -1554,6 +1588,7 @@ impl SauceApp {
             box_edit: param_display::edit::Edit::default(),
             entry: None,
             output_entry: None,
+            dyn_entry: None,
             save_field: None,
             save_field_job: None,
             undo: UndoGate::default(),
@@ -1564,6 +1599,9 @@ impl SauceApp {
             arrows: crate::keys::ArrowHold::default(),
             meter: crate::meter::Meter::default(),
             meter_active: false,
+            dyn_live: [None; sauceeq_dsp::band::MAX_BANDS],
+            dyn_numbers: crate::panel::dynamics::live::NumberClock::default(),
+            block_moved: None,
             meter_tick: None,
             metering_seen,
             window: Size::new(
@@ -2005,6 +2043,47 @@ impl SauceApp {
             || self.hover.animating()
             || self.menus.animating()
             || self.arrows.pending()
+            || self.dynamics_can_move()
+            || self.block_moved.is_some()
+    }
+
+    /// The shown band and its block's width, if a block is shown.
+    fn block_now(&self) -> Option<(BandId, f32)> {
+        let m = panel::Model::of(&self.state)?;
+        Some((m.band, panel::dynamics::block_width(&m, self.regions())))
+    }
+
+    /// The settle after the block widened or narrowed, moved on by the frame tick at `now`.
+    fn settle_block(&mut self, now: Instant) {
+        let settle = std::time::Duration::from_millis(panel::dynamics::SETTLE_MS);
+        self.block_moved = match self.block_moved {
+            Some(None) => Some(Some(now)),
+            Some(Some(t)) if now.saturating_duration_since(t) >= settle => None,
+            other => other,
+        };
+    }
+
+    /// Whether a band can move by itself: a used, enabled band on a gain shape is dynamic, so
+    /// frames run to read its live values.
+    fn dynamics_can_move(&self) -> bool {
+        let eq = &self.state;
+        eq.used_bands().into_iter().any(|b| {
+            let p = eq.snapshot.band(b).params;
+            let moved = self.dyn_live[b.index()].is_some_and(|l| l.move_db != 0.0);
+            p.enabled && p.shape.has_gain() && (eq.snapshot.dynamics[b.index()].on || moved)
+        })
+    }
+
+    /// Band `band`'s live dynamics values as last read on a frame tick (`None`: none reported).
+    #[must_use]
+    pub fn dyn_live(&self, band: BandId) -> Option<crate::backend::DynamicsLive> {
+        self.dyn_live[band.index()]
+    }
+
+    /// Band `band`'s live numbers: its live values at the last tick of the 100 ms clock.
+    #[must_use]
+    pub fn dyn_numbers(&self, band: BandId) -> Option<crate::backend::DynamicsLive> {
+        self.dyn_numbers.shown(band)
     }
 
     /// Handles a message, clearing only the layers the change touches. Parameter changes made
@@ -2012,7 +2091,16 @@ impl SauceApp {
     /// apart on one target share one); `HostChanged` never does. Afterwards the meter
     /// follows a `metering` flag the message changed ([`Self::follow_metering`]).
     pub fn update(&mut self, message: Message) {
+        let block = self.block_now();
         self.handle(message);
+        // The shown band's block widened or narrowed (its Dynamic switch by the switch, the band
+        // menu, Undo or Redo): it settles before it takes a press.
+        if let (Some((band, was)), Some((now_band, now))) = (block, self.block_now())
+            && band == now_band
+            && was != now
+        {
+            self.block_moved = Some(None);
+        }
         self.follow_metering();
     }
 
@@ -2053,6 +2141,12 @@ impl SauceApp {
                 self.tick_meter(now);
                 self.param_display.tick(now);
                 self.hover.tick(now);
+                self.settle_block(now);
+                for (i, live) in self.dyn_live.iter_mut().enumerate() {
+                    let band = BandId::try_from(i).ok();
+                    *live = band.and_then(|b| self.backend.dynamics_live(b));
+                }
+                self.dyn_numbers.frame(now, &self.dyn_live);
                 self.poll_saves();
                 // An arrow's release no repeat followed within the pair window ends its hold.
                 if self.arrows.due(now) {
@@ -2172,8 +2266,9 @@ impl SauceApp {
                 } else if button == panel::PanelButton::ProportionalQ {
                     self.toggle_gain_q();
                 } else {
-                    // ⏻'s release on it ends its press's gesture: one undo state.
-                    let (owner, actions) = if button.acts_on_press() {
+                    // ⏻'s release on it ends its press's gesture: one undo state (the
+                    // dynamics section's switches acted on their press: their click is nothing).
+                    let (owner, actions) = if button == panel::PanelButton::Bypass {
                         (Owner::Hold, self.bypass.release())
                     } else {
                         (
@@ -2186,12 +2281,14 @@ impl SauceApp {
                 }
             }
             // ⏻ shows its change while held; a press still held (its release
-            // lost) is taken back first, and a held Freeze is taken back first too (C13).
+            // lost) is taken back first, and a held Freeze is taken back first too (C13). Any
+            // other press acting on its press is a new left press elsewhere: it takes them back
+            // too before it acts.
             Message::PanelPress { button, size } => {
                 self.window = size;
+                self.cancel_freeze();
+                self.cancel_bypass(false);
                 if button == panel::PanelButton::Bypass {
-                    self.cancel_freeze();
-                    self.cancel_bypass(false);
                     let actions = self.bypass.press(&self.state);
                     self.undo.apply(
                         Owner::Hold,
@@ -2199,8 +2296,31 @@ impl SauceApp {
                         &mut self.state,
                         self.backend.as_ref(),
                     );
+                } else {
+                    // The dynamics section's switches act on their press, one undo state each.
+                    let actions = panel::buttons::on_press(&self.state, button);
+                    let backend = self.backend.as_ref();
+                    self.undo
+                        .apply(Owner::OneShot, &actions, &mut self.state, backend);
                 }
             }
+            // A drag is one gesture across its messages, a wheel turn or a reset one of its own
+            // (no wheel burst, as the band knobs'); a double-click on the value opens its field.
+            Message::PanelWell { well, input, size } => {
+                self.window = size;
+                if input == panel::dynamics::wells::Input::Entry {
+                    if let Some(open) = entry::dynamics::open(&self.state, well) {
+                        (self.entry, self.output_entry) = (None, None);
+                        self.dyn_entry = Some(open);
+                    }
+                } else {
+                    let actions = panel::gesture::well(&mut self.panel, &self.state, well, input);
+                    let backend = self.backend.as_ref();
+                    self.undo
+                        .apply(Owner::Panel, &actions, &mut self.state, backend);
+                }
+            }
+            Message::DynEntry(event) => self.on_dyn_entry(event),
             Message::PanelCancel { button } => {
                 if button == panel::PanelButton::Bypass {
                     self.cancel_bypass(false);
@@ -2394,6 +2514,11 @@ impl SauceApp {
         let stale = |o: &entry::Open| entry::stale(&self.state, o, self.window, self.regions);
         if self.entry.as_ref().is_some_and(stale) {
             self.entry = None;
+        }
+        let (eq, window, regions) = (&self.state, self.window, self.regions);
+        let dyn_stale = |o: &entry::dynamics::Open| entry::dynamics::stale(eq, o, window, regions);
+        if self.dyn_entry.as_ref().is_some_and(dyn_stale) {
+            self.dyn_entry = None;
         }
         // An output field closes untouched once it has no place, or its drawer is no longer open.
         if self
@@ -2701,6 +2826,7 @@ impl SauceApp {
         self.menus.close();
         self.entry = None;
         self.output_entry = None;
+        self.dyn_entry = None;
         self.save_field = None;
         self.delete_confirm = None;
         self.end_open_presses();
@@ -2907,6 +3033,7 @@ impl SauceApp {
             || self.context.is_open()
             || self.entry.is_some()
             || self.output_entry.is_some()
+            || self.dyn_entry.is_some()
             || self.save_field.is_some()
             || self.about.is_some()
             || self.delete_confirm.is_some()
@@ -3431,7 +3558,12 @@ impl SauceApp {
                     self.range_menu.is_open(),
                     self.interaction.drawing_out(),
                 );
-                let shown = (self.size_list_open(), self.kept.analyzer_colours());
+                let shown = (
+                    self.size_list_open(),
+                    self.kept.analyzer_colours(),
+                    self.dyn_live,
+                    self.interaction.dyn_pointer(),
+                );
                 graph::view_held(&self.state, regions, self.spectra(), meter, shown)
             }
         };
@@ -3446,8 +3578,14 @@ impl SauceApp {
         // is one layer at the band controls' fade.
         let menu = self.menus.panel_kind();
         let shown = panel::Model::of(&self.state).map(|m| panel::Model { menu, ..m });
+        let live = shown.map(|m| crate::panel::dynamics::live::Live {
+            bars: self.dyn_live(m.band),
+            numbers: self.dyn_numbers(m.band),
+        });
         let panel = panel::Panel::new(shown, regions)
             .faded(self.panel_fade())
+            .settling(self.block_moved.is_some())
+            .live(live.unwrap_or_default())
             .into();
         // The drop-down shows and checks the chosen range; the closed button's text is the
         // graph's, at the drawn range. It cannot be open during a dot drag: the press
@@ -3485,10 +3623,11 @@ impl SauceApp {
         );
         // The typed-entry layer above every other one (`crate::entry::layer`): the save field
         // while it is open (no value field is then), else a value field or nothing.
-        let entry = match (&self.save_field, &self.output_entry) {
-            (Some(open), _) => entry::save::view(regions, open),
-            (None, Some(open)) => entry::output::view(regions, open),
-            (None, None) => entry::layer::view(&self.state, regions, self.entry.as_ref()),
+        let entry = match (&self.save_field, &self.output_entry, &self.dyn_entry) {
+            (Some(open), _, _) => entry::save::view(regions, open),
+            (None, Some(open), _) => entry::output::view(regions, open),
+            (None, None, Some(open)) => entry::dynamics::view(&self.state, regions, open),
+            (None, None, None) => entry::layer::view(&self.state, regions, self.entry.as_ref()),
         };
         // The hover panels above the bars, below the lists, menus and the entry field.
         let hover = crate::hoverpanel::layer::view(
@@ -3605,6 +3744,43 @@ impl SauceApp {
     #[must_use]
     pub fn entry(&self) -> Option<&entry::Open> {
         self.entry.as_ref()
+    }
+
+    /// The open field of a dynamics value well.
+    #[must_use]
+    pub fn dyn_entry(&self) -> Option<&entry::dynamics::Open> {
+        self.dyn_entry.as_ref()
+    }
+
+    /// A dynamics value well's field (`entry::dynamics`): its commit applied first through
+    /// `panel::gesture::well_typed` as [`Owner::Panel`] (one undo state, balanced host begin /
+    /// end), then the field closes, stays (invalid text, selected again) or Tab opens the next.
+    fn on_dyn_entry(&mut self, event: entry::dynamics::Event) {
+        use entry::dynamics as d;
+        let Some(open) = self.dyn_entry.as_mut() else {
+            return;
+        };
+        let handled = match event {
+            d::Event::Input(text) => return open.set_text(text),
+            d::Event::Field(event) => d::handle(open, &self.state, &event),
+            d::Event::Away => d::away(open, &self.state),
+        };
+        if let Some((well, value)) = handled.apply {
+            let actions = panel::gesture::well_typed(&mut self.panel, &self.state, well, value);
+            let backend = self.backend.as_ref();
+            self.undo
+                .apply(Owner::Panel, &actions, &mut self.state, backend);
+        }
+        let keep = match handled.then {
+            entry::Then::Stay => true,
+            entry::Then::Close => false,
+            entry::Then::Tab(dir) => {
+                (self.dyn_entry.as_mut()).is_some_and(|open| d::tab(open, &self.state, dir))
+            }
+        };
+        if !keep {
+            self.dyn_entry = None;
+        }
     }
 
     /// Opens the typed-entry field `field` of `band` at `place` (the panel's knobs, the parameter
@@ -3750,6 +3926,7 @@ impl SauceApp {
             covered: self.menus.open().is_some()
                 || self.entry.is_some()
                 || self.output_entry.is_some()
+                || self.dyn_entry.is_some()
                 || self.save_field.is_some()
                 || self.delete_confirm.is_some(),
             // `Save as`'s field and the button's only: `Save` at rest beside Rename's (E-3).

@@ -96,7 +96,7 @@ fn mode_test_c_the_test_palette_does_not_outlive_its_scope() {
 
 /// `Palette { display_bg_stops: …, band_hues: …, band_pops: …, the analyzer's stops: …,
 /// <each opacity>: the light one's, <each other field>: MAGENTA }`, no `..`: a field added to
-/// the palette fails to compile until it is listed. The fifteen opacities (b2, b3, g2) are not
+/// the palette fails to compile until it is listed. The seventeen opacities (b2, b3, g2) are not
 /// colours: they keep `LIGHT`'s.
 macro_rules! all_magenta {
     ($($field:ident),* $(,)?) => {
@@ -126,6 +126,8 @@ macro_rules! all_magenta {
             well_press: LIGHT.well_press,
             lasso_fill_op: LIGHT.lasso_fill_op,
             solo_veil: LIGHT.solo_veil,
+            dyn_span_op: LIGHT.dyn_span_op,
+            dyn_det_op: LIGHT.dyn_det_op,
             $($field: MAGENTA,)*
         }
     };
@@ -158,7 +160,7 @@ static ALL_MAGENTA: Palette = all_magenta! {
     analyzer_twotone_add_fill, analyzer_twotone_cut_fill,
     band_pop_text, panel_step_fill,
     menu_text_disabled, tooltip_text, tooltip_title, chip_hover, bar_chip_on, bar_chip_on_text,
-    brand, brand_on, brand_hover, brand_press, well,
+    brand, brand_on, brand_hover, brand_press, well, bc_dyn_dim_on,
 };
 
 /// Criterion 5 (b): each of the three demo scenes and `default-empty`, rendered
