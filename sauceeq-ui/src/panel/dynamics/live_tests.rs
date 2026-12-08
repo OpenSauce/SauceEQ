@@ -444,6 +444,18 @@ fn no_hint_on_a_dimmed_control() {
     }
 }
 
+/// The `?` menu's `Hints` off turns off hints only: the wells keep their value tooltip.
+#[test]
+fn hints_off_keeps_the_wells_value_tooltip() {
+    let (mut app, _) = app(Shape::Bell, manual());
+    app.state_mut().switches.hints = false;
+    for part in [Part::Range, Part::Threshold, Part::Attack, Part::Release] {
+        let at = on_block(&app, centre(part));
+        assert!(app.value_tip(Some(at), SIZE).is_some(), "{part:?}");
+        assert_eq!(app.hint_target(at, SIZE), None, "{part:?}: no hint");
+    }
+}
+
 /// The value tooltip over a labelled value well pointed at: above it, centred, 8 px clear;
 /// Range and Threshold their value; Attack / Release `Attack · 50%` over t90 of a −12 dB move at
 /// the band's shape, frequency and Q: `7.9 ms` and `622 ms` at a 1 kHz Bell, Q 1, 50 % (the

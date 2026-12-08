@@ -3965,7 +3965,9 @@ impl SauceApp {
     /// (the bars leave it out of the grip; `None` elsewhere keeps the
     /// bars' cache through every other pointer move).
     fn readout_plate_over_grip(&self) -> Option<iced::Rectangle> {
-        let x = self.state.hover.and_then(|h| h.readout_x)?;
+        // `Frequency readout` off: no plate, no cut in the grip.
+        let on = self.state.switches.readout;
+        let x = self.state.hover.and_then(|h| h.readout_x).filter(|_| on)?;
         let (window, range) = (self.window, self.state.drawn_range());
         let layout = graph::layout::Layout::new(window, self.regions, range, self.state.view);
         let (_, _, plate) = graph::draw::readout::place(&layout, x)?;

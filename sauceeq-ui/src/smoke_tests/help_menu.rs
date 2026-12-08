@@ -24,8 +24,8 @@ fn is_help(open: Option<Target>) -> bool {
     matches!(open, Some(Target::Help(_)))
 }
 
-/// The Help menu's rows as the layer has them for the open opening (none open: the three
-/// switches): on the product the `Window size ▸` well follows the switches.
+/// The Help menu's rows as the layer has them for the open opening (none open: the two
+/// switch wells): on the product the `Window size ▸` well follows the switches.
 fn menu_rows(rig: &Rig) -> Vec<crate::menus::context::Row> {
     let lists = match open(rig) {
         Some(Target::Help(lists)) => lists,
@@ -34,14 +34,14 @@ fn menu_rows(rig: &Rig) -> Vec<crate::menus::context::Row> {
     help::rows(rig.app.state().switches, lists.as_ref())
 }
 
-/// The Help menu's switch rows' rects (`help::ORDER`, the first rows) as its layer lays the menu
-/// out now (`help::place`).
+/// The Help menu's switch wells' rects (`help::SWITCH_ROWS`, the first rows, the separator
+/// between the two wells counted) as its layer lays the menu out now (`help::place`).
 pub(crate) fn rows(rig: &Rig) -> Vec<Rectangle> {
     let rows = menu_rows(rig);
     let laid = Laid::on(&rows, rig.app.regions());
     let outer = help::place(laid.size(), rig.app.regions(), REFERENCE_SIZE);
     let mut rects = Place { outer, sub: None }.rows(&laid);
-    rects.truncate(help::ORDER.len());
+    rects.truncate(help::SWITCH_ROWS);
     rects
 }
 
@@ -93,6 +93,8 @@ pub(crate) const ON: DisplaySwitches = DisplaySwitches {
     auto_range: true,
     previews: true,
     param_box: true,
+    hints: true,
+    readout: true,
 };
 
 // INFERRED: the menu opens on the
@@ -120,10 +122,10 @@ fn help_opens_on_the_press_and_its_release_chooses_nothing() {
     assert!(is_help(open(&rig)), "still open");
     assert_eq!(rig.app.state().switches, ON);
     let with_menu = rig.frame();
-    // Each of the menu's three rows is drawn; their union's 1000 px and the open backing's corner
-    // pixel are `the_open_help_backing_reaches_its_corner_through_the_app`'s.
+    // Each row of the menu's switch wells is drawn; their union's 1000 px and the open
+    // backing's corner pixel are `the_open_help_backing_reaches_its_corner_through_the_app`'s.
     let laid_rows = rows(&rig);
-    assert_eq!(laid_rows.len(), 3, "three rows");
+    assert_eq!(laid_rows.len(), 6, "Hints, a separator, four switches");
     for (i, &r) in laid_rows.iter().enumerate() {
         let drawn = differing_in(&before, &with_menu, r);
         assert!(drawn >= 20, "row {i} is drawn: {drawn} px");
@@ -161,7 +163,7 @@ fn the_open_help_backing_reaches_its_corner_through_the_app() {
     assert!(is_help(open(&rig)), "still open");
     let with_menu = rig.frame();
     let [r0, .., r2] = rows(&rig)[..] else {
-        panic!("three rows")
+        panic!("the switch wells' rows")
     };
     let in_rows = |(x, y): Px| {
         let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);

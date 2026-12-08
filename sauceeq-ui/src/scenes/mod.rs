@@ -1706,8 +1706,9 @@ pub fn in_item(
 
 /// `help-menu-open`: a fresh instance, the
 /// creation previews switched off through the Help menu, then the menu opened again by a press on
-/// "Help", the pointer still there: its wells (the three switches with the previews' row
-/// unchecked; `Window size ▸` and `Analyzer colours ▸`; `About SauceEQ`), the item drawn pressed. The look is SauceEQ's own; it is
+/// "Help", the pointer still there: its four wells, eight rows (`Hints`; the four switches with the
+/// previews' row unchecked; `Window size ▸` and `Analyzer colours ▸`; `About SauceEQ`), the item
+/// drawn pressed. The look is SauceEQ's own; it is
 /// not compared.
 #[must_use]
 pub fn help_menu_open() -> Scene {
@@ -3000,7 +3001,7 @@ mod tests {
     }
 
     /// `help-menu-open` has the Help menu open, the previews off and the
-    /// other two switches on, saved through the scene's backend; the pointer's move went nowhere.
+    /// other four switches on, saved through the scene's backend; the pointer's move went nowhere.
     #[test]
     fn help_menu_open_has_the_menu_open_with_the_previews_off() {
         use crate::backend::{DisplaySwitch, DisplaySwitches};
@@ -3029,16 +3030,16 @@ mod tests {
     }
 
     /// Task WINDOW-SIZE-IN-HELP B2: the two `?` path scenes open `?` with the monitor's lists;
-    /// `help-size-list-open` rests on `Window size` (row 4 of `?`, y 104 … 124 at x W − 194 …
-    /// W − 4: centre (1213, 114.5) at the default window); `help-scaling-list-open` moves there
-    /// first, then onto the size list's `Scaling` (y 196 … 216 under the four sizes, at x W − 328 …
-    /// W − 196: centre (1050, 206.5)), and rests on the scaling list's first step (x W − 470 …
-    /// W − 330: centre (912, 206.5)). Slice A2P-02's places at 1312: `?` 1118 … 1308, the size
+    /// `help-size-list-open` rests on `Window size` (row 7 of `?`, y 154 … 174 at x W − 194 …
+    /// W − 4: centre (1213, 164.5) at the default window); `help-scaling-list-open` moves there
+    /// first, then onto the size list's `Scaling` (y 246 … 266 under the four sizes, at x W − 328 …
+    /// W − 196: centre (1050, 256.5)), and rests on the scaling list's first step (x W − 470 …
+    /// W − 330: centre (912, 256.5)). Slice A2P-02's places at 1312: `?` 1118 … 1308, the size
     /// list 984 … 1116, the scaling list 842 … 982.
     /// `help-analyzer-colours-open` at 1312 × 668: the `?` menu 1118 … 1308, its `Analyzer
-    /// colours` row y 125 … 146 (centre (1213, 135.5)), where the pointer moves first; the list
-    /// beside it to its left at x W − 328 … W − 196 = 984 … 1116, its rows level from y 125, the
-    /// pointer resting on `Prism` (y 167 … 188: centre (1050, 177.5)); the `?` menu open with its
+    /// colours` row y 175 … 195 (centre (1213, 185.5)), where the pointer moves first; the list
+    /// beside it to its left at x W − 328 … W − 196 = 984 … 1116, its rows level from y 175, the
+    /// pointer resting on `Prism` (y 217 … 237: centre (1050, 227.5)); the `?` menu open with its
     /// lists, the spectrum in Two-tone (the list's check).
     #[test]
     fn the_analyzer_colours_scene_is_registered_as_described() {
@@ -3046,8 +3047,8 @@ mod tests {
         use crate::menus::context::Target;
         let scene = help_analyzer_colours_open();
         let [row, prism] = help_colours_rows_at(PRODUCT_SIZE, AnalyzerStyle::Prism);
-        assert_eq!(row.center(), Point::new(1213.0, 135.5));
-        assert_eq!(prism.center(), Point::new(1050.0, 177.5));
+        assert_eq!(row.center(), Point::new(1213.0, 185.5));
+        assert_eq!(prism.center(), Point::new(1050.0, 227.5));
         assert_eq!(scene.state.moves, [row.center()]);
         assert_eq!(scene.state.cursor, Some(prism.center()));
         let app = scene.app();
@@ -3063,9 +3064,9 @@ mod tests {
         let size = help_size_list_open();
         let scaling = help_scaling_list_open();
         let [window_size, on_scaling, step] = help_path_centres();
-        assert_eq!(window_size, Point::new(1213.0, 114.5));
-        assert_eq!(on_scaling, Point::new(1050.0, 206.5));
-        assert_eq!(step, Point::new(912.0, 206.5));
+        assert_eq!(window_size, Point::new(1213.0, 164.5));
+        assert_eq!(on_scaling, Point::new(1050.0, 256.5));
+        assert_eq!(step, Point::new(912.0, 256.5));
         assert_eq!(
             (size.state.cursor, &size.state.moves[..]),
             (Some(window_size), &[][..])

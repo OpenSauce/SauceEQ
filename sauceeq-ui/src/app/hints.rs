@@ -184,9 +184,21 @@ impl SauceApp {
         Shown { rect, lines }
     }
 
-    /// The control with a hint at `at` in a `window` window, if any (module text).
+    /// The control with a hint at `at` in a `window` window, if any (module text); none anywhere
+    /// while the `?` menu's `Hints` switch is off ("setting off": no rest starts,
+    /// nothing drawn).
     #[must_use]
     pub fn hint_target(&self, at: Point, window: Size) -> Option<Target> {
+        if !self.state.switches.hints {
+            return None;
+        }
+        self.hint_control(at, window)
+    }
+
+    /// The control with a hint at `at`, whatever the `Hints` switch says: the value tooltip
+    /// finds its labelled wells through it, and the switch turns off hints, not tooltips.
+    #[must_use]
+    pub(crate) fn hint_control(&self, at: Point, window: Size) -> Option<Target> {
         if self.keyboard_taken() {
             return None;
         }
@@ -455,3 +467,7 @@ fn drawer_words(control: Control) -> Hint {
         Control::Meter => Hint::W166,
     }
 }
+
+#[cfg(test)]
+#[path = "help_switches_tests.rs"]
+mod help_switches_tests;

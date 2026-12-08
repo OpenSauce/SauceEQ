@@ -269,6 +269,10 @@ indexed_enum! {
         Previews,
         /// The floating parameter box.
         ParamBox,
+        /// The help hints (`app::hints`): off, none shows anywhere.
+        Hints,
+        /// The frequency readout at the pointer (`graph::draw::readout`): off, none is drawn.
+        Readout,
     }
 }
 
@@ -276,8 +280,8 @@ indexed_enum! {
 /// [`ParamBackend::display_switches`](super::ParamBackend::display_switches), never host
 /// parameters, never an undo state.
 // Measured (`help-menu-open`): all
-// three checked in a fresh instance, so all on by default and in a session saved before they
-// existed.
+// checked in a fresh instance, so all on by default and in a session saved before they
+// existed (`Hints` and `Frequency readout` too: on by default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplaySwitches {
     /// [`DisplaySwitch::AutoRange`].
@@ -286,6 +290,10 @@ pub struct DisplaySwitches {
     pub previews: bool,
     /// [`DisplaySwitch::ParamBox`].
     pub param_box: bool,
+    /// [`DisplaySwitch::Hints`].
+    pub hints: bool,
+    /// [`DisplaySwitch::Readout`].
+    pub readout: bool,
 }
 
 impl Default for DisplaySwitches {
@@ -294,6 +302,8 @@ impl Default for DisplaySwitches {
             auto_range: true,
             previews: true,
             param_box: true,
+            hints: true,
+            readout: true,
         }
     }
 }
@@ -306,6 +316,8 @@ impl DisplaySwitches {
             DisplaySwitch::AutoRange => self.auto_range,
             DisplaySwitch::Previews => self.previews,
             DisplaySwitch::ParamBox => self.param_box,
+            DisplaySwitch::Hints => self.hints,
+            DisplaySwitch::Readout => self.readout,
         }
     }
 
@@ -317,6 +329,8 @@ impl DisplaySwitches {
             DisplaySwitch::AutoRange => s.auto_range = on,
             DisplaySwitch::Previews => s.previews = on,
             DisplaySwitch::ParamBox => s.param_box = on,
+            DisplaySwitch::Hints => s.hints = on,
+            DisplaySwitch::Readout => s.readout = on,
         }
         s
     }

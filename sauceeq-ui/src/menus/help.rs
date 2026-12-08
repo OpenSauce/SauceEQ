@@ -1,11 +1,13 @@
-//! The top bar's Help menu: three switches,
-//! each a row with a check while it is on — the display range expanding while a dot is dragged,
-//! the hover's creation previews, the floating parameter box ([`DisplaySwitch`]). All on in a new
-//! instance; saved with the project through the backend
+//! The top bar's Help menu: five switches,
+//! each a row with a check while it is on — the help hints, the floating parameter box, the
+//! frequency readout at the pointer, the hover's creation previews, the display range expanding
+//! while a dot is dragged ([`DisplaySwitch`]). All on in a new instance; saved with the project
+//! through the backend
 //! ([`ParamBackend::display_switches`](crate::backend::ParamBackend::display_switches)), never a
 //! host parameter or an undo state. Each switch's effect is gated at one place: `SauceApp`'s
-//! `refresh_drawn_range` (auto range), `graph::display_of` (previews), `param_display::model` (the
-//! box).
+//! `hint_target` (hints), `param_display::model` (the box), `graph::display_of` (previews, and
+//! the readout, with the bars' grip told no plate: `readout_plate_over_grip`), `SauceApp`'s
+//! `refresh_drawn_range` (auto range).
 //!
 //! **Routing.** The menu is the right-click menu's third target ([`Target::Help`]): it is drawn,
 //! routed and shielded by that layer (`crate::menus::context`, its rules 2 and 4 – 8 and its
@@ -17,7 +19,7 @@
 //! - It hangs under the Help item on the reference; on the product its right edge is W − 4 and its
 //!   top row 27, under the bar ([`place`]); kept in the window.
 //! - A click (left press and release on one row) toggles that row's switch and closes the menu.
-//! - On the product a fourth row, `Window size ▸`, opens the window size list as its submenu, beside the menu to its left,
+//! - On the product the third well's first row, `Window size ▸`, opens the window size list as its submenu, beside the menu to its left,
 //!   and the list's `Scaling ▸` the scaling list further left; the menu stays open under both. A
 //!   size or a step chosen there does what it does from the grip (`menus::window_size`). The
 //!   window and the monitor are asked when the menu opens ([`Target::Help`]'s lists). Every rule
@@ -91,25 +93,51 @@ pub const fn label(switch: DisplaySwitch) -> &'static str {
         DisplaySwitch::AutoRange => "Auto-expand range",
         DisplaySwitch::Previews => "New-band preview",
         DisplaySwitch::ParamBox => "Hover box",
+        DisplaySwitch::Hints => "Hints",
+        DisplaySwitch::Readout => "Frequency readout",
     }
 }
 
-/// The menu's switch rows top to bottom, on both layouts: the menu's second well in its order
-/// (`Hover box`, `Frequency readout`, `New-band preview`, `Auto-expand range`) of the switches
-/// that exist (no readout switch yet). The order is placement, the
-/// look's; what each row toggles is its [`DisplaySwitch`], whatever its place.
-/// [`DisplaySwitch::ALL`] keeps its own order (the backend's save and load walk it).
-pub const ORDER: [DisplaySwitch; 3] = [
+/// The menu's switch wells top to bottom, on both layouts (the menu's full form): `Hints` alone, then
+/// `Hover box`, `Frequency readout`, `New-band preview`, `Auto-expand range`; a separator between
+/// them. The order is placement, the look's; what each row toggles is its [`DisplaySwitch`],
+/// whatever its place. [`DisplaySwitch::ALL`] keeps its own order (the backend's save and load
+/// walk it).
+pub const WELLS: [&[DisplaySwitch]; 2] = [
+    &[DisplaySwitch::Hints],
+    &[
+        DisplaySwitch::ParamBox,
+        DisplaySwitch::Readout,
+        DisplaySwitch::Previews,
+        DisplaySwitch::AutoRange,
+    ],
+];
+
+/// The menu's switches top to bottom ([`WELLS`] in their order, separators left out).
+pub const ORDER: [DisplaySwitch; 5] = [
+    DisplaySwitch::Hints,
     DisplaySwitch::ParamBox,
+    DisplaySwitch::Readout,
     DisplaySwitch::Previews,
     DisplaySwitch::AutoRange,
 ];
 
-/// The row of `switch` in [`rows`] (its place in [`ORDER`]).
+/// The rows the switch wells take at the top of [`rows`], separators counted: the switches and
+/// the separator between their wells. The product's other wells follow them.
+pub const SWITCH_ROWS: usize = ORDER.len() + WELLS.len() - 1;
+
+/// The row of `switch` in [`rows`], separators counted (its place in [`WELLS`]).
 #[must_use]
 pub fn row_of(switch: DisplaySwitch) -> usize {
-    // `ORDER` holds every switch once (`rows_check_the_switches_that_are_on`), so it is found.
-    ORDER.iter().position(|&s| s == switch).unwrap_or(0)
+    let mut row = 0;
+    for well in WELLS {
+        if let Some(i) = well.iter().position(|&s| s == switch) {
+            return row + i;
+        }
+        row += well.len() + 1;
+    }
+    // `WELLS` holds every switch once (`rows_check_the_switches_that_are_on`), so it is found.
+    0
 }
 
 /// [`rows_checking`] as a new instance shows them: Grey, the default style, checked in the
@@ -129,14 +157,13 @@ pub fn analyzer_colours_row(style: AnalyzerStyle) -> Row {
     }
 }
 
-/// The menu's rows top to bottom, by the menu's wells in their order, each holding the rows of it
-/// that exist (a well with none is not drawn), a separator between wells: the switches of the
-/// menu's second well ([`ORDER`]), each checked while its switch is on in `switches`; then, with
+/// The menu's rows top to bottom, by the menu's wells in their order, a separator between wells:
+/// the two switch wells ([`WELLS`]), each switch checked while it is on in `switches`; then, with
 /// `lists` (the product's menu, [`has_window_size`]), the third well — `Window size ▸` opening
 /// the size list as its submenu (`window_size::help_row`), then `Analyzer colours ▸` opening the
 /// analyzer colours list with `style` checked ([`analyzer_colours_row`]) — and the last well,
-/// [`ABOUT`] (`About SauceEQ` the last row, in its own group). Its other rows are not built
-/// yet; the rows' tops and the menu's height follow from the rows present (the light menu's
+/// [`ABOUT`] (`About SauceEQ` the last row, in its own group): the full menu's eight rows in four
+/// wells. The rows' tops and the menu's height follow from the rows present (the light menu's
 /// layout), never from a figure here.
 #[must_use]
 pub fn rows_checking(
@@ -150,7 +177,13 @@ pub fn rows_checking(
         enabled: true,
         checked: switches.get(switch),
     };
-    let mut rows: Vec<Row> = ORDER.iter().map(row).collect();
+    let mut rows: Vec<Row> = Vec::new();
+    for (i, well) in WELLS.iter().enumerate() {
+        if i > 0 {
+            rows.push(Row::Separator);
+        }
+        rows.extend(well.iter().map(row));
+    }
     if let Some(lists) = lists {
         rows.push(Row::Separator);
         rows.push(super::window_size::help_row(lists));
@@ -182,7 +215,7 @@ pub fn about_shield<'a>(
 
 /// Whether the `?` menu of `regions` has the `Window size ▸` row: the product's, which hangs at
 /// the window's right edge ([`HelpMenuPlace::RightEdge`]). The reference's keeps
-/// three rows (test equipment).
+/// two switch wells (test equipment).
 #[must_use]
 pub fn has_window_size(regions: &Regions) -> bool {
     matches!(regions.help_menu, HelpMenuPlace::RightEdge { .. })
@@ -230,7 +263,7 @@ mod tests {
     use super::*;
 
     /// The product's menu ends with a separator and `About SauceEQ`,
-    /// enabled, unchecked, choosing [`Command::About`]; the reference's three rows have none.
+    /// enabled, unchecked, choosing [`Command::About`]; the reference's switch wells have none.
     #[test]
     fn the_products_last_row_is_about() {
         let product = rows(DisplaySwitches::default(), Some(&Lists::fresh()));
@@ -253,40 +286,104 @@ mod tests {
         );
     }
 
-    /// One row per switch in the menu's order (`Hover box`,
-    /// `New-band preview`, `Auto-expand range`), each checked exactly while its switch is on,
-    /// each choosing that switch; every switch of `ALL` has exactly one row.
-    #[test]
-    fn rows_check_the_switches_that_are_on() {
-        let on = DisplaySwitches::default();
-        let off = on.with(DisplaySwitch::Previews, false);
-        let rows = rows(off, None);
-        assert_eq!(rows.len(), 3);
-        let seen: Vec<_> = rows
-            .iter()
+    /// A switch row's (command, checked); `None` for a separator.
+    fn seen(rows: &[Row]) -> Vec<Option<(Command, bool)>> {
+        rows.iter()
             .map(|r| match r {
                 Row::Action {
                     command, checked, ..
-                } => (*command, *checked),
-                _ => panic!("only actions: {r:?}"),
+                } => Some((*command, *checked)),
+                Row::Separator => None,
+                _ => panic!("only actions and separators: {r:?}"),
             })
-            .collect();
-        assert_eq!(
-            seen,
-            [
-                (Command::Switch(DisplaySwitch::ParamBox), true),
-                (Command::Switch(DisplaySwitch::Previews), false),
-                (Command::Switch(DisplaySwitch::AutoRange), true),
-            ]
-        );
-        assert!(rows.iter().all(|r| r.command().is_some()), "all enabled");
+            .collect()
+    }
+
+    /// Without the product's lists (the full menu's first two wells): `Hints`, a separator, then
+    /// `Hover box`, `Frequency readout`, `New-band preview`, `Auto-expand range`; each checked
+    /// exactly while its switch is on, each choosing that switch; every switch of `ALL` has
+    /// exactly one row, found by [`row_of`].
+    #[test]
+    fn rows_check_the_switches_that_are_on() {
+        use DisplaySwitch::{AutoRange, Hints, ParamBox, Previews, Readout};
+        let on = DisplaySwitches::default();
+        assert!(on.hints && on.readout, "both new switches on by default");
+        for off in [Previews, Hints, Readout] {
+            let switches = on.with(off, false);
+            let rows = rows(switches, None);
+            let want = [
+                Some((Command::Switch(Hints), off != Hints)),
+                None,
+                Some((Command::Switch(ParamBox), true)),
+                Some((Command::Switch(Readout), off != Readout)),
+                Some((Command::Switch(Previews), off != Previews)),
+                Some((Command::Switch(AutoRange), true)),
+            ];
+            assert_eq!(seen(&rows), want, "{off:?} off");
+            assert_eq!(rows.len(), SWITCH_ROWS);
+        }
+        let rows = rows(on, None);
+        let labels: Vec<_> = rows.iter().map(Row::label).collect();
+        let want = [
+            Some("Hints"),
+            None,
+            Some("Hover box"),
+            Some("Frequency readout"),
+            Some("New-band preview"),
+            Some("Auto-expand range"),
+        ];
+        assert_eq!(labels, want);
         for &switch in DisplaySwitch::ALL {
             let n = ORDER.iter().filter(|&&s| s == switch).count();
             assert_eq!(n, 1, "{switch:?}: one row");
+            let n: usize = WELLS
+                .iter()
+                .map(|w| w.iter().filter(|&&s| s == switch).count())
+                .sum();
+            assert_eq!(n, 1, "{switch:?}: in one well");
             assert_eq!(
                 rows[row_of(switch)].command(),
                 Some(Command::Switch(switch))
             );
         }
+        assert_eq!(
+            [Hints, ParamBox, Readout, Previews, AutoRange].map(row_of),
+            [0, 2, 3, 4, 5]
+        );
+    }
+
+    /// The product's menu, in its full form: eight rows in four wells, `Hints` · `Hover box`,
+    /// `Frequency readout`, `New-band preview`, `Auto-expand range` · `Window size ▸`,
+    /// `Analyzer colours ▸` · `About SauceEQ`, separators between; each switch checked while on.
+    #[test]
+    fn the_products_eight_rows_in_four_wells() {
+        let switches = DisplaySwitches::default().with(DisplaySwitch::Hints, false);
+        let rows = rows(switches, Some(&Lists::fresh()));
+        let labels: Vec<_> = rows.iter().map(Row::label).collect();
+        let want = [
+            Some("Hints"),
+            None,
+            Some("Hover box"),
+            Some("Frequency readout"),
+            Some("New-band preview"),
+            Some("Auto-expand range"),
+            None,
+            Some("Window size"),
+            Some("Analyzer colours"),
+            None,
+            Some("About SauceEQ"),
+        ];
+        assert_eq!(labels, want);
+        let n = rows.iter().filter(|r| !matches!(r, Row::Separator)).count();
+        assert_eq!(n, 8, "eight rows");
+        assert!(rows[7].submenu().is_some() && rows[8].submenu().is_some());
+        let checked: Vec<bool> = rows[..SWITCH_ROWS]
+            .iter()
+            .filter_map(|r| match r {
+                Row::Action { checked, .. } => Some(*checked),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(checked, [false, true, true, true, true]);
     }
 }

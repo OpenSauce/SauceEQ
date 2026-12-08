@@ -1351,6 +1351,13 @@ pub fn display_of(state: &EqState) -> Display {
         true => h,
         false => crate::model::Hover { preview: None, ..h },
     });
+    // `Frequency readout` off: the drawn hover has no readout (labels, plates as with none); the
+    // state's hover keeps it, so the hover itself is unchanged.
+    let readout = state.switches.readout;
+    let hover = hover.map(|h| crate::model::Hover {
+        readout_x: h.readout_x.filter(|_| readout),
+        ..h
+    });
     Display {
         range: state.drawn_range(),
         view: state.view,

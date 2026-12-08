@@ -422,7 +422,7 @@ fn a_switch_row_closes_the_size_list_and_toggles() {
         .iter()
         .map(|&s| switches.get(s))
         .collect();
-    assert_eq!(on, [false, true, true]);
+    assert_eq!(on, [false, true, true, true, true]);
     assert_eq!(open(&rig), None);
     assert!(rig.mock.calls().is_empty() && undo_depth(&rig) == 0);
 }
