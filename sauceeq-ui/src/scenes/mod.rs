@@ -16,6 +16,7 @@ pub mod box_picker;
 pub mod box_states;
 #[cfg(all(test, feature = "render"))]
 mod bypass_tests;
+pub mod catch_up;
 pub mod edge_dots;
 pub mod entry_states;
 pub mod knob_states;
@@ -2428,6 +2429,7 @@ pub fn all() -> Vec<Scene> {
     .into_iter()
     .chain(dyn_scenes())
     .chain(fade_scenes())
+    .chain(catch_up::scenes())
     .collect()
 }
 
