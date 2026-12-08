@@ -418,12 +418,17 @@ impl BackdropLayers {
     }
 
     /// The UI scale to draw at ([`Scaled`]); a change since the last draw clears the caches
-    /// snapped for the old one: the grid and the near tint.
+    /// snapped for the old one: the grid, the near tint and the four spectrum layers.
     fn sync_scale(&self) -> f32 {
         let (scale, changed) = self.scale.sync();
         if changed {
             self.grid.clear();
             self.near.clear();
+            // The spectrum's vertices lie on the device columns of one scale.
+            self.analyzer.clear();
+            self.traces.clear();
+            self.analyzer_bypassed.clear();
+            self.traces_bypassed.clear();
         }
         scale
     }
@@ -1059,7 +1064,8 @@ impl canvas::Program<Message> for Backdrop<'_> {
                     let mut paints = layers.paints.borrow_mut();
                     let style = display.analyzer_style;
                     let scratch = (&mut *columns, &mut *paints);
-                    draw::analyzer::draw(f, &layout, spectra, scratch, (part, style, bypassed));
+                    let how = (part, style, bypassed);
+                    draw::analyzer::draw(f, &layout, spectra, scratch, how, scale);
                 }
             })
         };

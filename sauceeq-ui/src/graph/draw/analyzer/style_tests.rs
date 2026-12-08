@@ -10,7 +10,7 @@ use crate::graph::layout::FreqView;
 use crate::regions::Regions;
 use crate::scenes::{PRODUCT_SIZE, SMALLEST_SIZE};
 use iced::Size;
-use iced::widget::canvas::Gradient;
+use iced::widget::canvas::{self, Gradient};
 
 /// `--op-dim`, the bypassed spectrum's opacity (both modes).
 const OP_DIM: f32 = 0.38;
@@ -64,14 +64,23 @@ fn zoomed(size: Size, anchor_hz: f64) -> FreqView {
     view
 }
 
-/// Every shape `style` builds of `s` on `layout`, in drawing order.
+/// Every shape `style` builds of `s` on `layout`, in drawing order, at scale 1.
 fn shapes_in(style: AnalyzerStyle, layout: &Layout, s: &Spectra<'_>) -> Vec<(Shape, Vec<Point>)> {
+    shapes_at(style, 1.0, layout, s)
+}
+
+/// [`shapes_in`] at UI `scale`.
+fn shapes_at(
+    style: AnalyzerStyle,
+    scale: f32,
+    layout: &Layout,
+    s: &Spectra<'_>,
+) -> Vec<(Shape, Vec<Point>)> {
     let mut out = Vec::new();
     let mut columns = Columns::default();
     for part in [Part::Areas, Part::Lines] {
-        build_in(style, layout, s, &mut columns, part, &mut |shape, pts| {
-            out.push((shape, pts.to_vec()));
-        });
+        let emit = &mut |shape, pts: &[Point]| out.push((shape, pts.to_vec()));
+        build_in((style, scale), layout, s, &mut columns, part, emit);
     }
     out
 }
@@ -479,6 +488,7 @@ mod drawn {
                     &layout,
                     scratch,
                     (part, self.style, self.bypassed),
+                    1.0,
                 );
             }
             vec![f.into_geometry()]
@@ -709,4 +719,260 @@ mod drawn {
             }
         }
     }
+}
+
+/// One case of [`form_cases`]: (what, pre, post, sample rate).
+type FormCase = (&'static str, Option<Vec<f32>>, Option<Vec<f32>>, f32);
+
+/// The bins of [`every_style_keeps_the_spectrum_s_form`]'s six cases, owned.
+fn form_cases() -> Vec<FormCase> {
+    let hz = |i: usize| {
+        i as f64 * f64::from(sauceeq_dsp::analyzer::Resolution::Medium.bin_width_hz(RATE))
+    };
+    let (cut_pre, cut_post): (Vec<f32>, Vec<f32>) = (0..flat(0.0).len())
+        .map(|i| match hz(i) < 1000.0 {
+            true => (-30.0, -45.0),
+            false => (-40.0, -25.0),
+        })
+        .unzip();
+    let (above, low) = (flat(20.0), flat(-60.0));
+    vec![
+        ("off", None, None, RATE),
+        ("pre", Some(low.clone()), None, RATE),
+        ("post", None, Some(low.clone()), RATE),
+        (
+            "pre + post",
+            Some(cut_pre.clone()),
+            Some(cut_post.clone()),
+            RATE,
+        ),
+        ("above 0 dB", Some(low), Some(above), RATE),
+        ("44.1 kHz", Some(cut_pre), Some(cut_post), 44_100.0),
+    ]
+}
+
+/// FNV-1a over every shape's kind and its points' bits, in order.
+fn fingerprint(shapes: &[(Shape, Vec<Point>)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |v: u32| {
+        for b in v.to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for (shape, pts) in shapes {
+        eat(shape.index() as u32);
+        eat(pts.len() as u32);
+        for p in pts {
+            eat(p.x.to_bits());
+            eat(p.y.to_bits());
+        }
+    }
+    h
+}
+
+/// At scale 1 every style builds today's shapes point for point: the fingerprint of the six
+/// cases of [`every_style_keeps_the_spectrum_s_form`] on both windows, in all four styles, is the
+/// one the logical-grid build gave before the device grid existed (pinned from that build).
+#[test]
+fn scale_one_is_unchanged() {
+    let mut all = Vec::new();
+    for size in [PRODUCT_SIZE, SMALLEST_SIZE] {
+        let layout = layout_on(&Regions::PRODUCT, size.width, size.height);
+        for (_, pre, post, rate) in form_cases() {
+            let s = spectra(pre.as_deref(), post.as_deref(), rate);
+            for style in AnalyzerStyle::ALL {
+                all.extend(shapes_in(style, &layout, &s));
+            }
+        }
+    }
+    let points: usize = all.iter().map(|(_, p)| p.len()).sum();
+    assert_eq!(
+        (all.len(), points, fingerprint(&all)),
+        (102, 101_348, 12_003_104_222_762_260_748),
+        "the logical-grid build's shapes"
+    );
+}
+
+/// The post line's vertices, its pieces joined, of `s` in Two-tone at `scale`.
+fn post_line_at(scale: f32, layout: &Layout, s: &Spectra<'_>) -> Vec<Point> {
+    shapes_at(AnalyzerStyle::TwoTone, scale, layout, s)
+        .into_iter()
+        .filter(|(k, _)| *k == Shape::PostLine)
+        .flat_map(|(_, p)| p)
+        .collect()
+}
+
+/// At scale 2 a line gets one vertex per device column (twice as many). On the product window
+/// the post line (48 kHz, Medium bins, flat at −60 dB) has `round(nyquist column × s) + 1`
+/// distinct vertex x at scale 1, 1.5 and 2 (± 1), the first on x 0, and its interior
+/// vertices lie `1 / s` apart (one device pixel).
+#[test]
+fn one_vertex_per_device_column() {
+    let layout = layout_on(&Regions::PRODUCT, PRODUCT_SIZE.width, PRODUCT_SIZE.height);
+    let nyquist = layout.x_of_freq(f64::from(RATE) / 2.0).round();
+    let low = flat(-60.0);
+    let s = spectra(None, Some(&low), RATE);
+    let mut counts = Vec::new();
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let line = post_line_at(scale, &layout, &s);
+        assert_eq!(line[0].x, 0.0, "scale {scale}: the first vertex on x 0");
+        let mut xs: Vec<f32> = line.iter().map(|p| p.x).collect();
+        xs.sort_by(f32::total_cmp);
+        xs.dedup();
+        let want = (nyquist * f64::from(scale)).round() + 1.0;
+        assert!(
+            (xs.len() as f64 - want).abs() <= 1.0,
+            "scale {scale}: {} vertices, want {want}",
+            xs.len()
+        );
+        let step = 1.0 / scale;
+        for w in xs[1..xs.len() - 1].windows(2) {
+            assert!(
+                (w[1] - w[0] - step).abs() < 1e-3,
+                "scale {scale}: vertices {} and {} not one device pixel apart",
+                w[0],
+                w[1]
+            );
+        }
+        counts.push(xs.len());
+    }
+    // Measured on the product window: 48 kHz's Nyquist lies on logical column 1233.
+    assert_eq!(nyquist, 1233.0, "Nyquist's column");
+    assert_eq!(counts, [1234, 1851, 2468], "vertices at scale 1, 1.5, 2");
+}
+
+/// The areas are built from the same device columns as the lines: at scale 2 the post area's
+/// top edge (its polygon without the two bottom corners) is the post line, vertex for vertex,
+/// on a flat and on a stepped spectrum.
+#[test]
+fn areas_follow_the_device_lines() {
+    let layout = layout_on(&Regions::PRODUCT, PRODUCT_SIZE.width, PRODUCT_SIZE.height);
+    let cases = form_cases();
+    let low = flat(-60.0);
+    let stepped = cases[3].2.clone().expect("the cut case's post bins");
+    for (what, bins) in [("flat", &low), ("stepped", &stepped)] {
+        let s = spectra(None, Some(bins), RATE);
+        let shapes = shapes_at(AnalyzerStyle::TwoTone, 2.0, &layout, &s);
+        let areas: Vec<&Vec<Point>> = shapes
+            .iter()
+            .filter(|(k, _)| *k == Shape::PostArea)
+            .map(|(_, p)| p)
+            .collect();
+        let lines = shapes.iter().filter(|(k, _)| *k == Shape::PostLine).count();
+        assert_eq!((areas.len(), lines), (1, 1), "{what}: one area, one line");
+        let area = areas[0];
+        let bottom = layout.plot_bottom() as f32;
+        assert_eq!(
+            area[0].y, bottom,
+            "{what}: the area starts on the bottom edge"
+        );
+        assert_eq!(area[area.len() - 1].y, bottom, "{what}: and ends on it");
+        let top = &area[1..area.len() - 1];
+        assert_eq!(top, post_line_at(2.0, &layout, &s), "{what}");
+        let one = post_line_at(1.0, &layout, &s).len();
+        assert!(top.len() >= 2 * one - 2, "{what}: {} vs {one}", top.len());
+    }
+}
+
+/// The tilt on the device grid: at scale 1.5 and 2 device column `d` of a flat −30 dB spectrum
+/// is raised by the tilt at its own frequency, `tilt_offset_db(4.5, f(d / s))` (within 1e-3 dB),
+/// and spans the same 1 kHz-pivoted slope as at scale 1 over the same logical x.
+#[test]
+fn the_tilt_follows_each_device_column_s_frequency() {
+    let layout = layout_on(&Regions::PRODUCT, PRODUCT_SIZE.width, PRODUCT_SIZE.height);
+    let bins = flat(-30.0);
+    for scale in [1.5_f64, 2.0] {
+        let mut c = Columns::default();
+        c.fill(&layout, (&bins, RATE), DB_FLOOR, scale);
+        c.tilt(&layout, 4.5, scale);
+        let n = c.db.len();
+        assert_eq!(n, device_columns(&layout, scale), "scale {scale}");
+        for d in [0, 1, n / 7, n / 3, n / 2, 2 * n / 3] {
+            let want = -30.0 + tilt_offset_db(4.5, layout.freq_of_x(d as f64 / scale));
+            assert!(
+                (c.db[d] - want).abs() < 1e-3,
+                "scale {scale}, column {d}: {} vs {want}",
+                c.db[d]
+            );
+        }
+    }
+}
+
+/// A change of UI scale clears the four spectrum caches (the areas, the lines and their bypassed
+/// twins); the same scale again clears nothing.
+#[test]
+fn a_scale_change_clears_the_spectrum_caches() {
+    use crate::graph::BackdropLayers;
+    let layers = BackdropLayers::default();
+    let r = headless();
+    let size = PRODUCT_SIZE;
+    let draws = std::cell::Cell::new(0_u32);
+    // `Cache::draw` by its path (the layout guard resolves a `.draw(` call by name).
+    let draw_all = || {
+        for cache in [
+            &layers.analyzer,
+            &layers.traces,
+            &layers.analyzer_bypassed,
+            &layers.traces_bypassed,
+        ] {
+            let _ = canvas::Cache::draw(cache, &r, size, |_| draws.set(draws.get() + 1));
+        }
+    };
+    let at = |scale: f32| {
+        layers.scale.given.set(Some(scale));
+        assert_eq!(layers.sync_scale(), scale);
+        draw_all();
+        draws.get()
+    };
+    assert_eq!(at(1.0), 4, "first draw: all four built");
+    assert_eq!(at(1.0), 4, "the same scale: none rebuilt");
+    assert_eq!(at(2.0), 8, "scale 2: all four rebuilt");
+    assert_eq!(at(2.0), 8, "scale 2 again: none rebuilt");
+    assert_eq!(at(1.5), 12, "scale 1.5: all four rebuilt");
+}
+
+/// The scale reaches the spectrum through the backdrop's own draw: drawn at 1, then at 2, the
+/// spectrum layers are rebuilt on the device grid (the scratch columns grow from the plot's
+/// logical columns to twice as many device columns), and drawn at 2 again nothing is rebuilt.
+#[test]
+fn the_backdrop_draws_the_spectrum_at_the_ui_scale() {
+    use crate::app::Message;
+    use crate::graph::{Backdrop, BackdropLayers, Display, Graph};
+    let low = flat(-60.0);
+    let backdrop = Backdrop(Graph {
+        display: Display::default(),
+        spectra: Some(spectra(None, Some(&low), RATE)),
+        regions: &Regions::PRODUCT,
+    });
+    let layers = BackdropLayers::default();
+    let r = headless();
+    let bounds = iced::Rectangle::new(Point::ORIGIN, PRODUCT_SIZE);
+    // The columns the spectrum layers built in this draw (0: none rebuilt).
+    let draw_at = |scale: f32| {
+        layers.scale.given.set(Some(scale));
+        layers.columns.borrow_mut().db.clear();
+        let cursor = iced::mouse::Cursor::Unavailable;
+        let theme = iced::Theme::Dark;
+        let _ = <Backdrop<'_> as canvas::Program<Message>>::draw(
+            &backdrop, &layers, &r, &theme, bounds, cursor,
+        );
+        layers.columns.borrow().db.len()
+    };
+    let width = PRODUCT_SIZE.width as usize;
+    assert_eq!(draw_at(1.0), width, "scale 1: one column per logical pixel");
+    assert_eq!(draw_at(1.0), 0, "scale 1 again: cached");
+    assert_eq!(
+        draw_at(2.0),
+        2 * width,
+        "scale 2: rebuilt on the device grid"
+    );
+    assert_eq!(draw_at(2.0), 0, "scale 2 again: cached");
+}
+
+/// A headless tiny-skia renderer.
+fn headless() -> iced::Renderer {
+    use iced::advanced::renderer::Headless;
+    theme::load_fonts();
+    let new = <iced::Renderer as Headless>::new(theme::FONT, iced::Pixels(16.0), Some("tiny-skia"));
+    iced::futures::executor::block_on(new).expect("headless tiny-skia renderer")
 }

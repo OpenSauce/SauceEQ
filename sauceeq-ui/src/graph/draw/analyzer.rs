@@ -2,7 +2,9 @@
 //! layers (the spectrum lies behind the curves).
 //!
 //! - **Horizontal** ([`Columns::fill`]): bins are mapped onto the log frequency axis of
-//!   [`Layout`], one level per pixel column. In the highs, where several bins share a column,
+//!   [`Layout`], one level per **device** pixel column (`round(plot width × scale)` of them at
+//!   the UI scale, each vertex on its device column's centre: a trace as fine as the screen;
+//!   at scale 1 one per pixel column). In the highs, where several bins share a column,
 //!   the column takes their maximum; in the lows, where a column has no bin, it interpolates
 //!   linearly (in dB along x) between the two bins around it — a smooth curve, no bars, with the
 //!   fine detail of the highs kept. Only between two live bins: next to a bin resting
@@ -99,26 +101,33 @@ pub struct Spectra<'a> {
     pub frame: u64,
 }
 
-/// One level per pixel column of the plot (module docs). Reused across frames so the draw
+/// One level per device pixel column of the plot (module docs). Reused across frames so the draw
 /// path allocates nothing per frame beyond the paths themselves.
 #[derive(Debug, Default)]
 pub struct Columns {
-    /// dB per column, `plot().width` long after [`Columns::fill`].
+    /// dB per device column, `round(plot().width × scale)` long after [`Columns::fill`].
     pub db: Vec<f32>,
     /// The pre spectrum's columns while [`Part::Areas`] builds the regions from both.
     pub(crate) pre: Vec<f32>,
 }
 
 impl Columns {
-    /// Maps `bins` (DC … Nyquist at `sample_rate`) onto the columns of `layout`'s plot: the max
+    /// Maps `bins` (DC … Nyquist at `sample_rate`) onto the device columns of `layout`'s plot at
+    /// UI `scale` (bin → column `round(x_of_freq(f) × scale)`): the max
     /// of the bins whose centre rounds to the column; linear interpolation between neighbouring
     /// bins where a column has none, **only when both are live** (above [`DB_FLOOR`]): between a
     /// live bin and one resting on its floor the columns are not drawn (`DB_FLOOR`), so no column
     /// slopes from a live level toward −150 dB (`Columns::span`).
     /// Columns left of the first non-DC bin hold its level, and columns right of Nyquist stay at
     /// `floor`.
-    pub fn fill(&mut self, layout: &Layout, bins: &[f32], sample_rate: f32, floor: f32) {
-        let width = layout.plot().width.max(0.0) as usize;
+    pub fn fill(
+        &mut self,
+        layout: &Layout,
+        (bins, sample_rate): (&[f32], f32),
+        floor: f32,
+        scale: f64,
+    ) {
+        let width = device_columns(layout, scale);
         self.db.clear();
         self.db.resize(width, floor);
         if bins.len() < 2 || width == 0 || sample_rate <= 0.0 {
@@ -132,7 +141,7 @@ impl Columns {
         let mut before: Option<(i64, f64, f32)> = None;
         let last = width as i64 - 1;
         for (i, &db) in bins.iter().enumerate().skip(1) {
-            let x = layout.x_of_freq(i as f64 * bin_hz);
+            let x = layout.x_of_freq(i as f64 * bin_hz) * scale;
             let col = x.round() as i64;
             match prev {
                 None => {
@@ -197,15 +206,16 @@ impl Columns {
 
     /// Adds the tilt to every column (module docs) at the column's own frequency.
     /// On the log axis `tilt · log2(f(x) / 1 kHz)` is linear in x, so the offset is the one at
-    /// column 0 plus `tilt · log2(10) / px per decade` per column — no `powf`/`log2` per column
-    /// ([`tilt_offset_db`] at `layout.freq_of_x(c)` to within 1e-4 dB). Columns at or below the
+    /// column 0 plus `tilt · log2(10) / (px per decade × scale)` per device column — no
+    /// `powf`/`log2` per column ([`tilt_offset_db`] at `layout.freq_of_x(d / scale)` to within
+    /// 1e-4 dB). Columns at or below the
     /// estimator floor (`DB_FLOOR`: no energy, e.g. right of Nyquist or silence) become −∞, so
     /// they are never drawn whatever the tilt and the range (at 120 dB the canvas bottom,
     /// −138.3 dB, lies under `DB_FLOOR` + the tilt at Nyquist).
-    pub fn tilt(&mut self, layout: &Layout, tilt_db_per_oct: f32) {
+    pub fn tilt(&mut self, layout: &Layout, tilt_db_per_oct: f32, scale: f64) {
         let tilt = f64::from(tilt_db_per_oct);
         let at_0 = tilt * (layout.freq_of_x(0.0) / 1000.0).log2();
-        let per_column = tilt * std::f64::consts::LOG2_10 / layout.px_per_decade();
+        let per_column = tilt * std::f64::consts::LOG2_10 / (layout.px_per_decade() * scale);
         for (c, db) in self.db.iter_mut().enumerate() {
             *db = if *db <= DB_FLOOR {
                 f32::NEG_INFINITY
@@ -214,6 +224,12 @@ impl Columns {
             };
         }
     }
+}
+
+/// The plot's device pixel columns at UI `scale`: `round(plot width × scale)` (at scale 1 the
+/// plot's whole logical columns).
+pub(crate) fn device_columns(layout: &Layout, scale: f64) -> usize {
+    (f64::from(layout.plot().width.max(0.0)) * scale).round() as usize
 }
 
 /// Runs of consecutive columns of `db` strictly above `floor`, as `start..end` column ranges.
@@ -307,28 +323,31 @@ struct Bounds {
     right: f32,
     top: f32,
     bottom: f32,
+    /// The UI scale: device pixels per logical one.
+    scale: f64,
 }
 
 impl Bounds {
-    fn of(layout: &Layout) -> Self {
+    fn of(layout: &Layout, scale: f64) -> Self {
         Self {
             left: layout.plot_left() as f32,
             right: layout.plot_right() as f32,
             top: layout.plot_top() as f32,
             bottom: layout.plot_bottom() as f32,
+            scale,
         }
     }
 
-    /// x of column `c`'s vertex among `n`: its pixel centre, except that the plot's first and
-    /// last columns sit on the plot's edges (the first vertex on x 0; a trace reaching
-    /// the last column runs to x W).
+    /// x of device column `c`'s vertex among `n`: its device pixel's centre in logical units,
+    /// `left + (c + ½) / scale`, except that the plot's first and last columns sit on the
+    /// plot's edges (the first vertex on x 0; a trace reaching the last column runs to x W).
     fn x(&self, c: usize, n: usize) -> f32 {
         if c == 0 {
             self.left
         } else if c + 1 == n {
             self.right
         } else {
-            (f64::from(self.left) + c as f64 + PIXEL_CENTRE) as f32
+            (f64::from(self.left) + (c as f64 + PIXEL_CENTRE) / self.scale) as f32
         }
     }
 }
@@ -491,7 +510,7 @@ fn knock_out(
     flush(buf);
 }
 
-/// [`build_in`] in Two-tone, the default style (the tests' shapes).
+/// [`build_in`] in Two-tone, the default style, at scale 1 (the tests' shapes).
 #[cfg(test)]
 pub(crate) fn build(
     layout: &Layout,
@@ -500,12 +519,14 @@ pub(crate) fn build(
     part: Part,
     emit: &mut dyn FnMut(Shape, &[Point]),
 ) {
-    build_in(AnalyzerStyle::TwoTone, layout, spectra, columns, part, emit);
+    let style = AnalyzerStyle::TwoTone;
+    build_in((style, 1.0), layout, spectra, columns, part, emit);
 }
 
-/// Builds every shape of `part` in `style` and hands each to `emit`
+/// Builds every shape of `part` in `style` at UI `scale` and hands each to `emit`
 /// in drawing order: a closed polygon for an area, an open polyline for a line, each inside the
-/// plot rectangle. `columns` is the layer's scratch; the bins go through [`Columns::fill`] and
+/// plot rectangle, with one vertex per device column (lines and the areas' top edges alike).
+/// `columns` is the layer's scratch; the bins go through [`Columns::fill`] and
 /// [`Columns::tilt`] (the function's levels), and a column is drawn when it lies above the
 /// analyzer's canvas bottom ([`Layout::analyzer_bottom_db`]; the runs).
 ///
@@ -519,7 +540,7 @@ pub(crate) fn build(
 ///   and broken at each shown frequency label's knock-out box ([`knock_out`]).
 ///   S1 is drawn inside the boxes as elsewhere.
 pub(crate) fn build_in(
-    style: AnalyzerStyle,
+    (style, scale): (AnalyzerStyle, f32),
     layout: &Layout,
     spectra: &Spectra<'_>,
     columns: &mut Columns,
@@ -528,12 +549,13 @@ pub(crate) fn build_in(
 ) {
     let regions = style.regions();
     let bottom_db = layout.analyzer_bottom_db() as f32;
-    let bounds = Bounds::of(layout);
+    let scale = f64::from(scale);
+    let bounds = Bounds::of(layout, scale);
     let band = (bounds.top, bounds.bottom);
     let (mut poly, mut tmp, mut out) = (Vec::new(), Vec::new(), Vec::new());
     let prepare = |columns: &mut Columns, bins: &[f32]| {
-        columns.fill(layout, bins, spectra.sample_rate, DB_FLOOR);
-        columns.tilt(layout, spectra.tilt_db_per_oct);
+        columns.fill(layout, (bins, spectra.sample_rate), DB_FLOOR, scale);
+        columns.tilt(layout, spectra.tilt_db_per_oct, scale);
     };
     match part {
         Part::Areas => {
@@ -652,7 +674,8 @@ fn added(
     }
 }
 
-/// Draws `part` of `spectra` into `frame` in `style` ([`build_in`]): each area filled in its
+/// Draws `part` of `spectra` into `frame` in `style` at UI `scale` ([`build_in`]: one vertex per
+/// device column): each area filled in its
 /// paint, each line stroked at its width with round joins, all opaque, no fade — flat colours in
 /// Grey and Two-tone, one gradient per shape in Prism and Heat, kept in `paints` across updates
 /// ([`Paints::sync`]). Each part is a layer whose cache is cleared only when the spectra or the
@@ -667,6 +690,7 @@ pub fn draw(
     spectra: &Spectra<'_>,
     (columns, paints): (&mut Columns, &mut Paints),
     (part, style, bypassed): (Part, AnalyzerStyle, bool),
+    scale: f32,
 ) {
     paint(
         frame,
@@ -674,6 +698,7 @@ pub fn draw(
         layout,
         (spectra, columns, paints),
         (part, style, bypassed),
+        scale,
     );
 }
 
@@ -695,6 +720,7 @@ pub(crate) fn draw_with(
         layout,
         (spectra, columns, &mut paints),
         (part, style, false),
+        1.0,
     );
 }
 
@@ -730,10 +756,11 @@ fn paint(
     layout: &Layout,
     (spectra, columns, paints): (&Spectra<'_>, &mut Columns, &mut Paints),
     (part, style, bypassed): (Part, AnalyzerStyle, bool),
+    scale: f32,
 ) {
     let set = paints.sync(style, p, layout);
     build_in(
-        style,
+        (style, scale),
         layout,
         spectra,
         columns,

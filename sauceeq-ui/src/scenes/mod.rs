@@ -2152,6 +2152,17 @@ pub fn default_empty_150() -> Scene {
     }
 }
 
+/// `analyzer-pre-post-200`: [`analyzer_form`]'s Pre + Post scene rasterised at 200 %: the
+/// spectrum's lines and area tops with one vertex per device column.
+#[must_use]
+pub fn analyzer_pre_post_200() -> Scene {
+    Scene {
+        id: "analyzer-pre-post-200",
+        scale: 2.0,
+        ..analyzer_form(true, true)
+    }
+}
+
 /// Every registered scene, in README order.
 #[must_use]
 pub fn all() -> Vec<Scene> {
@@ -2258,6 +2269,7 @@ pub fn all() -> Vec<Scene> {
         help_analyzer_colours_open(),
         default_empty_smallest(),
         default_empty_150(),
+        analyzer_pre_post_200(),
         range_12db_smallest(),
         edge_dots::edge_dots(false),
         edge_dots::edge_dots(true),

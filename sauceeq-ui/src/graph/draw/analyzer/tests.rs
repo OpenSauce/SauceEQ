@@ -92,8 +92,8 @@ pub(crate) fn added_regions_end_at_crossings(layout: &Layout, s: &Spectra<'_>, a
     assert_inside(layout, &all, "the spectra");
     let prepare = |bins: &[f32]| {
         let mut c = Columns::default();
-        c.fill(layout, bins, s.sample_rate, DB_FLOOR);
-        c.tilt(layout, s.tilt_db_per_oct);
+        c.fill(layout, (bins, s.sample_rate), DB_FLOOR, 1.0);
+        c.tilt(layout, s.tilt_db_per_oct, 1.0);
         c
     };
     let (pre, post) = (s.pre.expect("pre"), s.post.expect("post"));
