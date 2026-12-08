@@ -651,3 +651,136 @@ fn c2_depth_and_indices_out_of_range() {
     assert_eq!(p.dynamic_state(usize::MAX), None);
     assert!((2..24).chain([0]).all(|i| p.dynamic_state(i).is_none()));
 }
+
+/// Processes `input` on both channels of a stereo processor in 512-sample blocks; the left
+/// output (the right one is checked equal).
+fn run_stereo(p: &mut EqProcessor, input: &[f32]) -> Vec<f32> {
+    let (mut l, mut r) = (input.to_vec(), input.to_vec());
+    for (bl, br) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+        p.process(&mut [bl, br]);
+    }
+    assert_eq!(bits(&l), bits(&r), "both channels alike");
+    l
+}
+
+/// The readout is the move heard, after the ±30 dB clamp. A Bell at ∓25 dB with a
+/// ∓12 dB range driven full (a tone at −10 dBFS, 20 dB over T −30) hears ∓5 of its move: the
+/// band sits at ∓30 dB at 1 kHz and reports ∓5.00. The same band at 0 dB reports the whole ∓12.
+#[test]
+fn s3_the_readout_is_the_move_heard_after_the_clamp() {
+    let input = tone(FS, secs(FS, 2.0), &[(0, -10.0)]);
+    for (sign, what) in [(-1.0, "cut"), (1.0, "boost")] {
+        let mut p = EqProcessor::new(FS, 2);
+        p.set_band(0, Some(bell(1e3, 25.0 * sign)));
+        p.set_dynamics(0, Some(dynamics(-30.0, 12.0 * sign)));
+        let y = run_stereo(&mut p, &input);
+        let r = p.dynamic_state(0).expect("running");
+        let heard = heard_db(FS, &input, &y);
+        println!("s3 {what}: move {:.4} heard {heard:.4}", r.move_db);
+        close(r.move_db, 5.0 * sign, 0.01, what);
+        close(heard, 30.0 * sign, 0.01, what);
+        // Away from the clamp the move heard is the move asked.
+        let mut p = EqProcessor::new(FS, 2);
+        p.set_band(0, Some(bell(1e3, 0.0)));
+        p.set_dynamics(0, Some(dynamics(-30.0, 12.0 * sign)));
+        run_stereo(&mut p, &input);
+        close(
+            p.dynamic_state(0).expect("running").move_db,
+            12.0 * sign,
+            0.01,
+            what,
+        );
+    }
+}
+
+/// The heard move with the Depth-scaled static gain: static +20 dB at Depth 200 % arrives
+/// clamped to +30, the move (−12 × 2 = −24) is heard as +6 dB, inside the clamp, so the readout is the whole −24.
+#[test]
+fn s3_depth_200_reports_the_whole_move_inside_the_clamp() {
+    let input = a3_signal(FS, 0.7);
+    let mut p = processor(FS, 1, bell(1e3, 40.0), Some(dynamics(-40.0, -12.0)));
+    p.set_dynamic_depth(2.0);
+    let (y, reads) = run(&mut p, &input, None, 16, 1);
+    let (ys, _) = run(
+        &mut processor(FS, 1, bell(1e3, 6.0), None),
+        &input,
+        None,
+        16,
+        1,
+    );
+    close(last(&reads).move_db, -24.0, 0.01, "Depth 2 move");
+    close(
+        heard_db(FS, &input, &y),
+        heard_db(FS, &input, &ys),
+        0.01,
+        "heard as +6",
+    );
+}
+
+/// The times of one step run (ms): attack t90, release t50, release t90, from the readout's
+/// move. A tone at the band (Bell 1 kHz Q 1, R −12, T −42) at −50 dBFS steps to −28 (14 dB
+/// over T, the review's step) at ≈ 0.5 s and back to −50 at ≈ 2 s, both steps on a 512-sample
+/// boundary. (A step 20 dB over reads attack 0 % t90 2.667 ms at 48 and 96 kHz.) The run
+/// is 512-sample blocks; a twin in `CHUNK` blocks gives the same output bits and, at each 512
+/// block end, the same readout, and its readout after every `CHUNK` is the time resolution
+/// (a 512-block readout alone resolves 10.7 ms at 48 kHz).
+fn step_times(fs: f64, attack_pct: f64, release_pct: f64) -> (f64, f64, f64) {
+    let at = |s: f64| ((fs * s / 512.0).round() as usize) * 512;
+    let (on, off) = (at(0.5), at(2.0));
+    let input = tone(fs, at(5.0), &[(0, -50.0), (on, -28.0), (off, -50.0)]);
+    let d = Some(Dynamics {
+        attack_pct,
+        release_pct,
+        ..dynamics(-42.0, -12.0)
+    });
+    let (y512, reads512) = run(
+        &mut processor(fs, 1, bell(1e3, 0.0), d),
+        &input,
+        None,
+        512,
+        1,
+    );
+    let (y, reads) = run(
+        &mut processor(fs, 1, bell(1e3, 0.0), d),
+        &input,
+        None,
+        CHUNK,
+        1,
+    );
+    assert_eq!(bits(&y512), bits(&y), "{fs}: block split");
+    for (j, r) in reads512.iter().enumerate() {
+        assert_eq!(*r, reads[(j + 1) * (512 / CHUNK) - 1], "{fs}: readout {j}");
+    }
+    let moves: Vec<f64> = reads.iter().map(|r| r.expect("running").move_db).collect();
+    let first = |from: usize, hit: &dyn Fn(f64) -> bool| {
+        let k = moves[from / CHUNK..].iter().position(|&m| hit(m));
+        (k.expect("reached") * CHUNK) as f64 / fs * 1e3
+    };
+    let t = (
+        first(on, &|m| m <= -10.8),
+        first(off, &|m| m >= -6.0),
+        first(off, &|m| m >= -1.2),
+    );
+    println!(
+        "fs {fs:>6}: attack {attack_pct} % t90 {:.3} ms | release {release_pct} % t50 {:.3} t90 {:.3} ms",
+        t.0, t.1, t.2
+    );
+    t
+}
+
+/// The 32-sample update keeps the attack / release times at every rate. Measured
+/// (review §3, 48 kHz): 50 %: attack t90 8.0 ms, release t50 / t90 231 / 622 ms; 0 %: attack
+/// t90 2.9 – 3.3 ms, release t50 / t90 90 / 269 ms. 48 kHz runs too, as the times' anchor.
+#[test]
+fn s1_the_times_hold_at_44_1_96_and_192_khz() {
+    for fs in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+        let (a, r50, r90) = step_times(fs, 50.0, 50.0);
+        close(a, 8.0, 0.2, &format!("{fs}: attack 50 % t90"));
+        close(r50, 231.0, 2.0, &format!("{fs}: release 50 % t50"));
+        close(r90, 622.0, 2.0, &format!("{fs}: release 50 % t90"));
+        let (a, r50, r90) = step_times(fs, 0.0, 0.0);
+        assert!((2.9..=3.4).contains(&a), "{fs}: attack 0 % t90 {a:.3}");
+        close(r50, 90.0, 2.0, &format!("{fs}: release 0 % t50"));
+        close(r90, 269.0, 3.0, &format!("{fs}: release 0 % t90"));
+    }
+}

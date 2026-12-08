@@ -203,8 +203,9 @@ pub(super) struct Pass {
 /// What a dynamic band did at its last chunk tick ([`super::EqProcessor::dynamic_state`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DynamicReadout {
-    /// The designed move in dB (added to the band's gain): the move the band's sections are
-    /// designed at, so what is heard. It trails `g` while the onset bound holds it.
+    /// The designed move in dB as heard: the band's gain at the designed move, held to
+    /// ±30 dB, less its static gain (the move itself away from the clamp). It trails `g` while
+    /// the onset bound holds it.
     pub move_db: f64,
     /// The detector's level in dBFS ([`LEVEL_FLOOR_DB`] for silence or cleared state).
     pub level_db: f64,
@@ -235,6 +236,8 @@ pub(super) struct BandDynamics {
     times_for: Option<(Dynamics, Shape, f64, f64, f64)>,
     /// The move the band's active sections are designed at (0.0: the static design).
     pub(super) designed: f64,
+    /// `designed` as heard, after the ±30 dB clamp: what the readout reports.
+    heard: f64,
     /// The move before this stride tick's smoother step: a move equal to it holds still, so
     /// the skip lets it land ([`BandDynamics::wants_design`]).
     held_g: f64,
@@ -259,6 +262,7 @@ impl BandDynamics {
         times: SmootherTimes::INSTANT,
         times_for: None,
         designed: 0.0,
+        heard: 0.0,
         held_g: 0.0,
         releasing_to_0: false,
         step_next: false,
@@ -312,10 +316,18 @@ impl BandDynamics {
         }
     }
 
-    /// The active sections are now designed at the move `m`; the readout shows it.
-    pub(super) fn designed_to(&mut self, m: f64) {
+    /// The active sections are now designed at the move `m` on `p` (the params `effective_at`
+    /// was given); the readout shows the move heard: `m` while `p`'s gain plus `m` is inside
+    /// ±30 dB (bit for bit), else the clamped gain less `p`'s.
+    pub(super) fn designed_to(&mut self, m: f64, p: &BandParams) {
         self.designed = m;
-        self.readout.move_db = m;
+        let sum = p.gain_db + m;
+        self.heard = if !p.shape.has_gain() || (GAIN_MIN..=GAIN_MAX).contains(&sum) {
+            m
+        } else {
+            sum.clamp(GAIN_MIN, GAIN_MAX) - p.gain_db
+        };
+        self.readout.move_db = self.heard;
     }
 
     /// Band off, unused or a shape without gain: everything back to rest, no release (the
@@ -327,6 +339,7 @@ impl BandDynamics {
         self.smoother.reset();
         self.auto = None;
         self.designed = 0.0;
+        self.heard = 0.0;
         self.held_g = 0.0;
         self.releasing_to_0 = false;
         self.step_next = false;
@@ -451,9 +464,9 @@ impl BandDynamics {
         if !hold {
             self.smoother.step(target, self.times, dt);
         }
-        // The designed move until this tick's re-design (if any) lands: what is heard.
+        // The designed move, as heard, until this tick's re-design (if any) lands.
         self.readout = DynamicReadout {
-            move_db: self.designed,
+            move_db: self.heard,
             level_db: level,
             threshold_db: threshold,
         };
