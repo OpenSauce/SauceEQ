@@ -128,7 +128,7 @@ and LV2.
 
 ## Hosts
 
-CLAP and VST3. Tried in Ardour 9 on Linux; other hosts are untried. On Linux the editor window is an X11
+CLAP and VST3. Tried in Ardour 9 on Linux, the sidechain included; other hosts are untried. On Linux the editor window is an X11
 window (on Wayland desktops it runs through XWayland, like the host's other plug-in windows).
 
 ## Build from source
