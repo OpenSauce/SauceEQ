@@ -6,6 +6,39 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
+Sidechain: a dynamic band can follow another signal.
+
+### Added
+
+- **A sidechain input:** the plug-in offers a sidechain input, stereo on a stereo track and mono on
+  a mono one. A host that stored a layout keeps the main width it had.
+- **A Sidechain switch per band** (off by default): a dynamic band with it on listens to the
+  sidechain instead of its own input, through the same detector region, threshold and times. A
+  silent or missing sidechain leaves the band at rest. Presets keep the switch; sessions and presets
+  saved with earlier versions open with it off. The host now sees 413 parameters (389 before), one
+  more per band.
+- **Input | Sidechain in the dynamics section:** a switch chooses what the shown band listens to. A
+  press sets every selected band, as one undo step and one change for the host; the switch is
+  inactive on a band without gain or a bypassed one. With Sidechain chosen and no sidechain coming
+  from the host, the live readout says "No sidechain from the host · the band stays static". The
+  switch has a help hint.
+
+### Changed
+
+- **At the ±30 dB limit the shown move is the move you hear:** when a band's gain plus its move
+  passes the limit, the readout and the display show the move after the limit (a −25 dB bell with a
+  −12 dB range now shows −5 dB, not −12 dB). The sound is the same as before.
+
+### Fixed
+
+- **Auto starts fresh:** Auto switched off and on again starts like a fresh band; it could stay idle
+  for up to about 25 s after loud material.
+- **A sample-rate change resets every band's detector**, so each measures at the new rate.
+- **A broken sidechain sample reads as silence** instead of causing a click.
+- The plug-in framework reads a sidechain only when the host passes one.
+
 ## [0.6.0] - 2026-12-07
 
 Dynamic EQ: bands that move with the level of the signal.
