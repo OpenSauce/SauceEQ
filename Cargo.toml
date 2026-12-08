@@ -23,17 +23,18 @@ nice-plug-xtask = "0.1.1"
 # the branch, push, move `rev` here. Drop this once upstream ships all three fixes.
 [patch.crates-io]
 iced_baseview = { git = "https://github.com/OpenSauce/iced_baseview", rev = "fd244d4b5d9ed0a039f6f8b5414bc9b550ec228e" }
-# nice-plug 0.4.2 with one fix, from the `sauceeq/0.4.2-mono` branch of the OpenSauce fork, pinned
+# nice-plug 0.4.2 with two fixes, from the `sauceeq/0.4.2-mono` branch of the OpenSauce fork, pinned
 # to a commit (issue #5): VST3 `setBusArrangements` adapts empty main arrangements to
 # the mono layout, so Ardour 9.10 (which masks its `kMono` request to 0) gets one channel on a
-# mono track. Every change against the published crate is listed in that branch's `PATCHES.md`.
+# mono track; and the aux bus reads stop at the host's bus count (issue #52). Every change
+# against the published crate is listed in that branch's `PATCHES.md`.
 # All three crates come from the same commit so `Cargo.lock` holds one copy of each (nice-log, a
 # path dependency of nice-plug, follows; nice-plug-iced depends on nice-plug-core directly).
 # To change it: commit on the branch, push, move `rev` here.
 # Drop this once Ardour applies its mono case after the mask, or upstream takes the fallback.
-nice-plug = { git = "https://github.com/OpenSauce/nice-plug", rev = "b3e21fbba1da9649cfbb9b4e07c5da45c53def11" }
-nice-plug-core = { git = "https://github.com/OpenSauce/nice-plug", rev = "b3e21fbba1da9649cfbb9b4e07c5da45c53def11" }
-nice-plug-derive = { git = "https://github.com/OpenSauce/nice-plug", rev = "b3e21fbba1da9649cfbb9b4e07c5da45c53def11" }
+nice-plug = { git = "https://github.com/OpenSauce/nice-plug", rev = "7da91b418c82a4621697d0c01b2e7318a41e049b" }
+nice-plug-core = { git = "https://github.com/OpenSauce/nice-plug", rev = "7da91b418c82a4621697d0c01b2e7318a41e049b" }
+nice-plug-derive = { git = "https://github.com/OpenSauce/nice-plug", rev = "7da91b418c82a4621697d0c01b2e7318a41e049b" }
 # baseview 0.4.2 with three fixes, from the `sauceeq/0.4.2` branch of the OpenSauce fork, pinned
 # to a commit. On X11: Ctrl + a character key reports the layout's character instead of the US
 # character of the key's position, so Ctrl shortcuts follow the letter printed on the key, and

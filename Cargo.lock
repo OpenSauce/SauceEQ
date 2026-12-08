@@ -2180,7 +2180,7 @@ dependencies = [
 [[package]]
 name = "nice-log"
 version = "0.3.1"
-source = "git+https://github.com/OpenSauce/nice-plug?rev=b3e21fbba1da9649cfbb9b4e07c5da45c53def11#b3e21fbba1da9649cfbb9b4e07c5da45c53def11"
+source = "git+https://github.com/OpenSauce/nice-plug?rev=7da91b418c82a4621697d0c01b2e7318a41e049b#7da91b418c82a4621697d0c01b2e7318a41e049b"
 dependencies = [
  "tracing-appender",
  "windows 0.62.2",
@@ -2189,7 +2189,7 @@ dependencies = [
 [[package]]
 name = "nice-plug"
 version = "0.4.2"
-source = "git+https://github.com/OpenSauce/nice-plug?rev=b3e21fbba1da9649cfbb9b4e07c5da45c53def11#b3e21fbba1da9649cfbb9b4e07c5da45c53def11"
+source = "git+https://github.com/OpenSauce/nice-plug?rev=7da91b418c82a4621697d0c01b2e7318a41e049b#7da91b418c82a4621697d0c01b2e7318a41e049b"
 dependencies = [
  "anyhow",
  "anymap3",
@@ -2229,7 +2229,7 @@ dependencies = [
 [[package]]
 name = "nice-plug-core"
 version = "0.4.2"
-source = "git+https://github.com/OpenSauce/nice-plug?rev=b3e21fbba1da9649cfbb9b4e07c5da45c53def11#b3e21fbba1da9649cfbb9b4e07c5da45c53def11"
+source = "git+https://github.com/OpenSauce/nice-plug?rev=7da91b418c82a4621697d0c01b2e7318a41e049b#7da91b418c82a4621697d0c01b2e7318a41e049b"
 dependencies = [
  "atomic_float",
  "atomic_refcell",
@@ -2250,7 +2250,7 @@ dependencies = [
 [[package]]
 name = "nice-plug-derive"
 version = "0.1.2"
-source = "git+https://github.com/OpenSauce/nice-plug?rev=b3e21fbba1da9649cfbb9b4e07c5da45c53def11#b3e21fbba1da9649cfbb9b4e07c5da45c53def11"
+source = "git+https://github.com/OpenSauce/nice-plug?rev=7da91b418c82a4621697d0c01b2e7318a41e049b#7da91b418c82a4621697d0c01b2e7318a41e049b"
 dependencies = [
  "proc-macro2",
  "quote",
