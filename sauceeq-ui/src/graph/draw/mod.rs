@@ -251,23 +251,76 @@ impl Bands {
 // during a lasso; hover or lasso pre-highlight UNVERIFIED).
 #[must_use]
 pub fn hover_fill_band(bands: &Bands, hover: Option<Hover>) -> Option<usize> {
+    hover_fill_of(bands.selected, hover)
+}
+
+/// [`hover_fill_band`] by the selection alone (`selected`, bit `i` band index `i`): what the
+/// app's fade clock observes after every update (`graph::fades::Observed::hover`).
+#[must_use]
+pub fn hover_fill_of(selected: u32, hover: Option<Hover>) -> Option<usize> {
     let hover = hover?;
     let shows = match hover.part {
         BandPart::NearCurve => false,
-        BandPart::Curve => bands.selected != 0,
+        BandPart::Curve => selected != 0,
         BandPart::Dot | BandPart::Area => true,
     };
     hover.band.filter(|_| shows).map(|b| b.index())
 }
 
-/// Whether the bands layer draws the warm all-bands fill: nothing selected and no hover fill
-/// (`hover_fill`, the band of [`hover_fill_band`]) shown.
+/// The fills' strengths one draw of [`fills`] reads: the fade clock's (`graph::fades::Clock`),
+/// or [`FillLook::at_once`] (no fade).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FillLook {
+    /// The band whose hover fill is drawn (band index) and its strength above 0 (its arrival and leave: `graph::fades`).
+    pub hover: Option<(usize, f32)>,
+    /// The bands whose selected fill leaves after a deselect (bit `i` band index `i`), drawn at
+    /// [`Self::mark`] (the band fill fades with the mark; `nodes::Fades::leaving`).
+    pub leaving: u32,
+    /// The leaving selected fills' strength, 0 … 1 (`nodes::Fades::mark`).
+    pub mark: f32,
+    /// The summed-curve fill's strength, 0 … 1 (its fade-in after a deselect).
+    pub sum: f32,
+}
+
+impl FillLook {
+    /// No fade: the hover fill of `hover_fill` (the band of [`hover_fill_band`]) at full
+    /// strength, no fill leaving, the summed fill full.
+    #[must_use]
+    pub fn at_once(hover_fill: Option<usize>) -> Self {
+        Self {
+            hover: hover_fill.map(|b| (b, 1.0)),
+            leaving: 0,
+            mark: 0.0,
+            sum: 1.0,
+        }
+    }
+
+    /// The hover fill's strength on band `index` (0: none).
+    fn hover_on(&self, index: usize) -> f32 {
+        self.hover
+            .filter(|&(b, _)| b == index)
+            .map_or(0.0, |(_, a)| a)
+    }
+
+    /// The leaving selected fill's strength on band `index` (0: not leaving).
+    fn leaving_on(&self, index: usize) -> f32 {
+        if self.leaving & (1 << index) != 0 {
+            self.mark.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Whether the bands layer draws the warm all-bands fill: nothing selected, no hover fill
+/// (`look.hover`) shown and the fill's strength above 0 (`look.sum`). When a hover fill
+/// has cleared the summed fill is drawn again at once, at the strength it has then.
 // The warm fill is absent while an unselected band's fill shows with
 // nothing selected: `bell-1k-hover` fill ΔRGB (+1.6, +15.9, −1.1) at x 620–639, y 230–269 is
 // the band's green only; `bell-1k-plus6-deselected` there has the warm (+8.6, +6.4, +0.7).
 #[must_use]
-pub fn warm(bands: &Bands, hover_fill: Option<usize>) -> bool {
-    bands.selected == 0 && hover_fill.is_none()
+pub fn warm(bands: &Bands, look: &FillLook) -> bool {
+    bands.selected == 0 && look.hover.is_none() && look.sum > 0.0
 }
 
 /// The band layers in one frame, clipped to the plot: [`fills`], [`band_curves`], the composite
@@ -276,7 +329,13 @@ pub fn warm(bands: &Bands, hover_fill: Option<usize>) -> bool {
 /// `hover_fill`: the band whose hover fill shows ([`hover_fill_band`]).
 pub fn bands(frame: &mut Frame, layout: &Layout, bands: &Bands, hover_fill: Option<usize>) {
     let curves = curves::Curves::new(layout, bands);
-    fills(frame, layout, (&curves, bands), hover_fill, 1.0);
+    fills(
+        frame,
+        layout,
+        (&curves, bands),
+        &FillLook::at_once(hover_fill),
+        1.0,
+    );
     band_curves(frame, layout, (&curves, bands), 1.0);
     frame.with_clip(layout.plot(), |f| {
         curves::draw_composite(f, layout, &curves, solo_dim(bands), 1.0);
@@ -290,34 +349,41 @@ fn solo_dim(bands: &Bands) -> solo::Dim {
 }
 
 /// L5a and L5b of the layer order (not the preview's fill, L5c), clipped to the plot: the warm all-bands
-/// fill when [`warm`] (L5a), then the band fills in band order 1 … 24 (L5b) — each band's hover
-/// fill when it is `hover_fill` ([`fills::hovered`]), then its selected fill when it is
-/// selected (a hovered selected band's hover layer under its own selected fill), so a
-/// hovered band's fill lies over every lower band's fill and under every higher one's;
-/// each dimmed while another band is soloed ([`solo::Dim`]). `curves`: the
-/// sampled curves of `bands`; `hover_fill`: the band whose hover fill shows ([`hover_fill_band`]);
-/// `bypass`: the global bypass's factor on every fill's α (1, or `theme::DIM` while the plug-in is
-/// bypassed, per item).
+/// fill when [`warm`] (L5a) at `look.sum`, then the band fills in band order 1 … 24 (L5b) — each
+/// band's hover fill when `look.hover` names it, at its strength ([`fills::hovered`]), then its
+/// selected fill when it is selected, or at `look.mark` while it leaves after a deselect (a
+/// hovered selected band's hover layer under its own selected fill; each fill its own
+/// multiplier), so a hovered band's fill lies over every lower band's fill and under every
+/// higher one's; each dimmed while another band is soloed ([`solo::Dim`]). `curves`: the
+/// sampled curves of `bands`; `look`: the fills' strengths ([`FillLook`]); `bypass`: the global
+/// bypass's factor on every fill's α (1, or `theme::DIM` while the plug-in is bypassed, per
+/// item).
 pub fn fills(
     frame: &mut Frame,
     layout: &Layout,
     (curves, bands): (&curves::Curves, &Bands),
-    hover_fill: Option<usize>,
+    look: &FillLook,
     bypass: f32,
 ) {
     let dim = solo_dim(bands);
-    let warm = warm(bands, hover_fill);
+    let warm = warm(bands, look);
     frame.with_clip(layout.plot(), |f| {
         if warm {
-            fills::warm(f, layout, curves, f64::from(dim.overall() * bypass));
+            let k = dim.overall() * bypass * look.sum;
+            fills::warm(f, layout, curves, f64::from(k));
         }
         for band in &curves.bands {
-            let k = f64::from(dim.band(band.index) * bypass);
-            if hover_fill == Some(band.index) {
-                fills::hovered(f, layout, curves, band, k);
+            let k = dim.band(band.index) * bypass;
+            let hover = look.hover_on(band.index);
+            if hover > 0.0 {
+                fills::hovered(f, layout, curves, band, f64::from(k * hover));
             }
-            if band.selected {
-                fills::selected(f, layout, curves, band, k);
+            let selected = match band.selected {
+                true => 1.0,
+                false => look.leaving_on(band.index),
+            };
+            if selected > 0.0 {
+                fills::selected(f, layout, curves, band, f64::from(k * selected));
             }
         }
     });

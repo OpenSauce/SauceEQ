@@ -746,6 +746,8 @@ fn scenes_with_a_box() {
         "box-picker-open",
         // The box with its gain's typed field open.
         "box-field-open",
+        // The pointer on `BELL1`'s dot, its hover fill half way in.
+        "fade-hover-fill-mid",
     ];
     assert_eq!(with_box, expected);
 }

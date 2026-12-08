@@ -282,35 +282,36 @@ fn held_arrives_and_leaves() {
 
 /// Part d3, "The drawing caches a change must clear": the overlay layer is cleared when
 /// the held set changes (a drag starting or ending, A-15) and when a fade value changes (the
-/// mark's, the idle one), and by nothing else of theirs — the bands, hover-fill and dimming
-/// layers stay; the same display again clears nothing.
+/// mark's, the idle one), and by nothing else of theirs — the bands and dimming layers stay; the
+/// fills (`hover_fill`) only for the mark's, whose band fill leaves with it (`graph::fades`);
+/// the same display again clears nothing.
 #[test]
 fn d3_held_and_fades_clear_the_overlay() {
     use crate::graph::{Display, Layers};
     let layers = Layers::default();
     let mut d = Display::default();
     layers.sync(&d);
-    let step = |d: &Display, what: &str| {
+    let step = |d: &Display, fills: bool, what: &str| {
         let c = layers.sync(d);
         assert!(
-            c.overlay && !c.bands && !c.hover_fill && !c.dim,
+            c.overlay && !c.bands && c.hover_fill == fills && !c.dim,
             "{what}: {c:?}"
         );
         assert!(!layers.sync(d).overlay, "{what}: the same display again");
     };
     d.held = 0b1;
-    step(&d, "a drag starts");
+    step(&d, false, "a drag starts");
     d.held = 0b11;
-    step(&d, "a group drag");
+    step(&d, false, "a group drag");
     d.held = 0;
-    step(&d, "the release");
+    step(&d, false, "the release");
     d.fades.leaving = 0b1;
     d.fades.mark = 0.5;
-    step(&d, "a mark leaving");
+    step(&d, true, "a mark leaving");
     d.fades.mark = 0.25;
-    step(&d, "the mark fading");
+    step(&d, true, "the mark fading");
     d.fades.idle = 0.5;
-    step(&d, "the idle fade");
+    step(&d, false, "the idle fade");
 }
 
 /// Which look a band takes ([`super::Look::of`]): a selected band, not
@@ -2445,11 +2446,11 @@ mod drawn {
         }
     }
 
-    /// Deselecting at once (the deselect sequence, at once while no fade value is supplied), through the app,
-    /// both modes: band 1 (Bell 1.5 kHz +6 dB) selected; a background press held changes nothing
-    /// (the mark stays, 0 px of the box differ from the frame before the press); after the
-    /// release the next frame draws the rest form — the box equals a fresh app's with nothing
-    /// selected (0 differ): no frame of the fade, no other form between.
+    /// Deselecting (the deselect sequence, now timed by `graph::fades`), through the app, both
+    /// modes: band 1 (Bell 1.5 kHz +6 dB) selected; a background press held changes nothing
+    /// (the mark stays, 0 px of the box differ from the frame before the press); the frame right
+    /// after the release still draws the mark (it holds until 74 ms after the first frame);
+    /// once the fades have run out the box equals a fresh app's with nothing selected (0 differ).
     #[test]
     fn deselected_at_once_without_a_fade_value() {
         let s = scene(&[bell_slot(1500.0, 6.0, true)], &[0]);
@@ -2471,6 +2472,9 @@ mod drawn {
             );
             rig.button_up(bg);
             assert!(rig.app.state().selection.is_empty(), "deselected");
+            let released = rig.frame();
+            assert!(marked(&released, c, mode), "{mode:?}: the mark holds");
+            crate::graph::fades_product_tests::run_out(&mut rig.app);
             let after = rig.frame();
             let fresh = AppRig::new(&unselected, mode).frame();
             assert_eq!(

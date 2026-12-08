@@ -20,6 +20,9 @@
 
 pub mod draw;
 pub mod dynamics;
+pub mod fades;
+#[cfg(test)]
+pub(crate) mod fades_product_tests;
 pub mod geometry;
 pub mod interaction;
 pub mod layout;
@@ -68,10 +71,15 @@ pub struct Display {
     /// machine's mode: every dot of a group drag, A-15): drawn in the
     /// held form; a change redraws the overlay (a drag starting or ending).
     pub held: u32,
-    /// The dots' fade values ([`draw::nodes::Fades`]): the default — none leaving,
-    /// none idle — until the function track's timers supply them (not
-    /// filed); a change redraws the overlay.
+    /// The dots' fade values ([`draw::nodes::Fades`]): the app's fade clock's
+    /// ([`fades::Clock::fades`], through [`view_held`]); the default — none leaving, none idle — in
+    /// [`display_of`]. A change redraws the overlay, and the fills while a band's fill leaves
+    /// with its mark ([`Display::fill_look`]).
     pub fades: draw::nodes::Fades,
+    /// The fills' fade values ([`fades::Fills`]): the app's fade clock's ([`fades::Clock::fills`],
+    /// through [`view_held`]); the default — the hover fill at once, the summed fill full — in
+    /// [`display_of`]. A change redraws the fills ([`Cleared::hover_fill`]).
+    pub fills: fades::Fills,
     /// The output meter's rows, flags and readout; the default is the idle
     /// meter ("-INF", empty tracks).
     pub meter: crate::meter::MeterDraw,
@@ -121,6 +129,7 @@ impl Default for Display {
             bypassed: false,
             held: 0,
             fades: draw::nodes::Fades::default(),
+            fills: fades::Fills::default(),
             meter: crate::meter::MeterDraw::default(),
             range_open: false,
             drawn_out: None,
@@ -139,9 +148,30 @@ impl Display {
         draw::hover_fill_band(&self.bands, self.hover)
     }
 
+    /// The fills' strengths this display draws ([`draw::fills`]): the hover fill
+    /// [`fades::Fills::hover`] names (at once: [`Self::hovered`]'s at full strength), the
+    /// leaving bands' selected fills at the mark's strength ([`Self::fades`]), the summed fill at
+    /// [`fades::Fills::sum`].
+    pub(crate) fn fill_look(&self) -> draw::FillLook {
+        let hover = match self.fills.hover {
+            fades::HoverFill::AtOnce => self.hovered().map(|b| (b, 1.0)),
+            fades::HoverFill::Shown(shown) => shown,
+        };
+        let (leaving, mark) = match self.fades {
+            f if f.leaving != 0 && f.mark > 0.0 => (f.leaving, f.mark),
+            _ => (0, 0.0),
+        };
+        draw::FillLook {
+            hover,
+            leaving,
+            mark,
+            sum: self.fills.sum,
+        }
+    }
+
     /// Whether the bands layer draws the warm fill ([`draw::warm`]).
     pub(crate) fn warm(&self) -> bool {
-        draw::warm(&self.bands, self.hovered())
+        draw::warm(&self.bands, &self.fill_look())
     }
 }
 
@@ -300,7 +330,8 @@ pub struct Cleared {
     pub background: bool,
     /// Analyzer layer.
     pub analyzer: bool,
-    /// The hovered fill changed (clears the fills layer, which draws it in band order).
+    /// A fill strength changed: the hover fill (its band or strength), a leaving selected fill,
+    /// the summed fill (clears the fills layer, which draws them in band order).
     pub hover_fill: bool,
     /// Bands layer.
     pub bands: bool,
@@ -458,7 +489,7 @@ pub(crate) fn conditions(last: &Display, now: &Display) -> Cleared {
         ..d.meter
     };
     Cleared {
-        hover_fill: bands || last.hovered() != now.hovered(),
+        hover_fill: bands || last.fill_look() != now.fill_look(),
         bands: bands || last.warm() != now.warm(),
         labels: range || meter_text(last) != meter_text(now),
         overlay: bands
@@ -939,7 +970,7 @@ impl canvas::Program<Message> for Graph<'_> {
         layers.sync_ramp(draw::readout::ramp_key(&layout, readout_x));
         layers.sync_dimmed(display.bypassed);
         let scale = layers.sync_scale();
-        let hovered = display.hovered();
+        let fill_look = display.fill_look();
         // L5 – L9 each at its own α × this; the solo picture, the
         // lasso and the scale texts never take it.
         let k = bypass_factor(display.bypassed);
@@ -950,7 +981,7 @@ impl canvas::Program<Message> for Graph<'_> {
         let ground = [
             layers.fills.draw(renderer, size, |f| {
                 draw::dynamics::region(f, &layout, bands, k);
-                draw::fills(f, &layout, (curves(), bands), hovered, k);
+                draw::fills(f, &layout, (curves(), bands), &fill_look, k);
             }),
             layers.preview_fill.draw(renderer, size, |f| {
                 let look = preview_look(display, &layout, false);
@@ -1368,8 +1399,9 @@ pub fn display_of(state: &EqState) -> Display {
         bypassed: state.snapshot.output.bypass,
         // The app's drag, not the state's: [`view_held`] sets it.
         held: 0,
-        // No timer supplies a fade yet: every form at once.
+        // The app's fade clock, not the state's: [`view_held`] sets them; every form at once.
         fades: draw::nodes::Fades::default(),
+        fills: fades::Fills::default(),
         // The app's meter, not the state's: [`view`] sets it.
         meter: crate::meter::MeterDraw::default(),
         // The app's drop-down, not the state's: [`view_held`] sets it.
@@ -1407,6 +1439,7 @@ pub fn view<'a>(
             [None; sauceeq_dsp::band::MAX_BANDS],
             None,
         ),
+        (draw::nodes::Fades::default(), fades::Fills::default()),
     )
 }
 
@@ -1418,7 +1451,9 @@ pub fn view<'a>(
 /// the band a held curve drag is drawing out (`drawn_out`: the app's
 /// `Interaction::drawing_out`, [`Display::drawn_out`]), and whether the
 /// window size list is open (`size_list`, [`Display::size_list`]) with the spectrum's colour
-/// style (`analyzer_style`, [`Display::analyzer_style`]).
+/// style (`analyzer_style`, [`Display::analyzer_style`]), and the fade clock's values for the
+/// dots and the fills (`fades`, `fills`: the app's [`fades::Clock`]; [`Display::fades`],
+/// [`Display::fills`]).
 #[must_use]
 pub fn view_held<'a>(
     state: &'a EqState,
@@ -1438,6 +1473,7 @@ pub fn view_held<'a>(
         [Option<crate::backend::DynamicsLive>; sauceeq_dsp::band::MAX_BANDS],
         Option<interaction::dynamics::Pointer>,
     ),
+    (fades, fills): (draw::nodes::Fades, fades::Fills),
 ) -> Element<'a, Message> {
     let base = display_of(state);
     let display = Display {
@@ -1449,6 +1485,8 @@ pub fn view_held<'a>(
         size_list,
         analyzer_style,
         dyn_pointer,
+        fades,
+        fills,
         ..base
     };
     let graph = Graph {

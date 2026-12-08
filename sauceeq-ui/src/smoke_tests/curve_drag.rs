@@ -117,6 +117,8 @@ fn a_curve_drag_shows_the_fill_during_the_hold_through_the_app() {
     rig.press();
     for dy in [30.0, 60.0] {
         rig.move_to(x, y - dy);
+        // The hover fill's arrival run out (`graph::fades`).
+        crate::graph::fades_product_tests::run_out(&mut rig.app);
         let frame = rig.frame();
         let band = rig.only();
         let p = in_fill(&rig, &band);
@@ -155,6 +157,8 @@ fn held_creation(rig: &mut Rig) -> (Vec<u8>, sauceeq_dsp::band::BandId, iced::Re
     rig.press();
     rig.move_to(x, y - 60.0);
     rig.move_to(x, y - 120.0);
+    // The hover fill's arrival run out (`graph::fades`).
+    crate::graph::fades_product_tests::run_out(&mut rig.app);
     let hold = rig.frame();
     let before: Vec<_> = rig.app.state().used_bands();
     let id = *before.last().expect("the drawn-out band");
@@ -288,6 +292,7 @@ fn fix_e1b_fill_drawn_during_the_hold() {
         &[id],
         "the click selects it"
     );
+    crate::graph::fades_product_tests::run_out(&mut never.app);
     let rest = never.frame();
     let differ = plot_differences(&rig, &released, &rest, &[]);
     assert!(
@@ -311,6 +316,8 @@ fn a_dot_drag_of_an_existing_band_keeps_its_fill_through_the_app() {
     rig.move_to(x, y);
     rig.press();
     rig.move_to(x, y - 20.0);
+    // The hover fill's arrival run out (`graph::fades`).
+    crate::graph::fades_product_tests::run_out(&mut rig.app);
     let drag = rig.frame();
     let band = rig.only();
     assert!(band.gain_db > 6.5, "dragged up: {band:?}");

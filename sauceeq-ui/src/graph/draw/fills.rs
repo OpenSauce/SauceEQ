@@ -187,7 +187,7 @@ pub fn hover_alpha() -> f64 {
 }
 
 /// The selected `band`'s fill: [`selected_fill`]'s area,
-/// bounded by its curve, at [`selected_alpha`] × `k` (its solo factor).
+/// bounded by its curve, at [`selected_alpha`] × `k` (its solo factor × the bypass factor × its fade strength, `graph::fades`).
 pub fn selected(frame: &mut Frame, layout: &Layout, curves: &Curves, band: &BandCurve, k: f64) {
     fill(
         frame,
@@ -200,7 +200,7 @@ pub fn selected(frame: &mut Frame, layout: &Layout, curves: &Curves, band: &Band
 
 /// The hovered `band`'s fill, drawn among the band fills in band order
 /// (`graph::draw::fills`): the selected fill's area
-/// at [`hover_alpha`] × `k` (its solo factor).
+/// at [`hover_alpha`] × `k` (its solo factor × the bypass factor × its fade strength, `graph::fades`).
 pub fn hovered(frame: &mut Frame, layout: &Layout, curves: &Curves, band: &BandCurve, k: f64) {
     fill(frame, layout, curves, band, hover_alpha() * k);
 }
@@ -230,7 +230,7 @@ fn cut(frame: &mut Frame, layout: &Layout, line: &[(f64, f64)], (colour, a): (Co
 }
 
 /// The all-bands fill between the summed curve and 0 dB, each side (table F): the
-/// palette's `sum_fill` at `fill_sum` × `k` (the overall curve's solo factor), flat.
+/// palette's `sum_fill` at `fill_sum` × `k` (the overall curve's solo factor × the bypass factor × its fade strength), flat.
 pub fn warm(frame: &mut Frame, layout: &Layout, curves: &Curves, k: f64) {
     let points = curves
         .xs

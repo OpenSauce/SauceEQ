@@ -785,11 +785,14 @@ fn click_in_a_band_fill_selects_it_and_creates_nothing() {
         rig.app.state().selection.is_empty(),
         "background click deselects"
     );
+    // The deselect's fades run out, then the hover fill's arrival (`graph::fades`).
+    crate::graph::fades_product_tests::run_out(&mut rig.app);
     let deselected = rig.frame();
     rig.mock.clear_calls();
     // The probe: 60 px below the dot, in BELL1's fill.
     let probe = (dot.0, dot.1 + 60.0);
     rig.move_to(probe.0, probe.1);
+    crate::graph::fades_product_tests::run_out(&mut rig.app);
     let hovered = rig.frame();
     assert!(
         luma_change(&deselected, &hovered, px(probe)) > 0.0,

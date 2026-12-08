@@ -1469,6 +1469,10 @@ pub struct SauceApp {
     /// The bottom strip's hover panels: closed at construction, so a
     /// reopened editor keeps nothing sticky.
     pub(crate) hover: crate::hoverpanel::Hover,
+    /// The clock the dots' and the fills' fades run on (`graph::fades`): observed after every
+    /// update ([`Self::observe_fades`]), advanced by the frame ticks, drawn through
+    /// `graph::view_held`.
+    pub(crate) fades: graph::fades::Clock,
     /// The output drawer's held Depth press (`app::output_panel`).
     output_panel: output_panel::OutputPanel,
     /// The kept UI settings' holder, the colour mode its first field, the spectrum's colour style
@@ -1627,6 +1631,7 @@ impl SauceApp {
             failure: None,
             sent_switch: None,
             hover: crate::hoverpanel::Hover::default(),
+            fades: graph::fades::Clock::default(),
             output_panel: output_panel::OutputPanel::default(),
             kept: crate::settings::KeptHolder::private(crate::settings::Kept::DEFAULT),
             scale: 1.0,
@@ -2035,7 +2040,8 @@ impl SauceApp {
     }
 
     /// Whether a per-frame tick is needed: the spike's placeholder, the live analyzer, the
-    /// output meter, the parameter display's fade, or a preset save's write in flight (each
+    /// output meter, the parameter display's fade, the dots' and fills' fades
+    /// (`graph::fades`), or a preset save's write in flight (each
     /// tick looks for its result, [`Self::poll_saves`]).
     #[must_use]
     pub fn animating(&self) -> bool {
@@ -2045,6 +2051,7 @@ impl SauceApp {
             || self.meter_active
             || self.param_display.animating()
             || self.hover.animating()
+            || self.fades.animating()
             || self.menus.animating()
             || self.arrows.pending()
             || self.dynamics_can_move()
@@ -2102,7 +2109,9 @@ impl SauceApp {
     /// follows a `metering` flag the message changed ([`Self::follow_metering`]).
     pub fn update(&mut self, message: Message) {
         let block = self.block_now();
+        let input = self.fade_input(&message);
         self.handle(message);
+        self.observe_fades(input);
         // The shown band's block widened or narrowed (its Dynamic switch by the switch, the band
         // menu, Undo or Redo): it settles before it takes a press.
         if let (Some((band, was)), Some((now_band, now))) = (block, self.block_now())
@@ -2112,6 +2121,27 @@ impl SauceApp {
             self.block_moved = Some(None);
         }
         self.follow_metering();
+    }
+
+    /// What `message` is to the fade clock (`graph::fades::Input`), read before it is handled:
+    /// the display's pointer events with the interaction machine's mode before them, the
+    /// pointer on a hover box (a pointer event in the window).
+    fn fade_input(&self, message: &Message) -> graph::fades::Input {
+        match message {
+            Message::Interaction { event, .. } => {
+                graph::fades::Input::of(*event, &self.interaction.mode)
+            }
+            Message::ParamDisplay(_) => graph::fades::Input::Pointer,
+            _ => graph::fades::Input::Other,
+        }
+    }
+
+    /// After an update: the fade clock observes the selection, the band whose hover fill would
+    /// show, the bands that exist, the range list and what the update was (`input`).
+    pub(crate) fn observe_fades(&mut self, input: graph::fades::Input) {
+        let range_open = self.range_menu.is_open();
+        let observed = graph::fades::Observed::of(&self.state, range_open, input);
+        self.fades.observe(observed);
     }
 
     /// [`Self::update`] without the meter's follow-up.
@@ -2151,6 +2181,7 @@ impl SauceApp {
                 self.tick_meter(now);
                 self.param_display.tick(now);
                 self.hover.tick(now);
+                self.fades.tick(now);
                 self.settle_block(now);
                 for (i, live) in self.dyn_live.iter_mut().enumerate() {
                     let band = BandId::try_from(i).ok();
@@ -3575,7 +3606,9 @@ impl SauceApp {
                     self.dyn_live,
                     self.interaction.dyn_pointer(),
                 );
-                graph::view_held(&self.state, regions, self.spectra(), meter, shown)
+                let hover_now = graph::fades::hover_now(&self.state);
+                let faded = (self.fades.fades(), self.fades.fills(hover_now));
+                graph::view_held(&self.state, regions, self.spectra(), meter, shown, faded)
             }
         };
         let name = Arc::clone(&self.preset_label);

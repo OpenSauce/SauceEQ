@@ -112,6 +112,10 @@ pub struct SceneState {
     /// The scene's [`MockBackend`] plays a host that gives no sidechain input; `false` (every
     /// scene but the no-sidechain ones): a sidechain is present.
     pub no_sidechain: bool,
+    /// A fade caught mid-way (the `fade-*` scenes): played through the app last, after the
+    /// pointer's move to [`SceneState::cursor`], its frames on synthetic instants. `None` (every
+    /// other scene): the dots' and fills' fades drawn at rest (`graph::fades::Clock::settle`).
+    pub fade: Option<Fade>,
 }
 
 /// A user action a scene replays, as the widgets publish it.
@@ -206,6 +210,53 @@ pub enum Step {
     /// A click on the shape button of this band's box, the band hovered: its shape picker opens
     /// (`crate::param_display::picker`; `box-picker-open`).
     BoxPicker(BandId),
+}
+
+/// A fade a scene catches mid-way ([`SceneState::fade`]): the trigger through the app, then two
+/// frames, at `t0` and `t0` + `ms` (the clock counts from the first frame after the trigger).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fade {
+    /// A left click (press and release) on the display at `at`: a deselecting background click.
+    Click { at: Point, ms: u64 },
+    /// No trigger of its own: the pointer's move to [`SceneState::cursor`] (a dot: its hover
+    /// fill arrives).
+    Frames { ms: u64 },
+    /// The pointer leaves the display (the pointer-away wait, then the idle form).
+    Leave { ms: u64 },
+}
+
+/// Plays `fade` into `app` (a window of `size`): its trigger, then frames at `t0` and `t0` + its
+/// `ms`.
+fn play_fade(app: &mut SauceApp, fade: Fade, size: Size) {
+    use crate::app::Message;
+    use crate::graph::interaction::{Button, InputEvent, Modifiers};
+    let send = |app: &mut SauceApp, event| app.update(Message::Interaction { event, size });
+    let (button, mods) = (Button::Left, Modifiers::default());
+    let ms = match fade {
+        Fade::Click { at, ms } => {
+            let pos = crate::graph::geometry::Point::new(f64::from(at.x), f64::from(at.y));
+            let (clicks, t_ms) = (1, 0);
+            let press = InputEvent::Press {
+                button,
+                pos,
+                mods,
+                clicks,
+                t_ms,
+            };
+            send(app, press);
+            send(app, InputEvent::Release { button, pos, mods });
+            ms
+        }
+        Fade::Frames { ms } => ms,
+        Fade::Leave { ms } => {
+            send(app, InputEvent::Leave);
+            ms
+        }
+    };
+    let t0 = Instant::now();
+    for now in [t0, t0 + Duration::from_millis(ms)] {
+        app.update(Message::Tick(now));
+    }
 }
 
 /// Moves a [`Step::HeldDrag`] makes: `scripts/pointer.sh moverel` over 600 ms at 8 ms per step
@@ -493,6 +544,14 @@ impl Scene {
             }
             (None, None) => {}
         }
+        match self.state.fade {
+            // The hover the pointer made (or the override) drawn at rest.
+            None => {
+                app.observe_fades(crate::graph::fades::Input::Other);
+                app.fades.settle();
+            }
+            Some(fade) => play_fade(&mut app, fade, self.size),
+        }
         app
     }
 
@@ -504,6 +563,8 @@ impl Scene {
     /// builds the scene's interface fresh with the menu already open — drawn settled
     /// (`menus::Fade`), whatever instant its redraw carries.
     fn settle(&self, app: &mut SauceApp) {
+        // The dots' and fills' fades at rest, the pointer-away wait not run (`graph::fades`).
+        app.fades.settle();
         if self.state.analyzer == AnalyzerFeed::None && app.animating() {
             crate::param_display::run_out_fade(app);
         }
@@ -1007,6 +1068,67 @@ pub const BELL1_HOVER_AT: Point = Point::new(664.0, 165.0);
 pub fn bell1_hover() -> Scene {
     let at = on_default_plot(&Regions::PRODUCT, BELL1_HOVER_AT, fresh_range());
     hover_scene("bell-1k-hover", bell1_snapshot(), Vec::new(), at)
+}
+
+/// Where `fade-deselect-mid` clicks: the background well below `BELL1`'s curve and more than
+/// the hover disc's 100 px from its dot, at the reference window.
+pub const FADE_DESELECT_AT: Point = Point::new(250.0, 520.0);
+
+/// The ms after the deselecting click's first frame `fade-deselect-mid` is drawn at: the mark
+/// and the selected fill half way through their fade (`graph::fades`).
+pub const FADE_DESELECT_MS: u64 = 189;
+/// The ms after the pointer reached the dot `fade-hover-fill-mid` is drawn at: the hover fill
+/// half way in.
+pub const FADE_HOVER_FILL_MS: u64 = 250;
+/// The ms after the pointer left the display `fade-idle-mid` is drawn at: half way to the idle
+/// form.
+pub const FADE_IDLE_MS: u64 = 2800;
+
+/// `fade-deselect-mid`, `fade-hover-fill-mid`, `fade-idle-mid`: `BELL1` caught half way through
+/// its deselect (selected, then a background click at [`FADE_DESELECT_AT`]), its hover fill's
+/// arrival (the pointer on its dot, unselected) and its selected dot's pointer-away fade.
+#[must_use]
+pub fn fade_scenes() -> [Scene; 3] {
+    let range = bell1_snapshot().display_range;
+    let click = on_default_plot(&Regions::PRODUCT, FADE_DESELECT_AT, range);
+    let dot = on_default_plot(&Regions::PRODUCT, BELL1_HOVER_AT, fresh_range());
+    let scene = |id, selection: Vec<BandId>, cursor, fade| Scene {
+        id,
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state: SceneState {
+            cursor,
+            snapshot: bell1_snapshot(),
+            selection,
+            fade: Some(fade),
+            ..SceneState::default()
+        },
+        demo: None,
+        regions: &Regions::PRODUCT,
+    };
+    let (ms, at) = (FADE_DESELECT_MS, click);
+    [
+        scene(
+            "fade-deselect-mid",
+            vec![band_id(0)],
+            Some(click),
+            Fade::Click { at, ms },
+        ),
+        scene(
+            "fade-hover-fill-mid",
+            Vec::new(),
+            Some(dot),
+            Fade::Frames {
+                ms: FADE_HOVER_FILL_MS,
+            },
+        ),
+        scene(
+            "fade-idle-mid",
+            vec![band_id(0)],
+            None,
+            Fade::Leave { ms: FADE_IDLE_MS },
+        ),
+    ]
 }
 
 /// A display fixture `p` (a point measured on a plot at the 1187 × 712 window) on
@@ -2305,6 +2427,7 @@ pub fn all() -> Vec<Scene> {
     ]
     .into_iter()
     .chain(dyn_scenes())
+    .chain(fade_scenes())
     .collect()
 }
 
