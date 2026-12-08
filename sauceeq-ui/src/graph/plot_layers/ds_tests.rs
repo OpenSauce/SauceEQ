@@ -27,7 +27,7 @@ use crate::regions::Regions;
 
 /// The layer order as the product draws it, ground up: (layer, canvas, cache). L5b's band fills —
 /// selected and hovered alike — are one layer over L5a, in band order inside it
-/// (`hovered_fill_in_band_order`). L5c is part e1's (the no-selection preview's fill). L11d is part e2a's during a creation drag (beside the ghost: e2b, not built). L12's texts are drawn by iced after every
+/// (`hovered_fill_in_band_order`). L5c is part e1's (the no-selection preview's fill). L11d is part e2a's during a creation drag and part e2b's beside the ghost. L12's texts are drawn by iced after every
 /// geometry of the band canvas, the dots' numbers after canvas 3's, the readouts' texts after
 /// canvas 4's.
 const ORDER: [(&str, u8, &str); 23] = [
@@ -1643,6 +1643,211 @@ fn drag_mark_key_clears_only_the_ghost() {
     let hovered = drag_of(Shape::Bell, 6.0, true, true);
     let [_, marks, _] = cleared_names(&during, &hovered);
     assert!(!conditions(&during, &hovered).preview && !marks.contains(&"ghost"));
+}
+
+// ---- Part e2b: the creation-shape mark beside the ghost ----
+
+/// B1, a Bell 1 kHz +6 dB, unselected, with the ghost on the summed curve at column `x` (the
+/// hover's `Preview::Curve`) and the hover's band `band`: B1's near-curve hover, or none.
+fn ghost_of(x: f64, band: Option<sauceeq_dsp::band::BandId>) -> Display {
+    use crate::model::Hover;
+    use crate::model::state::{BandPart, Preview};
+    Display {
+        hover: Some(Hover {
+            band,
+            part: BandPart::Curve,
+            preview: Some(Preview::Curve { x }),
+            readout_x: None,
+        }),
+        ..display_of(&[slot(Shape::Bell, 1000.0, 6.0)], DisplayRange::Db12, 0)
+    }
+}
+
+/// The ghost's centre as drawn in `display` on `l` (`draw::preview::ghost_centre`) and its shape.
+fn ghost_pixel(display: &Display, l: &Layout) -> (Point, Shape) {
+    let look = crate::graph::preview_look(display, l, true);
+    let Some(draw::preview::Look::Ghost { centre, shape }) = look else {
+        panic!("a ghost: {look:?}");
+    };
+    (draw::preview::ghost_centre(centre), shape)
+}
+
+/// The mark the marks canvas draws for `display` (its key, [`super::mark_key`], with the box it
+/// reads, [`super::drawn_box`]).
+fn ghost_key(display: &Display) -> Option<draw::preview::DragMark> {
+    let l = layout(display.range);
+    super::mark_key(display, &l, super::drawn_box(display))
+}
+
+/// The ghost's block and mark from its centre as drawn `g`: above (+9, −25) / (+13, −22), below
+/// (+9, +7) / (+13, +10); `shape`'s index.
+fn ghost_mark_at(g: Point, below: bool, shape: Shape) -> draw::preview::DragMark {
+    let dy = if below { 7.0 } else { -25.0 };
+    draw::preview::DragMark {
+        block: iced::Rectangle::new(Point::new(g.x + 9.0, g.y + dy), Size::new(28.0, 18.0)),
+        mark: iced::Rectangle::new(
+            Point::new(g.x + 13.0, g.y + dy + 3.0),
+            Size::new(20.0, 12.0),
+        ),
+        shape: shape.index(),
+    }
+}
+
+/// Rule C for part e2b: the ghost's mark is the `ghost` cache's key ([`super::mark_key`],
+/// [`MarkLayers::sync_drag_mark`]). At one column 14 px right of B1's node (a Bell 1 kHz +6 dB,
+/// its box above the node and the ghost's row below the box's middle row): (a) the pointer moving
+/// up or down at that column into B1's near-curve hover — the same `Preview::Curve`, so no
+/// condition clears the ghost — moves the mark from above (+9, −25) to below (+9, +7), the key
+/// changes and the cache clears; (b) the Help menu's box switched off with B1 hovered — no
+/// condition again — puts it back above; (c) across the 10 kHz zone edge, within the ghost's
+/// pixel, the shape (Bell → High Shelf) alone changes the key; a move that keeps the column, the
+/// shape and the place (a sub-pixel move) keeps the key and clears nothing.
+#[test]
+fn ghost_mark_key_follows_the_box_and_the_zone() {
+    let l = layout(DisplayRange::Db12);
+    let b1 = sauceeq_dsp::band::BandId::new(0);
+    let x = l.x_of_freq(1000.0).round() + 14.0;
+    let free = ghost_of(x, None);
+    let near = ghost_of(x, b1);
+    let off = Display {
+        param_box: false,
+        ..near
+    };
+    let (g, shape) = ghost_pixel(&free, &l);
+    assert_eq!(shape, Shape::Bell);
+    assert_eq!(ghost_pixel(&near, &l), (g, shape), "the same ghost");
+    let (above, below) = (
+        ghost_mark_at(g, false, shape),
+        ghost_mark_at(g, true, shape),
+    );
+    assert_eq!(ghost_key(&free), Some(above), "(a) no box: above");
+    assert_eq!(ghost_key(&near), Some(below), "(a) B1's box: below");
+    assert_eq!(ghost_key(&off), Some(above), "(b) the box off: above");
+    for (a, b) in [(&free, &near), (&near, &off), (&off, &near)] {
+        let [_, marks, _] = cleared_names(a, b);
+        assert!(
+            !conditions(a, b).preview && !marks.contains(&"ghost"),
+            "{marks:?}"
+        );
+    }
+    // (c) The zone edge at 10 kHz: either side of it inside one ghost pixel.
+    let edge = l.pointer_x_of_freq(10_000.0);
+    let (bell, shelf) = (ghost_of(edge - 0.05, None), ghost_of(edge + 0.05, None));
+    let (kb, ks) = (
+        ghost_key(&bell).expect("mark"),
+        ghost_key(&shelf).expect("mark"),
+    );
+    assert_eq!((kb.block, kb.mark), (ks.block, ks.mark), "one place");
+    assert_eq!(kb.shape, Shape::Bell.index());
+    assert_eq!(ks.shape, Shape::HighShelf.index());
+    // The same column, shape and place: a sub-pixel move.
+    let nudged = ghost_of(x + 0.2, None);
+    assert_eq!(
+        ghost_key(&nudged),
+        Some(above),
+        "a sub-pixel move keeps the key"
+    );
+    let layers = MarkLayers::default();
+    let steps = [
+        (&free, true),
+        (&nudged, false),
+        (&near, true),
+        (&near, false),
+        (&off, true),
+        (&free, false),
+        (&bell, true),
+        (&shelf, true),
+    ];
+    for (i, (d, cleared)) in steps.into_iter().enumerate() {
+        assert_eq!(layers.sync_drag_mark(ghost_key(d)), cleared, "step {i}");
+    }
+}
+
+/// "While a box shows": after the pointer leaves B1's hover along the summed curve (the ghost
+/// 40 px right of the node, no band hovered), B1's box stays drawn — held at full strength until
+/// 1.065 s after the first frame after the leave, then fading to α 0 at 1.265 s
+/// (`param_display::state::Visibility`, by the clock) — and the ghost's mark stays below the
+/// ghost while it is drawn at any strength above 0, and goes above once it is gone.
+#[test]
+fn ghost_mark_below_while_the_left_box_holds_and_fades() {
+    use crate::param_display::Visibility;
+    use std::time::{Duration, Instant};
+    let l = layout(DisplayRange::Db12);
+    let b1 = sauceeq_dsp::band::BandId::new(0).expect("id");
+    let left = ghost_of(l.x_of_freq(1000.0).round() + 40.0, None);
+    let (g, shape) = ghost_pixel(&left, &l);
+    let mut v = Visibility::default();
+    v.observe(Some(b1), |_| true);
+    v.observe(None, |_| true);
+    let t0 = Instant::now();
+    // (ms after the first frame after the leave, the box's α, the mark below).
+    let clock = [
+        (0, Some(1.0), true),
+        (500, Some(1.0), true),
+        (1065, Some(1.0), true),
+        (1165, Some(0.5), true),
+        (1264, Some(0.005), true),
+        (1265, None, false),
+        (2000, None, false),
+    ];
+    for (ms, alpha, below) in clock {
+        v.tick(t0 + Duration::from_millis(ms));
+        let shown = v.shown(None);
+        match (shown, alpha) {
+            (Some((band, a)), Some(want)) => {
+                assert_eq!(band, b1, "{ms} ms");
+                assert!((a - want).abs() < 1e-3, "{ms} ms: α {a}");
+            }
+            (None, None) => {}
+            other => panic!("{ms} ms: {other:?}"),
+        }
+        let key = super::mark_key(&left, &l, shown.map(|(band, _)| band));
+        assert_eq!(key, Some(ghost_mark_at(g, below, shape)), "{ms} ms");
+    }
+}
+
+/// The ghost's mark through one live interface (the caches kept from frame to frame): the ghost
+/// at a column right of B1's node; one column further; the same column with B1's near-curve hover
+/// (its box comes, the mark goes below with no condition clearing the cache); the hover back to
+/// none (above); the pointer gone (no ghost, no mark). Every kept frame is the frame fresh caches
+/// draw, each mark at its place (+9, −25) / (+9, +7), and the last frame has no mark where the
+/// one before had it.
+#[test]
+fn ghost_mark_frames_through_the_cache() {
+    let mut r = renderer();
+    let l = layout(DisplayRange::Db12);
+    let b1 = sauceeq_dsp::band::BandId::new(0);
+    let x = l.x_of_freq(1000.0).round() + 14.0;
+    let gone = Display {
+        hover: None,
+        ..ghost_of(x, None)
+    };
+    let displays = [
+        ghost_of(x, None),
+        ghost_of(x + 1.0, None),
+        ghost_of(x + 1.0, b1),
+        ghost_of(x + 1.0, None),
+        gone,
+    ];
+    let shots = frames(&mut r, &displays);
+    let marks: Vec<_> = displays.iter().map(ghost_key).collect();
+    for (i, below) in [(0, false), (1, false), (2, true), (3, false)] {
+        let (g, shape) = ghost_pixel(&displays[i], &l);
+        assert_eq!(marks[i], Some(ghost_mark_at(g, below, shape)), "frame {i}");
+    }
+    assert_ne!(marks[0], marks[1], "the mark moves with the column");
+    assert_eq!(marks[4], None, "no mark with the pointer gone");
+    for (i, (shot, d)) in shots.iter().zip(displays).enumerate() {
+        assert!(*shot == frame(&mut r, d), "kept frame {i} as a fresh one");
+    }
+    for (shot, m) in shots.iter().zip(&marks).take(4) {
+        assert_mark(&mut r, shot, m.expect("the mark"), Shape::Bell);
+    }
+    let m = marks[3].expect("the mark");
+    let away = pixels_of(m.mark)
+        .filter(|&q| px(&shots[4], q) != px(&shots[3], q))
+        .count();
+    assert!(away > 20, "the mark gone with the pointer ({away} px)");
 }
 
 /// The mark through the app (the product's `SauceApp`, its scene path): a curve drag from the flat

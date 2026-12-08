@@ -2406,8 +2406,12 @@ pub(crate) mod layer_tests {
     /// Through both canvases: B1 Bell 1 kHz +6 dB and B2 Bell 100 Hz +6 dB,
     /// the pointer at x 760 1 px and 3 px above the overall curve (outside B1's area, within 4 px
     /// of its own curve), the hover `interaction::hover::at` gives there. With B1 selected, and
-    /// with B2 selected, the frame equals main's (the same ghost, no band hovered), and B1's area
-    /// (x 620–700, y 200–260) equals the no-hover render; a hover fill there would differ.
+    /// with B2 selected, the frame equals main's (the same ghost, no band hovered) but for the
+    /// ghost's mark: B1's box shows under the near-curve hover, so the mark stands below the ghost
+    /// there and above it in main's frame. The frames differ only in the mark's two block places:
+    /// the frame's below block holds the mark main's above block holds, and each frame's other
+    /// place is the frame with no preview there. B1's area (x 620–700, y 200–260) equals the
+    /// no-hover render; a hover fill there would differ.
     #[test]
     fn rev1_near_curve_outside_the_area_draws_no_hover_fill() {
         use crate::model::state::BandPart;
@@ -2450,9 +2454,55 @@ pub(crate) mod layer_tests {
                     ..near
                 };
                 let mut shot = |hover| frame(&mut r, Cache::default(), display(hover)).0;
+                let bare = shot(Some(Hover {
+                    preview: None,
+                    ..main
+                }));
                 let (img, main, none) = (shot(Some(near)), shot(Some(main)), shot(None));
                 let curve_fill = shot(Some(as_curve));
-                assert!(img == main, "{at}: the frame equals main's");
+                // The same frame but for the ghost's mark: B1's box shows under the near-curve
+                // hover, so the mark sits below the ghost there and above it in main's frame.
+                let bands = draw::Bands::new(&eq.snapshot, &eq.selection);
+                let Some(draw::preview::Look::Ghost { centre, .. }) =
+                    interaction::hover::look(&bands, &layout, Some(near))
+                else {
+                    panic!("{at}: a ghost");
+                };
+                let g = draw::preview::ghost_centre(centre);
+                let size = layout.window();
+                let blocks = [false, true]
+                    .map(|below| draw::preview::ghost_mark_block(g.x, g.y, size, below));
+                let in_block = |(x, y): (usize, usize)| {
+                    let q = iced::Point::new(x as f32 + 0.5, y as f32 + 0.5);
+                    blocks.iter().any(|b| b.contains(q))
+                };
+                let (w, h) = (size.width as usize, size.height as usize);
+                for q in (0..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
+                    if !in_block(q) {
+                        assert_eq!(px(&img, q), px(&main, q), "{at}: {q:?} equals main's");
+                    }
+                }
+                // The mark moved below the ghost: each frame's place without the mark is the
+                // frame with no preview, and the frame's below block holds main's above block
+                // (its 4 × 4 corners aside, where the rounded block shows what lies under it),
+                // the mark's 20 × 12 box inked.
+                let [above, below] = blocks;
+                let at_px = |b: iced::Rectangle| (b.x as usize, b.y as usize);
+                let ((ax, ay), (bx, by)) = (at_px(above), at_px(below));
+                let rounded =
+                    |dx: usize, dy: usize| !(4..24).contains(&dx) && !(4..14).contains(&dy);
+                let mut inked = 0;
+                for (dx, dy) in (0..28).flat_map(|dx| (0..18).map(move |dy| (dx, dy))) {
+                    let (qa, qb) = ((ax + dx, ay + dy), (bx + dx, by + dy));
+                    assert_eq!(px(&img, qa), px(&bare, qa), "{at}: nothing above, {qa:?}");
+                    assert_eq!(px(&main, qb), px(&bare, qb), "{at}: nothing below, {qb:?}");
+                    if !rounded(dx, dy) {
+                        assert_eq!(px(&img, qb), px(&main, qa), "{at}: the mark below, {qb:?}");
+                    }
+                    let in_mark = (4..24).contains(&dx) && (3..15).contains(&dy);
+                    inked += usize::from(in_mark && px(&img, qb) != px(&img, (bx + 1, by + 9)));
+                }
+                assert!(inked > 20, "{at}: the mark drawn below ({inked} px)");
                 let (x0, y0) = corner;
                 let area = (x0..=x0 + 80).flat_map(|x| (y0..=y0 + 60).map(move |y| (x, y)));
                 for q in area.clone() {

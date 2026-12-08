@@ -209,8 +209,185 @@ pub fn look_on(
                 dashed: bands.selected != 0,
             }
         }
+        // The shape a press there creates: every creation from the summed curve takes the curve
+        // zone's shape at its column (the drag, the double-click, Ctrl+click); bands and bypass
+        // do not move the zones.
         Preview::Curve { x } => Look::Ghost {
             centre: Point::new(x, summed_row_at(layout, &bands.slots, (bypassed, scale), x)),
+            shape: create::on_curve(layout, x).shape,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use sauceeq_dsp::band::{BandParams, Shape};
+
+    use super::look_on;
+    use crate::backend::{DisplayRange, MockBackend};
+    use crate::graph::draw::Bands;
+    use crate::graph::draw::preview::{self, Look};
+    use crate::graph::geometry::{Point, product_layout};
+    use crate::graph::interaction::{Button, InputEvent, Interaction, Modifiers, apply, handle};
+    use crate::graph::layout::Layout;
+    use crate::model::EqState;
+
+    /// One frequency inside each of the five curve zones (below 15 Hz, 15 – 40 Hz, 40 Hz –
+    /// 10 kHz, 10 – 20 kHz, above 20 kHz) and the shape the zone creates.
+    const ZONES: [(f64, Shape); 5] = [
+        (12.0, Shape::LowCut),
+        (25.0, Shape::LowShelf),
+        (1000.0, Shape::Bell),
+        (14_000.0, Shape::HighShelf),
+        (22_000.0, Shape::HighCut),
+    ];
+
+    /// The empty display, or (`bypassed`) B1 Bell 1 kHz +6 dB under global Bypass: either way the
+    /// summed curve as drawn lies on the 0 dB row.
+    fn state(bypassed: bool) -> EqState {
+        let mut eq = EqState::default();
+        if bypassed {
+            let mut bell = BandParams::default_for(Shape::Bell);
+            bell.gain_db = 6.0;
+            eq.create_band(bell);
+            eq.snapshot.output.bypass = true;
+        }
+        eq
+    }
+
+    /// `events` through the interaction machine `m`, each event's actions applied to `eq`.
+    fn run(eq: &mut EqState, m: &mut Interaction, layout: &Layout, events: &[InputEvent]) {
+        let backend = MockBackend::default();
+        for &event in events {
+            let actions = handle(m, eq, layout, event);
+            apply(&actions, eq, &backend);
+        }
+    }
+
+    fn look(eq: &EqState, layout: &Layout) -> Option<Look> {
+        let bands = Bands::new(&eq.snapshot, &eq.selection);
+        look_on(&bands, layout, eq.hover, eq.snapshot.output.bypass)
+    }
+
+    fn mv(pos: Point, t_ms: u64) -> InputEvent {
+        let mods = Modifiers::default();
+        InputEvent::Move { pos, mods, t_ms }
+    }
+
+    fn press(pos: Point, mods: Modifiers, clicks: u8, t_ms: u64) -> InputEvent {
+        let button = Button::Left;
+        InputEvent::Press {
+            button,
+            pos,
+            mods,
+            clicks,
+            t_ms,
+        }
+    }
+
+    fn release(pos: Point, mods: Modifiers) -> InputEvent {
+        let button = Button::Left;
+        InputEvent::Release { button, pos, mods }
+    }
+
+    /// The shape of the one band `events` create from `bypassed`'s state, the pointer first
+    /// arriving at `p` from off the display.
+    fn created(layout: &Layout, bypassed: bool, p: Point, events: &[InputEvent]) -> Shape {
+        let (mut eq, mut m) = (state(bypassed), Interaction::default());
+        run(&mut eq, &mut m, layout, &[InputEvent::Leave, mv(p, 0)]);
+        let before = eq.snapshot.bands.map(|s| s.used);
+        run(&mut eq, &mut m, layout, events);
+        let new: Vec<_> = (0..before.len())
+            .filter(|&i| eq.snapshot.bands[i].used && !before[i])
+            .collect();
+        assert_eq!(new.len(), 1, "{p:?} {bypassed}: one band from {events:?}");
+        eq.snapshot.bands[new[0]].params.shape
+    }
+
+    /// The ghost carries the shape a press at its column creates — at one column
+    /// inside each of the five curve zones the ghost's shape is the zone's, and it is the shape
+    /// of the band a curve drag, a double-click and a Ctrl+click there actually create; the same
+    /// under global Bypass.
+    #[test]
+    fn f3_ghost_shape_is_the_shape_a_press_creates() {
+        let layout = product_layout(DisplayRange::Db12);
+        let y0 = layout.y_of_db(0.0);
+        let none = Modifiers::default();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        for bypassed in [false, true] {
+            for (hz, want) in ZONES {
+                let x = layout.pointer_x_of_freq(hz).round();
+                let p = Point::new(x, y0);
+                let (mut eq, mut m) = (state(bypassed), Interaction::default());
+                run(&mut eq, &mut m, &layout, &[InputEvent::Leave, mv(p, 0)]);
+                let Some(Look::Ghost { shape, .. }) = look(&eq, &layout) else {
+                    panic!("{hz} Hz {bypassed}: a ghost: {:?}", look(&eq, &layout));
+                };
+                assert_eq!(shape, want, "{hz} Hz {bypassed}: the ghost's shape");
+                let below = Point::new(x, y0 + 30.0);
+                let drag = [press(p, none, 1, 10), mv(below, 20), release(below, none)];
+                let double = [
+                    press(p, none, 1, 10),
+                    release(p, none),
+                    press(p, none, 2, 100),
+                    release(p, none),
+                ];
+                let ctrl_click = [press(p, ctrl, 1, 10), release(p, ctrl)];
+                for (name, events) in [
+                    ("drag", &drag[..]),
+                    ("double-click", &double[..]),
+                    ("Ctrl+click", &ctrl_click[..]),
+                ] {
+                    let made = created(&layout, bypassed, p, events);
+                    assert_eq!(made, shape, "{hz} Hz {bypassed}: the {name}'s band");
+                }
+            }
+        }
+    }
+
+    /// After a single-click creation the ghost — and with it its mark — is held back
+    /// while the pointer has not moved; a 1 px move onto the new band's curve brings both. The
+    /// measured single click of `create-single-click-unselected`: B1 Bell 1 kHz 0 dB, a click at
+    /// (487, 628) creates the Low Cut B2, whose curve passes under the pointer.
+    #[test]
+    fn ghost_mark_held_back_after_a_single_click_creation() {
+        let layout = product_layout(DisplayRange::Db12);
+        let at = crate::scenes::SINGLE_CLICK_AT;
+        let p = Point::new(f64::from(at.x), f64::from(at.y));
+        let mut eq = EqState::default();
+        let mut bell = BandParams::default_for(Shape::Bell);
+        bell.freq_hz = 1000.0;
+        eq.create_band(bell);
+        let mut m = Interaction::default();
+        let none = Modifiers::default();
+        let click = [
+            InputEvent::Leave,
+            mv(p, 0),
+            press(p, none, 1, 10),
+            release(p, none),
+        ];
+        run(&mut eq, &mut m, &layout, &click);
+        let b2 = eq.snapshot.bands[1];
+        assert!(
+            b2.used && b2.params.shape == Shape::LowCut,
+            "the click created B2"
+        );
+        let held = look(&eq, &layout);
+        assert!(
+            !matches!(held, Some(Look::Ghost { .. })),
+            "held back: {held:?}"
+        );
+        assert_eq!(preview::ghost_mark(&layout, held, None), None);
+        let moved_to = Point::new(p.x + 1.0, p.y);
+        run(&mut eq, &mut m, &layout, &[mv(moved_to, 500)]);
+        let moved = look(&eq, &layout);
+        assert!(
+            matches!(moved, Some(Look::Ghost { .. })),
+            "after 1 px: {moved:?}"
+        );
+        assert!(preview::ghost_mark(&layout, moved, None).is_some());
+    }
 }

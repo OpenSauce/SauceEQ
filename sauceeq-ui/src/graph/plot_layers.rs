@@ -16,8 +16,9 @@
 //!
 //! **Caches (rule C).** Each canvas keeps the display it last drew and clears its caches under
 //! the band canvas's [`Cleared`] conditions, computed by the one shared function (`step`); a
-//! cache keeps the field of its content: the dots `overlay`, the ghost and the creation drag's
-//! mark `preview` (the mark also under its own key, [`MarkLayers::sync_drag_mark`]), the range button
+//! cache keeps the field of its content: the dots `overlay`, the ghost and the creation-shape
+//! mark (the drag's or the ghost's) `preview` (the mark also under its own key,
+//! [`MarkLayers::sync_drag_mark`]), the range button
 //! and the meter readout `labels`, the meter `meter`, the hover readout `readout`. A change of mode
 //! clears every one (`step` returns [`Cleared::ALL`]). The knock-out under the
 //! dots clears under `overlay` and on any label change: `labels`, or the
@@ -86,13 +87,15 @@ pub struct MarkLayers {
     /// over the band canvas's dimmed L5 – L9: cleared under [`Cleared::overlay`], so the bypass flag
     /// picks a cache and clears none.
     dots_bypassed: canvas::Cache,
-    /// The ghost ([`draw::preview`]'s `Look::Ghost`, L11c) and then the creation drag's mark
+    /// The ghost ([`draw::preview`]'s `Look::Ghost`, L11c) and then the creation-shape mark —
+    /// the creation drag's or, without one, the ghost's
     /// ([`draw::preview::draw_drag_mark`], L11d): cleared under
     /// [`Cleared::preview`] and when the mark's key changes ([`Self::sync_drag_mark`]).
     ghost: canvas::Cache,
     /// The ghost's rounded square, built once and translated ([`draw::preview::Ghost`]).
     ghost_shape: draw::preview::Ghost,
-    /// The creation drag's mark at the last draw ([`draw::preview::drag_mark`]): the `ghost`
+    /// The creation-shape mark at the last draw ([`draw::preview::drag_mark`], else
+    /// [`draw::preview::ghost_mark`]: never both): the `ghost`
     /// cache's key beside [`Cleared::preview`] (rule C — reported by no
     /// [`Cleared`] field; [`Self::sync_drag_mark`]).
     drag_mark: Cell<Option<draw::preview::DragMark>>,
@@ -140,11 +143,13 @@ impl MarkLayers {
         ]
     }
 
-    /// Records the creation drag's mark of this draw ([`draw::preview::drag_mark`]: its place and
-    /// shape, `None` without a band drawn out) and clears the `ghost` cache alone when it differs
+    /// Records the creation-shape mark of this draw ([`draw::preview::drag_mark`], else the
+    /// ghost's [`draw::preview::ghost_mark`]: its place and shape, `None` with neither) and
+    /// clears the `ghost` cache alone when it differs
     /// from the last one: the mark goes in the frame [`Display::drawn_out`] turns `None` (the drawn-out
     /// moment as built: the release), a frame whose bands and preview may not change, and it moves
-    /// below the node when a hover box comes above it (a hover change no condition reports).
+    /// below the node when a hover box comes above it (a hover change no condition reports); the
+    /// ghost's mark takes its side from the hovered band's box, which the key follows too.
     /// Not a [`Cleared`] condition (rule C). Returns whether it cleared.
     pub(crate) fn sync_drag_mark(&self, key: Option<draw::preview::DragMark>) -> bool {
         let changed = self.drag_mark.replace(key) != key;
@@ -333,13 +338,63 @@ pub(crate) fn box_above(display: &Display, layout: &Layout) -> bool {
     let Some(band) = display.drawn_out else {
         return false;
     };
-    if !display.param_box {
-        return false;
-    }
     let hovered = display.hover.and_then(|h| h.band) == Some(band);
+    let placed = hovered.then(|| placed_box(display, layout, band)).flatten();
+    placed.is_some_and(|p| p.side == crate::param_display::placement::Side::Above)
+}
+
+/// The band whose hover box the marks canvas takes as drawn now: the hovered band (the box shows
+/// at once with the hover, `param_display::state::Visibility::shown`). The box a leave holds and
+/// fades (up to 1.265 s after it) is the app's (`SauceApp::param_display`) and does not reach the
+/// graph's [`Display`]: until it does, the held box is not read here.
+pub(crate) fn drawn_box(display: &Display) -> Option<sauceeq_dsp::band::BandId> {
+    display.hover.and_then(|h| h.band)
+}
+
+/// The creation-shape mark `display` draws on `layout`, and the `ghost` cache's key beside
+/// [`Cleared::preview`] ([`MarkLayers::sync_drag_mark`]): the creation drag's
+/// ([`draw::preview::drag_mark`]) or, without one, the ghost's ([`draw::preview::ghost_mark`]) —
+/// a press ends the ghost, so never both. `boxed`: the band whose hover box is drawn now, at any
+/// strength above 0 (hold and fade included; `None` with no box): the ghost's mark goes below the
+/// ghost while the ghost's row is below that box's middle row ([`ghost_box_middle`]). The box is
+/// placed only while a ghost shows.
+pub(crate) fn mark_key(
+    display: &Display,
+    layout: &Layout,
+    boxed: Option<sauceeq_dsp::band::BandId>,
+) -> Option<draw::preview::DragMark> {
+    let above = box_above(display, layout);
+    let drag = draw::preview::drag_mark(layout, &display.bands, display.drawn_out, above);
+    drag.or_else(|| {
+        let look = preview_look(display, layout, true)?;
+        let middle = ghost_box_middle(display, layout, boxed);
+        draw::preview::ghost_mark(layout, Some(look), middle)
+    })
+}
+
+/// The middle row of the hover box of `boxed` while one shows (the ghost's mark then goes below
+/// the ghost while the ghost's row is below it), placed as [`box_above`] places it —
+/// `param_display::geometry` at full strength; `None` with no box, a band not used, and with the
+/// Help menu's box switched off.
+pub(crate) fn ghost_box_middle(
+    display: &Display,
+    layout: &Layout,
+    boxed: Option<sauceeq_dsp::band::BandId>,
+) -> Option<f32> {
+    let p = placed_box(display, layout, boxed?)?;
+    Some((p.top + p.bottom()) / 2.0)
+}
+
+/// The hover box of `band` as placed (`param_display::geometry`, at full strength — its place
+/// does not follow its opacity), if it can show: `band` used, [`Display::param_box`] on.
+fn placed_box(
+    display: &Display,
+    layout: &Layout,
+    band: sauceeq_dsp::band::BandId,
+) -> Option<crate::param_display::placement::Placement> {
     let slot = &display.bands.slots[band.index()];
-    if !hovered || !slot.used {
-        return false;
+    if !display.param_box || !slot.used {
+        return None;
     }
     let model = crate::param_display::Model {
         band,
@@ -353,8 +408,7 @@ pub(crate) fn box_above(display: &Display, layout: &Layout) -> bool {
         view: display.view,
         regions: layout.regions(),
     };
-    let placed = crate::param_display::geometry(&model, layout.window());
-    placed.placement.side == crate::param_display::placement::Side::Above
+    Some(crate::param_display::geometry(&model, layout.window()).placement)
 }
 
 /// The caches of [`Edges`] and [`Readouts`] and the display they last drew: one type for both
@@ -437,13 +491,9 @@ impl canvas::Program<Message> for Marks<'_> {
         let readout_x = display.hover.and_then(|h| h.readout_x);
         let key = draw::readout::ramp_key(&layout, readout_x);
         layers.sync_ramp(key);
-        let drag_mark = draw::preview::drag_mark(
-            &layout,
-            &display.bands,
-            display.drawn_out,
-            box_above(display, &layout),
-        );
-        layers.sync_drag_mark(drag_mark);
+        let look = preview_look(display, &layout, true);
+        let mark = mark_key(display, &layout, drawn_box(display));
+        layers.sync_drag_mark(mark);
         let marks = (display.held, display.fades);
         let (bypassed, size_list) = (display.bypassed, display.size_list);
         let dots = match bypassed {
@@ -475,9 +525,8 @@ impl canvas::Program<Message> for Marks<'_> {
                 draw::dots(f, &layout, &display.bands, marks, (bypassed, size_list));
             }),
             layers.ghost.draw(renderer, size, |f| {
-                let look = preview_look(display, &layout, true);
                 draw::preview::draw_ghost(f, &layout, look, &layers.ghost_shape);
-                draw::preview::draw_drag_mark(f, drag_mark, &layers.drag_block);
+                draw::preview::draw_drag_mark(f, mark, &layers.drag_block);
             }),
         ]
     }

@@ -160,8 +160,10 @@ fn inside_fill(look: Option<Look>, c: i64) -> i64 {
 /// The ghost is an opaque rounded square 12 × 12, radius 4, `--c-ink-2` (dark
 /// `#B1B1B1`, light `#5D5469`), no edge, no number, centred on the summed curve at the pointer's
 /// column — the same with no bands and with a band selected. With the pointer on the summed
-/// curve the hover model gives the ghost; what it adds to the frame covers exactly 12 × 12
-/// pixels around the curve's point there; its straight edges are `--c-ink-2` from 4 px in (rows
+/// curve the hover model gives the ghost; what it adds to the frame outside its creation-shape
+/// mark's block (28 × 18 at the ghost's centre as drawn + (9, −25), [`ghost_mark`]) covers exactly
+/// 12 × 12 pixels around the curve's point there, and the block is drawn 3 px clear of the
+/// square with the shape's mark in it; its straight edges are `--c-ink-2` from 4 px in (rows
 /// 0 and 11 from column 4 to 7, and the columns alike), its corner pixels are not, and its ink
 /// sums to the rounded square's area (radius 4).
 #[test]
@@ -178,19 +180,50 @@ fn preview_ghost() {
             let at = iced::Point::new(x as f32, l.y_of_db(db) as f32);
             let s = scene(bands, selected, at);
             let look = look_of(&s);
-            let Some(Look::Ghost { centre }) = look else {
+            let Some(Look::Ghost { centre, .. }) = look else {
                 panic!("{mode:?} {selected:?}: the ghost on the summed curve: {look:?}");
             };
             let (on, off) = shots(&s, mode);
-            let changed: Vec<(i64, i64)> = (0..i64::from(on.height))
+            // The ghost's mark beside it (no hover box here): its block is left out of the
+            // square's extent and checked below.
+            let mark = ghost_mark(&l, look, None).expect("the ghost's mark");
+            let b = mark.block;
+            let in_block = |(x, y): (i64, i64)| {
+                (b.x as i64..(b.x + b.width) as i64).contains(&x)
+                    && (b.y as i64..(b.y + b.height) as i64).contains(&y)
+            };
+            let all_changed: Vec<(i64, i64)> = (0..i64::from(on.height))
                 .flat_map(|y| (0..i64::from(on.width)).map(move |x| (x, y)))
                 .filter(|&p| px(&on, p) != px(&off, p))
+                .collect();
+            let changed: Vec<(i64, i64)> = all_changed
+                .iter()
+                .copied()
+                .filter(|&p| !in_block(p))
                 .collect();
             let xs = changed.iter().map(|p| p.0);
             let ys = changed.iter().map(|p| p.1);
             let (x0, x1) = (xs.clone().min().unwrap(), xs.max().unwrap());
             let (y0, y1) = (ys.clone().min().unwrap(), ys.max().unwrap());
             assert_eq!((x1 - x0 + 1, y1 - y0 + 1), (12, 12), "{mode:?}: 12 × 12");
+            // The block starts 3 px clear of the square (columns x1 + 1 … x1 + 3 free) and its top
+            // is 25 px above the square's centre, 19 above its top row; it is drawn: the mark's
+            // ink is there.
+            assert_eq!(
+                (b.x as i64, b.y as i64),
+                (x1 + 4, y0 - 19),
+                "{mode:?}: the block"
+            );
+            assert!(
+                all_changed.iter().any(|&p| in_block(p)),
+                "{mode:?}: the block is drawn"
+            );
+            let m = mark.mark;
+            let mark_ink = (m.y as i64..(m.y + m.height) as i64)
+                .flat_map(|y| (m.x as i64..(m.x + m.width) as i64).map(move |x| (x, y)))
+                .filter(|&p| px(&on, p) == rgb(ink_2))
+                .count();
+            assert!(mark_ink > 0, "{mode:?}: the shape's mark in --c-ink-2");
             let mid = |a: i64, b: i64| (a + b + 1) as f64 / 2.0;
             let (cx, cy) = (centre.x + PIXEL_CENTRE, row(&l, db));
             assert!(
@@ -234,6 +267,243 @@ fn preview_ghost() {
             cross(&blocks[1]),
             "{mode:?}: every state"
         );
+    }
+}
+
+/// The pixels of `r` (window px, whole edges).
+fn pixels(r: Rectangle) -> Vec<(i64, i64)> {
+    (r.y as i64..(r.y + r.height) as i64)
+        .flat_map(|y| (r.x as i64..(r.x + r.width) as i64).map(move |x| (x, y)))
+        .collect()
+}
+
+/// With the ghost inside a band's hover disc its hover box shows above the node, and the ghost's
+/// row (on the node's, 14 columns right of a Bell 1 kHz +6 dB) is below the box's middle row: the
+/// mark goes below the ghost — its block drawn at the ghost's centre as drawn + (9, +7), its
+/// shape's mark (a Bell's) at + (13, +10) — and nothing of it at + (9, −25), where it stands with
+/// no box. The block's place follows the box through the display (`plot_layers`), not a literal.
+#[test]
+fn ghost_mark_below_the_ghost_while_a_box_shows_above() {
+    let l = layout();
+    let b1 = bell(1000.0, 6.0);
+    let x = l.x_of_freq(1000.0).round() + 14.0;
+    let db = BandResponse::new(&b1.params).db(l.freq_of_x(x));
+    let at = iced::Point::new(x as f32, l.y_of_db(db) as f32);
+    let s = scene(&[b1], &[], at);
+    let hover = s.app().state().hover.expect("a hover");
+    assert_eq!(hover.band, BandId::new(0), "B1's hover with the ghost");
+    let look = look_of(&s);
+    let Some(Look::Ghost { centre, shape }) = look else {
+        panic!("the ghost inside B1's hover disc: {look:?}");
+    };
+    assert_eq!(shape, Shape::Bell);
+    let g = ghost_centre(centre);
+    let rect = |dx: f32, dy: f32, w: f32, h: f32| {
+        Rectangle::new(iced::Point::new(g.x + dx, g.y + dy), Size::new(w, h))
+    };
+    let (below, mark, above) = (
+        rect(9.0, 7.0, 28.0, 18.0),
+        rect(13.0, 10.0, 20.0, 12.0),
+        rect(9.0, -25.0, 28.0, 18.0),
+    );
+    for (mode, ink_2) in [(Mode::Dark, 0xB1B1B1), (Mode::Light, 0x5D5469)] {
+        let (on, off) = shots(&s, mode);
+        let changed = |r: Rectangle| pixels(r).into_iter().filter(|&p| px(&on, p) != px(&off, p));
+        assert!(changed(below).count() > 0, "{mode:?}: the block below");
+        let ink = pixels(mark)
+            .into_iter()
+            .filter(|&p| px(&on, p) == rgb(ink_2));
+        assert!(ink.count() > 0, "{mode:?}: the mark below");
+        assert_eq!(changed(above).count(), 0, "{mode:?}: nothing above");
+    }
+}
+
+/// The ghost and its creation-shape mark lie outside the bypass's dimmed group: with the empty
+/// display (the summed curve on the 0 dB row either way) and the pointer on the curve at 5 kHz,
+/// every pixel of the mark's block is the same bypassed and not, and the block is drawn (it
+/// differs from the frame without the preview).
+#[test]
+fn ghost_mark_full_strength_while_bypassed() {
+    let l = layout();
+    let x = l.pointer_x_of_freq(5000.0).round();
+    let at = iced::Point::new(x as f32, l.y_of_db(0.0) as f32);
+    let plain = scene(&[], &[], at);
+    let mut bypassed = plain.clone();
+    bypassed.state.snapshot.output.bypass = true;
+    let look = look_of(&plain);
+    assert!(
+        matches!(look, Some(Look::Ghost { .. })),
+        "a ghost: {look:?}"
+    );
+    let b = ghost_mark(&l, look, None).expect("the ghost's mark").block;
+    let block: Vec<(i64, i64)> = (b.y as i64..(b.y + b.height) as i64)
+        .flat_map(|y| (b.x as i64..(b.x + b.width) as i64).map(move |x| (x, y)))
+        .collect();
+    for mode in [Mode::Dark, Mode::Light] {
+        let (on, off) = shots(&plain, mode);
+        let (on_bypassed, _) = shots(&bypassed, mode);
+        let drawn = block.iter().filter(|&&p| px(&on, p) != px(&off, p)).count();
+        assert!(drawn > 0, "{mode:?}: the block is drawn");
+        for &p in &block {
+            assert_eq!(px(&on_bypassed, p), px(&on, p), "{mode:?}: {p:?} bypassed");
+        }
+    }
+}
+
+/// The point on the summed curve 14 columns right of a Bell 1 kHz +6 dB's node — inside its hover
+/// disc, the ghost's row below the box's middle row (as
+/// `ghost_mark_below_the_ghost_while_a_box_shows_above`) — and that band.
+fn near_b1() -> (iced::Point, BandSlot) {
+    let l = layout();
+    let b1 = bell(1000.0, 6.0);
+    let x = l.x_of_freq(1000.0).round() + 14.0;
+    let db = BandResponse::new(&b1.params).db(l.freq_of_x(x));
+    (iced::Point::new(x as f32, l.y_of_db(db) as f32), b1)
+}
+
+/// The ghost's three block places in `scene` (its app's hover): above (+9, −25), below (+9, +7)
+/// and flipped above (−37, −25) from its centre as drawn, and the ghost's shape.
+fn places(scene: &Scene) -> ([Rectangle; 3], Shape) {
+    let look = look_of(scene);
+    let Some(Look::Ghost { centre, shape }) = look else {
+        panic!("a ghost: {look:?}");
+    };
+    let g = ghost_centre(centre);
+    let at = |dx: f32, dy: f32| Rectangle::new(iced::Point::new(g.x + dx, g.y + dy), CMARK);
+    ([at(9.0, -25.0), at(9.0, 7.0), at(-37.0, -25.0)], shape)
+}
+
+/// The block's size (28 × 18).
+const CMARK: Size = Size::new(28.0, 18.0);
+
+/// The mark's 20 × 12 box in `block` (4 px in, 3 px down).
+fn mark_in(block: Rectangle) -> Rectangle {
+    Rectangle::new(
+        iced::Point::new(block.x + 4.0, block.y + 3.0),
+        Size::new(20.0, 12.0),
+    )
+}
+
+/// With the Help menu's previews switched off (the menu's switch, as `help-menu-open` turns it)
+/// the pointer on the summed curve draws no ghost and no mark (`display_of` drops the hover's
+/// preview; the state's hover keeps it): no pixel of the ghost's square or of either block place
+/// differs from the frame with no preview; with the previews on the same point draws the mark
+/// above.
+#[test]
+fn ghost_mark_none_with_the_previews_off() {
+    use crate::backend::DisplaySwitch;
+    use crate::model::state::Preview;
+    use crate::scenes::Step;
+    let l = layout();
+    let x = l.pointer_x_of_freq(5000.0).round();
+    let at = iced::Point::new(x as f32, l.y_of_db(0.0) as f32);
+    let plain = scene(&[], &[], at);
+    let mut off = plain.clone();
+    off.state.steps = vec![Step::HelpSwitch(DisplaySwitch::Previews)];
+    let app = off.app();
+    assert!(!app.state().switches.previews, "the previews off");
+    let hover = app.state().hover.expect("a hover");
+    assert!(
+        matches!(hover.preview, Some(Preview::Curve { .. })),
+        "{hover:?}"
+    );
+    let display = crate::graph::display_of(app.state());
+    assert_eq!(display.hover.and_then(|h| h.preview), None);
+    let ([above, below, _], _) = places(&plain);
+    let square = Rectangle::new(
+        iced::Point::new(above.x - 15.0, above.y + 19.0),
+        Size::new(12.0, 12.0),
+    );
+    for mode in [Mode::Dark, Mode::Light] {
+        let (on, bare) = shots(&plain, mode);
+        let shot = render_in(&off, Backend::TinySkia, mode).expect("render");
+        let differs = |r: Rectangle| {
+            pixels(r)
+                .into_iter()
+                .filter(|&p| px(&shot, p) != px(&bare, p))
+        };
+        for r in [square, above, below] {
+            assert_eq!(differs(r).count(), 0, "{mode:?}: nothing at {r:?}");
+        }
+        let marked = pixels(above)
+            .into_iter()
+            .filter(|&p| px(&on, p) != px(&bare, p));
+        assert!(
+            marked.count() > 0,
+            "{mode:?}: the previews on draw the mark"
+        );
+    }
+}
+
+/// With the Help menu's parameter box switched off no box shows, so with the ghost inside B1's
+/// hover disc (where the box would put the mark below) the mark stands above the ghost: its block
+/// drawn at + (9, −25) with the Bell's mark at + (13, −22), nothing of it at + (9, +7).
+#[test]
+fn ghost_mark_above_with_the_box_off() {
+    use crate::backend::DisplaySwitch;
+    use crate::scenes::Step;
+    let (at, b1) = near_b1();
+    let mut s = scene(&[b1], &[], at);
+    s.state.steps = vec![Step::HelpSwitch(DisplaySwitch::ParamBox)];
+    let app = s.app();
+    assert!(!app.state().switches.param_box, "the box off");
+    assert!(app.param_display().is_none(), "no box");
+    assert_eq!(app.state().hover.and_then(|h| h.band), BandId::new(0));
+    let ([above, below, _], shape) = places(&s);
+    assert_eq!(shape, Shape::Bell);
+    for (mode, ink_2) in [(Mode::Dark, 0xB1B1B1), (Mode::Light, 0x5D5469)] {
+        let (on, bare) = shots(&s, mode);
+        let changed = |r: Rectangle| {
+            pixels(r)
+                .into_iter()
+                .filter(|&p| px(&on, p) != px(&bare, p))
+        };
+        assert!(changed(above).count() > 0, "{mode:?}: the block above");
+        let ink = pixels(mark_in(above))
+            .into_iter()
+            .filter(|&p| px(&on, p) == rgb(ink_2));
+        assert!(ink.count() > 0, "{mode:?}: the mark above");
+        assert_eq!(changed(below).count(), 0, "{mode:?}: nothing below");
+    }
+}
+
+/// The flipped place rendered: the pointer on the summed curve 2 columns left of the plot's right
+/// edge — the ghost's centre as drawn past x 1058, where the block's right edge at + 9 would pass
+/// W − 92 — puts the block at the ghost's x − 37 with the shape's mark at x − 33, and nothing of
+/// it at + 9.
+#[test]
+fn ghost_mark_flipped_at_the_right_edge() {
+    let l = layout();
+    let x = l.plot_right().floor() - 2.0;
+    let at = iced::Point::new(x as f32, l.y_of_db(0.0) as f32);
+    let s = scene(&[], &[], at);
+    let ([above, _, flipped], _) = places(&s);
+    assert!(
+        above.x - 9.0 > 1058.0,
+        "the ghost at x {} flips",
+        above.x - 9.0
+    );
+    assert_eq!(
+        ghost_mark(&l, look_of(&s), None).map(|m| m.block),
+        Some(flipped)
+    );
+    for (mode, ink_2) in [(Mode::Dark, 0xB1B1B1), (Mode::Light, 0x5D5469)] {
+        let (on, bare) = shots(&s, mode);
+        let changed = |r: Rectangle| {
+            pixels(r)
+                .into_iter()
+                .filter(|&p| px(&on, p) != px(&bare, p))
+        };
+        assert!(changed(flipped).count() > 0, "{mode:?}: the block flipped");
+        let ink = pixels(mark_in(flipped))
+            .into_iter()
+            .filter(|&p| px(&on, p) == rgb(ink_2));
+        assert!(ink.count() > 0, "{mode:?}: the mark flipped");
+        let right = Rectangle {
+            width: above.width.min(l.window().width - above.x),
+            ..above
+        };
+        assert_eq!(changed(right).count(), 0, "{mode:?}: nothing at + 9");
     }
 }
 
