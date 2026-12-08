@@ -126,6 +126,14 @@ mod drawn {
     use crate::scenes::render::{Backend, Rendered, render_element, render_in};
     use iced::widget::canvas;
 
+    /// [`crate::scenes::analyzer_form`] in Two-tone, the style these clauses are about (Grey is
+    /// the default).
+    fn two_tone(pre: bool, post: bool) -> crate::scenes::Scene {
+        let mut scene = crate::scenes::analyzer_form(pre, post);
+        scene.state.analyzer_style = AnalyzerStyle::TwoTone;
+        scene
+    }
+
     /// The scenes' window: the product layout at 1187 × 712 (pixels on the product).
     fn window() -> Layout {
         layout_on(&Regions::PRODUCT, 1187.0, 712.0)
@@ -159,9 +167,7 @@ mod drawn {
     /// view then puts the dark one back (as `dots_product_tests`' `palette_in`).
     fn palette_in(mode: theme::Mode) -> &'static Palette {
         let read = |mode: theme::Mode| {
-            let app = crate::scenes::analyzer_form(true, true)
-                .app()
-                .with_mode(mode);
+            let app = two_tone(true, true).app().with_mode(mode);
             drop(app.view());
             theme::palette()
         };
@@ -297,7 +303,7 @@ mod drawn {
         render_in(
             &crate::scenes::Scene {
                 size: crate::scenes::REFERENCE_SIZE,
-                ..crate::scenes::analyzer_form(pre, post)
+                ..two_tone(pre, post)
             },
             Backend::TinySkia,
             mode,
@@ -428,7 +434,7 @@ mod drawn {
         );
         // The scene's own spectra (SET5's 800 Hz cut, its 120 Hz, 3 kHz, 10 kHz boosts): every
         // added region ends at a crossing, every shape inside the plot.
-        let app = crate::scenes::analyzer_form(true, true).app();
+        let app = two_tone(true, true).app();
         let view = app.analyzer().expect("sources");
         let s = Spectra {
             pre: Some(view.pre_bins()),

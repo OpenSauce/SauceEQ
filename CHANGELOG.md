@@ -30,6 +30,9 @@ Sidechain: a dynamic band can follow another signal.
 - **At the ±30 dB limit the shown move is the move you hear:** when a band's gain plus its move
   passes the limit, the readout and the display show the move after the limit (a −25 dB bell with a
   −12 dB range now shows −5 dB, not −12 dB). The sound is the same as before.
+- **The spectrum analyzer starts in Grey:** a new instance draws the spectrum in the Grey style
+  instead of Two-tone. A style you picked before is kept; the other styles are a click away in the
+  analyzer colours list.
 
 ### Fixed
 

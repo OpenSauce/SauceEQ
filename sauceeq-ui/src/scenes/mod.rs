@@ -1332,18 +1332,19 @@ pub fn analyzer_form(pre: bool, post: bool) -> Scene {
     scene
 }
 
-/// `analyzer-style-grey`, `-prism`, `-heat`: [`analyzer_form`]'s Pre+Post scene with the
-/// spectrum's colour style set in the scene's settings; dark. Two-tone is `analyzer-pre-post`.
+/// `analyzer-style-two-tone`, `-prism`, `-heat`: [`analyzer_form`]'s Pre+Post scene with the
+/// spectrum's colour style set in the scene's settings; dark. Grey, the default, is
+/// `analyzer-pre-post`.
 #[must_use]
 pub fn analyzer_style(style: crate::graph::draw::analyzer::AnalyzerStyle) -> Scene {
     use crate::graph::draw::analyzer::AnalyzerStyle;
     let mut scene = analyzer_form(true, true);
     scene.state.analyzer_style = style;
     scene.id = match style {
-        AnalyzerStyle::Grey => "analyzer-style-grey",
+        AnalyzerStyle::TwoTone => "analyzer-style-two-tone",
         AnalyzerStyle::Prism => "analyzer-style-prism",
         AnalyzerStyle::Heat => "analyzer-style-heat",
-        AnalyzerStyle::TwoTone => "analyzer-pre-post",
+        AnalyzerStyle::Grey => "analyzer-pre-post",
     };
     scene
 }
@@ -2222,7 +2223,7 @@ pub fn all() -> Vec<Scene> {
         analyzer_form(true, false),
         analyzer_form(false, true),
         analyzer_form(true, true),
-        analyzer_style(crate::graph::draw::analyzer::AnalyzerStyle::Grey),
+        analyzer_style(crate::graph::draw::analyzer::AnalyzerStyle::TwoTone),
         analyzer_style(crate::graph::draw::analyzer::AnalyzerStyle::Prism),
         analyzer_style(crate::graph::draw::analyzer::AnalyzerStyle::Heat),
         bar_undo(false),
@@ -3040,7 +3041,7 @@ mod tests {
         let app = scene.app();
         let open = app.context_menu().current().map(|o| o.target);
         assert!(matches!(open, Some(Target::Help(Some(_)))), "{open:?}");
-        assert_eq!(app.analyzer_style(), AnalyzerStyle::TwoTone);
+        assert_eq!(app.analyzer_style(), AnalyzerStyle::Grey);
         assert_eq!(by_id(scene.id).as_ref(), Some(&scene));
     }
 

@@ -221,7 +221,7 @@ fn a_private_holder_keeps_nothing() {
         Kept::DEFAULT,
         Kept {
             mode: Mode::Dark,
-            analyzer_colours: AnalyzerStyle::TwoTone,
+            analyzer_colours: AnalyzerStyle::Grey,
         }
     );
 }
@@ -351,20 +351,17 @@ fn analyzer_colours_field_reads_writes_and_ignores_other_values() {
     );
 }
 
-/// An empty settings folder, a damaged file and an unknown value all open in Two-tone; nothing
-/// is shown, nothing panics.
+/// An empty settings folder, a damaged file and an unknown value all open in Grey; nothing is
+/// shown, nothing panics.
 #[test]
-fn analyzer_colours_default_two_tone() {
-    assert_eq!(DEFAULT_ANALYZER_COLOURS, AnalyzerStyle::TwoTone);
+fn analyzer_colours_default_grey() {
+    assert_eq!(DEFAULT_ANALYZER_COLOURS, AnalyzerStyle::Grey);
+    assert_eq!(AnalyzerStyle::default(), AnalyzerStyle::Grey);
     let t = TempFolder::new("style-default");
     let holder = t.holder();
-    assert_eq!(
-        holder.analyzer_colours(),
-        AnalyzerStyle::TwoTone,
-        "unopened"
-    );
+    assert_eq!(holder.analyzer_colours(), AnalyzerStyle::Grey, "unopened");
     let opened = holder.open().analyzer_colours;
-    assert_eq!(opened, AnalyzerStyle::TwoTone, "an empty folder");
+    assert_eq!(opened, AnalyzerStyle::Grey, "an empty folder");
     std::fs::create_dir_all(&t.dir).expect("folder");
     let path = t.dir.join(crate::settings::FILE_NAME);
     for text in [
@@ -376,7 +373,7 @@ fn analyzer_colours_default_two_tone() {
     ] {
         std::fs::write(&path, text).expect("write");
         let opened = t.holder().open().analyzer_colours;
-        assert_eq!(opened, AnalyzerStyle::TwoTone, "{text:?}");
+        assert_eq!(opened, AnalyzerStyle::Grey, "{text:?}");
     }
 }
 
@@ -402,7 +399,7 @@ fn analyzer_colours_kept_for_the_next_window() {
 fn analyzer_colours_a_later_opening_takes_only_another_processs_change() {
     let t = TempFolder::new("style-later");
     let first = t.holder();
-    assert_eq!(first.open().analyzer_colours, AnalyzerStyle::TwoTone);
+    assert_eq!(first.open().analyzer_colours, AnalyzerStyle::Grey);
     first
         .set_analyzer_colours(AnalyzerStyle::Heat)
         .expect("write");
@@ -444,7 +441,7 @@ fn analyzer_colours_a_failed_write() {
     let holder = t.holder();
     holder.open();
     holder
-        .set_analyzer_colours(AnalyzerStyle::Grey)
+        .set_analyzer_colours(AnalyzerStyle::TwoTone)
         .expect("write");
     let path = t.file().path();
     let before = std::fs::read(&path).expect("read");
@@ -466,7 +463,7 @@ fn analyzer_colours_a_failed_write() {
     std::fs::rename(&aside, &t.dir).expect("the folder back");
     assert_eq!(std::fs::read(&path).expect("read"), before, "byte-equal");
     assert_eq!(holder.open().analyzer_colours, AnalyzerStyle::Heat);
-    assert_eq!(t.holder().open().analyzer_colours, AnalyzerStyle::Grey);
+    assert_eq!(t.holder().open().analyzer_colours, AnalyzerStyle::TwoTone);
 }
 
 /// A style write keeps the kept mode and the window defaults; a mode write keeps the style (as

@@ -47,8 +47,8 @@ use crate::theme::Mode;
 /// The mode with none kept (dark is the default).
 pub const DEFAULT_MODE: Mode = Mode::Dark;
 
-/// The analyzer's colour style with none kept (Two-tone is the default).
-pub const DEFAULT_ANALYZER_COLOURS: AnalyzerStyle = AnalyzerStyle::TwoTone;
+/// The analyzer's colour style with none kept (Grey is the default).
+pub const DEFAULT_ANALYZER_COLOURS: AnalyzerStyle = AnalyzerStyle::Grey;
 
 /// The file's name of `mode`.
 #[must_use]
