@@ -95,11 +95,16 @@ pub enum PanelButton {
     DetectorBand,
     /// The detector's `Free` cell.
     DetectorFree,
+    /// The source's `Input` cell.
+    SourceInput,
+    /// The source's `Sidechain` cell.
+    SourceSidechain,
 }
 
 impl PanelButton {
     /// Whether the button acts on its press rather than on its click: ⏻ and the dynamics
-    /// section's switches (the Dynamic switch, Auto, the detector's cells; [`on_press`]). ‹ › ✕,
+    /// section's switches (the Dynamic switch, Auto, the source's and the detector's cells;
+    /// [`on_press`]). ‹ › ✕,
     /// the shape button and the slope text act on the release (rule 1).
     // VERIFIED for ⏻; press or
     // release for ‹ › ✕ UNVERIFIED, the release kept.
@@ -107,7 +112,13 @@ impl PanelButton {
     pub fn acts_on_press(self) -> bool {
         matches!(
             self,
-            Self::Bypass | Self::Dynamic | Self::Auto | Self::DetectorBand | Self::DetectorFree
+            Self::Bypass
+                | Self::Dynamic
+                | Self::Auto
+                | Self::DetectorBand
+                | Self::DetectorFree
+                | Self::SourceInput
+                | Self::SourceSidechain
         )
     }
 }
@@ -221,6 +232,8 @@ pub fn on_press(eq: &EqState, button: PanelButton) -> Vec<Action> {
         PanelButton::Auto => dynamics::auto(eq),
         PanelButton::DetectorBand => dynamics::detector(eq, false),
         PanelButton::DetectorFree => dynamics::detector(eq, true),
+        PanelButton::SourceInput => dynamics::source(eq, false),
+        PanelButton::SourceSidechain => dynamics::source(eq, true),
         _ => Vec::new(),
     }
 }

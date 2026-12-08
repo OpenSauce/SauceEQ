@@ -317,6 +317,9 @@ impl SauceApp {
             PanelButton::DetectorBand | PanelButton::DetectorFree => {
                 (!dyn_dimmed).then_some(Hint::W184)
             }
+            PanelButton::SourceInput | PanelButton::SourceSidechain => {
+                (!dyn_dimmed).then_some(Hint::W193)
+            }
         };
         let section = &panel::dynamics::CELLS;
         let cell = cells.iter().chain(section).find(|(b, _)| *b == button);
@@ -324,6 +327,10 @@ impl SauceApp {
             // The detector's two cells are one control: its whole well.
             PanelButton::DetectorBand | PanelButton::DetectorFree => {
                 part_rect(panel::dynamics::Part::Detector, o)
+            }
+            // So are the source's.
+            PanelButton::SourceInput | PanelButton::SourceSidechain => {
+                part_rect(panel::dynamics::Part::Source, o)
             }
             _ => c.rect(o.x, o.y),
         };

@@ -19,7 +19,8 @@
 //! `release_pct`, `free`, `low_hz`, `high_hz`, `sidechain` — written only when they are not all
 //! the defaults, so a static band's text is the one SauceEQ 0.1 … 0.5 wrote; those versions read
 //! the file and ignore the section, and 0.6 ignores `sidechain` (still format 1). Reading: an
-//! unknown field is ignored, a missing one takes its default (a missing slope the shape's default slope, a missing `dynamics` every dynamics
+//! unknown field is ignored, a missing one takes its default (a missing slope the shape's
+//! default slope, a missing `dynamics` every dynamics
 //! default: the band static), every value is clamped ([`Preset::clamped`]); a band entry whose
 //! number is outside 1–24, or repeats an earlier one, is dropped. A `format` above 1, text that
 //! does not parse or a value of the wrong type is an error ([`PresetError`]).

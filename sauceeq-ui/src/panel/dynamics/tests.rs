@@ -387,6 +387,156 @@ fn the_band_menu_row_is_disabled_on_a_bypassed_band() {
     mock.assert_bracketed();
 }
 
+/// The cell under block-local `p` of the panel showing band `i`'s app.
+fn cell(app: &SauceApp, (x, y): (f32, f32)) -> Option<PanelButton> {
+    let m = Model::of(app.state()).expect("shown");
+    let o = widget::origin(&m, SIZE, &Regions::PRODUCT).expect("fits");
+    widget::cell_at(&m, &Regions::PRODUCT, o + Vector::new(x, y), o)
+}
+
+/// The source's press cells are its drawn cells: the well 663, 40, 120 × 24, `Input` columns
+/// 663 … 708 and `Sidechain` 709 … 782, rows 40 … 63; nothing a column or row outside.
+#[test]
+fn row_c10_source_cells_are_the_drawn_cells() {
+    assert_eq!(Part::Source.rect(), [663.0, 40.0, 120.0, 24.0]);
+    assert_eq!(super::SOURCE_CELLS, (46.0, 74.0));
+    assert_eq!(super::SOURCE_WORDS, ["Input", "Sidechain"]);
+    let rect = |b: PanelButton| {
+        let (_, c) = super::CELLS.iter().find(|(c, _)| *c == b).expect("a cell");
+        let r = c.rect(0.0, 0.0);
+        [r.x, r.y, r.width, r.height]
+    };
+    // The drawn cells: the well split at its left + 46.
+    let [x, y, w, h] = Part::Source.rect();
+    let (input_w, sidechain_w) = super::SOURCE_CELLS;
+    assert_eq!(rect(PanelButton::SourceInput), [x, y, input_w, h]);
+    assert_eq!(
+        rect(PanelButton::SourceSidechain),
+        [x + input_w, y, sidechain_w, h]
+    );
+    assert_eq!(input_w + sidechain_w, w);
+    assert_eq!(rect(PanelButton::SourceInput), [663.0, 40.0, 46.0, 24.0]);
+    assert_eq!(
+        rect(PanelButton::SourceSidechain),
+        [709.0, 40.0, 74.0, 24.0]
+    );
+    let (app, _) = app_with(&[(1, Shape::Bell)], |s| s.dynamics[1].on = true);
+    let input = Some(PanelButton::SourceInput);
+    let sidechain = Some(PanelButton::SourceSidechain);
+    let probes = [
+        ((745.5, 52.5), sidechain),
+        ((685.5, 52.5), input),
+        ((663.5, 40.5), input),
+        ((708.5, 63.5), input),
+        ((709.5, 40.5), sidechain),
+        ((782.5, 63.5), sidechain),
+        ((662.5, 52.5), None),
+        ((783.5, 52.5), None),
+        ((745.5, 39.5), None),
+        ((745.5, 64.5), None),
+    ];
+    for (p, want) in probes {
+        assert_eq!(cell(&app, p), want, "{p:?}");
+    }
+}
+
+/// A press on `Sidechain` (its centre 745, 52) on a dynamic Bell under Auto: `band_sidechain`
+/// true, one host gesture, one undo state; a second press on it writes nothing; `Input` sets it
+/// false. Undo restores false; the release adds nothing (the press acted).
+#[test]
+fn row_c10_a_source_press_writes_band_sidechain() {
+    let (mut app, mock) = app_with(&[(1, Shape::Bell)], |s| s.dynamics[1].on = true);
+    assert!(dynamics(&app, 1).auto, "Auto on");
+    let at = cell(&app, (745.5, 52.5)).expect("a cell");
+    assert_eq!(at, PanelButton::SourceSidechain);
+    press(&mut app, at);
+    assert!(dynamics(&app, 1).sidechain);
+    assert_eq!(
+        sets(&mock),
+        [(dyn_id(1, BandParam::Sidechain), ParamValue::Bool(true))]
+    );
+    mock.assert_bracketed();
+    assert_eq!(depth(&app), 1);
+    app.update(Message::PanelButton {
+        button: at,
+        size: SIZE,
+    });
+    press(&mut app, at);
+    assert_eq!(depth(&app), 1, "the chosen cell changes nothing");
+    app.update(Message::Undo);
+    assert!(!dynamics(&app, 1).sidechain, "Undo restores Input");
+    press(&mut app, PanelButton::SourceSidechain);
+    press(&mut app, PanelButton::SourceInput);
+    assert!(!dynamics(&app, 1).sidechain);
+    let last = sets(&mock).last().copied();
+    let want = (dyn_id(1, BandParam::Sidechain), ParamValue::Bool(false));
+    assert_eq!(last, Some(want));
+    mock.assert_bracketed();
+}
+
+/// Two dynamic bands selected (slots 1 and 3): a press on `Sidechain` sets both, one host
+/// gesture naming both, one undo state; one Undo restores both.
+#[test]
+fn row_c10_a_source_press_writes_every_selected_band() {
+    let (mut app, mock) = app_with(&[(1, Shape::Bell), (3, Shape::Bell)], |s| {
+        s.dynamics[1].on = true;
+        s.dynamics[3].on = true;
+    });
+    app.state_mut().toggle_select(id(3));
+    press(&mut app, PanelButton::SourceSidechain);
+    assert!(dynamics(&app, 1).sidechain && dynamics(&app, 3).sidechain);
+    let ids = [
+        dyn_id(1, BandParam::Sidechain),
+        dyn_id(3, BandParam::Sidechain),
+    ];
+    let begins: Vec<Call> = mock
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Begin(..)))
+        .collect();
+    assert_eq!(begins.len(), 2, "{begins:?}");
+    assert!(ids.iter().all(|p| begins.contains(&Call::Begin(*p))));
+    mock.assert_bracketed();
+    assert_eq!(depth(&app), 1);
+    app.update(Message::Undo);
+    assert!(!dynamics(&app, 1).sidechain && !dynamics(&app, 3).sidechain);
+}
+
+/// On a Low Cut (no gain) and on a bypassed band the source is dimmed and a press on either cell
+/// writes nothing and adds no undo state; under Auto it takes input (Auto does not dim it).
+#[test]
+fn row_c10_an_inactive_source_takes_no_press() {
+    let gainless = app_with(&[(1, Shape::LowCut)], |s| s.dynamics[1].on = true);
+    let bypassed = app_with(&[(1, Shape::Bell)], |s| {
+        s.dynamics[1].on = true;
+        s.bands[1].params.enabled = false;
+    });
+    for (mut app, mock) in [gainless, bypassed] {
+        let m = Model::of(app.state()).expect("shown");
+        assert!(!active(Part::Source, &m));
+        press(&mut app, PanelButton::SourceSidechain);
+        press(&mut app, PanelButton::SourceInput);
+        assert!(!dynamics(&app, 1).sidechain);
+        assert!(mock.calls().is_empty(), "{:?}", mock.calls());
+        assert_eq!(depth(&app), 0);
+    }
+    let (app, _) = app_with(&[(1, Shape::Bell)], |s| s.dynamics[1].on = true);
+    let m = Model::of(app.state()).expect("shown");
+    assert!(m.dynamics.auto && active(Part::Source, &m));
+}
+
+/// A press on a source cell then a lost release (the pointer leaves, no release arrives): no
+/// host gesture is left open and there is one undo state.
+#[test]
+fn row_c10_a_lost_release_leaves_no_gesture_open() {
+    let (mut app, mock) = app_with(&[(1, Shape::Bell)], |s| s.dynamics[1].on = true);
+    press(&mut app, PanelButton::SourceSidechain);
+    app.update(Message::Tick(Instant::now()));
+    mock.assert_bracketed();
+    assert_eq!(depth(&app), 1);
+    assert!(dynamics(&app, 1).sidechain);
+}
+
 /// Not a check: the switch and the section's frame for the design audit.
 #[cfg(feature = "render")]
 mod renders {

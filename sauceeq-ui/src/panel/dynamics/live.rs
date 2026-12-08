@@ -7,7 +7,8 @@
 //! ([`NumberClock`]), each the latest value at its tick, no averaging, no hold. With nothing
 //! reported the line reads `-INF dBFS` · the threshold in use at rest · `0.00 dB`. On a shape
 //! without gain and while the band is bypassed the line is empty and the bars show no level and
-//! no move.
+//! no move. While the shown band listens to the sidechain and the host gives none, the line is
+//! the no-sidechain notice instead ([`Line::Notice`]).
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -27,6 +28,7 @@ use crate::backend::DynamicsLive;
 use crate::backend::params::BandDynamics;
 use crate::bar::draw::advance;
 use crate::chrome::constants::{DYN_BAR, DYN_LIVE_GAPS, DYN_TICK, DYN_WELL_PAD};
+use crate::glyphs::{self, Glyph, StrokeRule};
 use crate::graph::draw::scales::CAP_HEIGHT_EM;
 use crate::knob::widget::LABEL_PX;
 use crate::panel::Dims;
@@ -41,6 +43,13 @@ const _: () = assert!(NUMBER_CLOCK_MS == 100);
 pub const LEVEL_NONE: &str = "-INF dBFS";
 /// The live line's labels, left to right.
 pub const LABELS: [&str; 3] = ["Level", "Threshold", "Move"];
+/// The no-sidechain notice's two texts: its words, then its tail after ` · `.
+pub const NOTICE: [&str; 2] = ["No sidechain from the host", "\u{b7} the band stays static"];
+/// The notice's glyph box, px (`--sz-glyph-sm`), before its words.
+pub const NOTICE_GLYPH_PX: f32 = 14.0;
+const _: () = assert!(NOTICE_GLYPH_PX == 14.0);
+/// The notice's glyph: `key`.
+pub static NOTICE_GLYPH: &Glyph = &glyphs::KEY;
 /// The values' size, px (`--fs-box`); their face is [`theme::FONT_VALUE`] (`--fw-box` 850).
 pub const VALUE_PX: f32 = theme::PARAM_DISPLAY_TEXT_PX;
 const LABEL_FACE: Font = theme::FONT_SEMIBOLD;
@@ -57,6 +66,46 @@ pub struct Live {
     pub bars: Option<DynamicsLive>,
     /// The values at the last tick of the [`NumberClock`].
     pub numbers: Option<DynamicsLive>,
+    /// The host gives no sidechain input at all (`ParamBackend::sidechain_present` false).
+    pub no_sidechain: bool,
+}
+
+/// What the live line shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    /// Level · Threshold · Move: the three values ([`values`]).
+    Values([String; 3]),
+    /// The no-sidechain notice ([`NOTICE`]).
+    Notice,
+}
+
+impl Line {
+    /// The texts the line draws, left to right.
+    #[must_use]
+    pub fn texts(&self) -> Vec<String> {
+        match self {
+            Line::Values(values) => LABELS
+                .iter()
+                .zip(values)
+                .flat_map(|(l, v)| [(*l).to_owned(), v.clone()])
+                .collect(),
+            Line::Notice => NOTICE.map(str::to_owned).to_vec(),
+        }
+    }
+}
+
+/// The live line of `m` with the values at the last tick `numbers`: none while the section is
+/// inactive; the notice while the shown band listens to the sidechain and the host gives none
+/// (`no_sidechain`); else the values.
+#[must_use]
+pub fn line(m: &Model, numbers: Option<DynamicsLive>, no_sidechain: bool) -> Option<Line> {
+    if inactive(m) {
+        None
+    } else if m.dynamics.sidechain && no_sidechain {
+        Some(Line::Notice)
+    } else {
+        Some(Line::Values(values(&m.dynamics, numbers)))
+    }
 }
 
 /// The live numbers' 100 ms clock on the frame instants: every band's latest values are taken
@@ -187,8 +236,15 @@ pub type BarsFace = (
 );
 
 /// What the live line draws from: the band's settings, dims, the values at the last number
-/// tick and the palette — not the latest values, so it is laid out on the 100 ms clock only.
-pub type LineFace = (BandDynamics, Dims, Option<DynamicsLive>, &'static Palette);
+/// tick, whether the host gives no sidechain and the palette — not the latest values, so it is
+/// laid out on the 100 ms clock only.
+pub type LineFace = (
+    BandDynamics,
+    Dims,
+    Option<DynamicsLive>,
+    bool,
+    &'static Palette,
+);
 
 /// What the bars' and the line's caches last drew, so each is redrawn only when its own face
 /// changes.
@@ -204,7 +260,7 @@ impl Faces {
     pub fn changed(&self, m: &Model, live: Live, tones: (Color, Color)) -> (bool, bool) {
         let palette = theme::palette();
         let bars = (m.dynamics, m.dims, tones, live.bars, palette);
-        let line = (m.dynamics, m.dims, live.numbers, palette);
+        let line = (m.dynamics, m.dims, live.numbers, live.no_sidechain, palette);
         (
             self.bars.replace(Some(bars)) != Some(bars),
             self.line.replace(Some(line)) != Some(line),
@@ -251,39 +307,40 @@ pub fn draw_bars(
     rounded(frame, tick(threshold), DYN_TICK.2, roles.tick);
 }
 
-/// The live line for the values at the last number tick, `numbers`; none while inactive.
-pub fn draw_line(frame: &mut Frame, o: Point, m: &Model, numbers: Option<DynamicsLive>) {
-    if inactive(m) {
+/// The live line ([`line`]) for the values at the last number tick, `numbers`, and whether the
+/// host gives no sidechain; none while inactive. The notice: its glyph (14 px, `--bc-text`), 6 px,
+/// its words (`--fs-box`, `--bc-text`), 6 px, its tail (`--fs-label`, `--bc-text-2`).
+pub fn draw_line(frame: &mut Frame, o: Point, m: &Model, live: Live) {
+    let Some(line) = line(m, live.numbers, live.no_sidechain) else {
         return;
-    }
-    let d = m.dynamics;
+    };
     let palette = theme::palette();
-    let (pair_gap, label_gap) = (DYN_LIVE_GAPS.0, DYN_LIVE_GAPS.1);
+    let (pair_gap, label_gap, notice_gap) = DYN_LIVE_GAPS;
     let (x0, top, bottom) = LIVE_LINE;
     let mid = o.y + (top + bottom) / 2.0;
     let mut x = o.x + x0;
-    for (i, (label, value)) in LABELS.iter().zip(values(&d, numbers)).enumerate() {
-        if i > 0 {
-            x += pair_gap;
+    let label = (LABEL_PX, LABEL_FACE, palette.panel_text_secondary);
+    let value = (VALUE_PX, VALUE_FACE, palette.panel_text);
+    let (faces, gaps) = match line {
+        Line::Values(_) => ([label, value], [pair_gap, label_gap]),
+        Line::Notice => {
+            let g = NOTICE_GLYPH_PX;
+            let at = Point::new(x, mid - g / 2.0);
+            let rule = StrokeRule::PerUnits(glyphs::GLYPH_STROKE, glyphs::GLYPH_UNITS);
+            // Strokes only: no part knocks out, so the ground is never painted.
+            let (ink, ground) = (palette.panel_text, palette.panel_bg);
+            glyphs::draw(frame, NOTICE_GLYPH, at, Size::new(g, g), rule, ink, ground);
+            x += g + notice_gap;
+            ([value, label], [notice_gap, notice_gap])
         }
-        let at = Point::new(x, mid);
-        text(
-            frame,
-            label,
-            at,
-            (LABEL_PX, LABEL_FACE),
-            palette.panel_text_secondary,
-        );
-        x += advance(label, LABEL_FACE, LABEL_PX) + label_gap;
-        let at = Point::new(x, mid);
-        text(
-            frame,
-            &value,
-            at,
-            (VALUE_PX, VALUE_FACE),
-            palette.panel_text,
-        );
-        x += advance(&value, VALUE_FACE, VALUE_PX);
+    };
+    for (i, s) in line.texts().iter().enumerate() {
+        let (px, face, colour) = faces[i % 2];
+        if i > 0 {
+            x += gaps[i % 2];
+        }
+        text(frame, s, Point::new(x, mid), (px, face), colour);
+        x += advance(s, face, px);
     }
 }
 

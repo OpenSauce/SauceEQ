@@ -71,6 +71,9 @@ struct Inner {
     /// [`ParamBackend::dynamics_live`] per band, indexed by `BandId::index`: `None` unless a test
     /// plays the audio thread's values ([`MockBackend::set_dynamics_live`]).
     dynamics_live: [Option<DynamicsLive>; MAX_BANDS],
+    /// [`ParamBackend::sidechain_present`]: `true` unless a test plays a host that gives no
+    /// sidechain ([`MockBackend::set_sidechain_present`]).
+    sidechain_present: bool,
 }
 
 /// Recording backend. Cloning shares the same state (`Arc<Mutex<_>>`), so a
@@ -135,6 +138,7 @@ impl MockBackend {
                 steps: Vec::new(),
                 slope_drags: Vec::new(),
                 dynamics_live: [None; MAX_BANDS],
+                sidechain_present: true,
             })),
         }
     }
@@ -193,6 +197,13 @@ impl MockBackend {
     /// logged, no generation bump.
     pub fn set_dynamics_live(&self, band: BandId, value: Option<DynamicsLive>) {
         self.lock().dynamics_live[band.index()] = value;
+    }
+
+    /// Plays a host that gives SauceEQ a sidechain input (`true`, a fresh mock's) or none: what
+    /// [`ParamBackend::sidechain_present`] reports from now on. No call logged, no generation
+    /// bump.
+    pub fn set_sidechain_present(&self, present: bool) {
+        self.lock().sidechain_present = present;
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -353,6 +364,10 @@ impl ParamBackend for MockBackend {
 
     fn dynamics_live(&self, band: BandId) -> Option<DynamicsLive> {
         self.lock().dynamics_live[band.index()]
+    }
+
+    fn sidechain_present(&self) -> bool {
+        self.lock().sidechain_present
     }
 
     fn window_state(&self) -> WindowState {
@@ -802,6 +817,21 @@ mod tests {
         m.set_dynamics_live(band(2), None);
         assert_eq!(m.dynamics_live(band(2)), None, "cleared");
         assert_eq!(m.dynamics_live(band(23)), Some(b24));
+        assert_eq!(m.calls(), [], "no host call");
+        assert_eq!(m.generation(), 0, "no generation bump");
+    }
+
+    /// A fresh mock plays a host that gives a sidechain (so every scene and test that sets
+    /// nothing is unchanged); `set_sidechain_present(false)` plays one that gives none, shared by
+    /// clones; nothing reaches the host.
+    #[test]
+    fn sidechain_present_until_set_false() {
+        let m = MockBackend::default();
+        assert!(m.sidechain_present(), "a fresh mock has a sidechain");
+        m.set_sidechain_present(false);
+        assert!(!m.clone().sidechain_present());
+        m.set_sidechain_present(true);
+        assert!(m.sidechain_present());
         assert_eq!(m.calls(), [], "no host call");
         assert_eq!(m.generation(), 0, "no generation bump");
     }

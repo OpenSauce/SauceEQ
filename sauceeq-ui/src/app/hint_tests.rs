@@ -28,7 +28,7 @@ const SMALL: Size = Size::new(920.0, 384.0);
 
 /// Every id's text and its line count at the 111 px column (1: a one-line hint).
 #[rustfmt::skip]
-const WORDS: [(Hint, &str, usize); 56] = [
+const WORDS: [(Hint, &str, usize); 57] = [
     (Hint::W110, "Undoes the last change (Ctrl+Z).", 1),
     (Hint::W111, "Redoes the last undone change (Ctrl+Y or Ctrl+Shift+Z).", 4),
     (Hint::W112, "A/B. Two slots, each with its own settings; click to switch.", 4),
@@ -83,6 +83,7 @@ const WORDS: [(Hint, &str, usize); 56] = [
     (Hint::W184, "Detector. What the band listens to: its own area or a free range.", 4),
     (Hint::W185, "Low corner. Where the free range starts.", 3),
     (Hint::W186, "High corner. Where the free range ends.", 3),
+    (Hint::W193, "Source. What the detector listens to: input or sidechain.", 3),
     (Hint::W189Low, "Low corner. At or above high, the detector hears a narrow band.", 4),
     (Hint::W189High, "High corner. At or below low, the detector hears a narrow band.", 4),
 ];

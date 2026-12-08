@@ -539,6 +539,14 @@ pub static GRIP: Glyph = Glyph::new(
     ],
 );
 
+/// Key (a ring and its bit: the band controls' no-sidechain notice): 16 × 16, stroked by
+/// `--sw-glyph`, no fill.
+pub static KEY: Glyph = Glyph::new(
+    16.0,
+    16.0,
+    &[ring(5.2, 8.0, 2.6), stroked("M7.8 8 L14 8 M12 8 L12 10.8")],
+);
+
 /// Analyzer (three level bars): 16 × 14.8571 (the 16-unit grid at 14 px cut to the
 /// 13 px slot), the bars filled.
 pub static ANALYZER: Glyph = Glyph::new(
@@ -789,5 +797,51 @@ const fn bar(x: f32, y: f32, w: f32, h: f32, rx: f32) -> Part {
     Part {
         shape: Shape::Rect { x, y, w, h, rx },
         paint: Paint::Fill,
+    }
+}
+
+const fn ring(cx: f32, cy: f32, r: f32) -> Part {
+    Part {
+        shape: Shape::Circle { cx, cy, r },
+        paint: Paint::Stroke,
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// `key` is the sheet's path on a 16-unit box: a stroked ring at (5.2, 8) r 2.6 and the
+    /// stroked bit from (7.8, 8) to (14, 8) with its tooth down to (12, 10.8); drawn 14 px, its
+    /// two strokes are 1.925 px and nothing is filled.
+    #[test]
+    fn key_is_the_sheets_path() {
+        assert_eq!((KEY.box_w, KEY.box_h), (16.0, 16.0));
+        let circle = Shape::Circle {
+            cx: 5.2,
+            cy: 8.0,
+            r: 2.6,
+        };
+        let bit = Shape::Path("M7.8 8 L14 8 M12 8 L12 10.8");
+        let shapes: Vec<(Shape, Paint)> = KEY.paths.iter().map(|p| (p.shape, p.paint)).collect();
+        assert_eq!(shapes, [(circle, Paint::Stroke), (bit, Paint::Stroke)]);
+        let rule = StrokeRule::PerUnits(GLYPH_STROKE, GLYPH_UNITS);
+        let size = Size::new(14.0, 14.0);
+        let drawn: Vec<Op> = ops(
+            &KEY,
+            Point::new(0.0, 0.0),
+            size,
+            rule,
+            Color::WHITE,
+            Color::BLACK,
+        )
+        .collect();
+        assert_eq!(drawn.len(), 2);
+        for op in drawn {
+            match op {
+                Op::Stroke { width, .. } => assert!((width - 1.925).abs() < 1e-6, "{width}"),
+                Op::Fill { .. } => panic!("key has no fill"),
+            }
+        }
     }
 }

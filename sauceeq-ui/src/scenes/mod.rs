@@ -109,6 +109,9 @@ pub struct SceneState {
     /// The moves (dB) the scene's [`MockBackend`] reports for these bands, read by the frame
     /// ticks of the settle; empty (every scene but the dynamic ones): nothing reported.
     pub dyn_moves: Vec<(BandId, f64)>,
+    /// The scene's [`MockBackend`] plays a host that gives no sidechain input; `false` (every
+    /// scene but the no-sidechain ones): a sidechain is present.
+    pub no_sidechain: bool,
 }
 
 /// A user action a scene replays, as the widgets publish it.
@@ -414,6 +417,7 @@ impl Scene {
         debug_assert_eq!(self.check(), Ok(()), "invalid scene definition");
         let backend = MockBackend::new(self.state.snapshot.clone());
         backend.set_monitor_size(self.state.monitor);
+        backend.set_sidechain_present(!self.state.no_sidechain);
         for &(band, live) in &self.state.live {
             backend.set_dynamics_live(band, Some(live));
         }
@@ -2208,6 +2212,9 @@ pub fn all() -> Vec<Scene> {
         panel_dyn::scene("panel-dyn-920x384"),
         panel_dyn::scene("panel-dyn-150"),
         panel_dyn::scene("panel-dyn-band-menu"),
+        panel_dyn::scene("panel-dyn-source-sidechain"),
+        panel_dyn::scene("panel-dyn-no-sidechain"),
+        panel_dyn::scene("panel-dyn-several-no-sidechain"),
         analyzer_pink(),
         analyzer_form(true, false),
         analyzer_form(false, true),

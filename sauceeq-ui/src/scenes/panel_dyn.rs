@@ -98,6 +98,12 @@ fn build(
 /// - `off`: Dynamic switched off with range 9 kept: the 441 block.
 /// - `920x384`, `150`: `moving` in the smallest window and at 150 %.
 /// - `band-menu`: `moving` with the band menu open on band 2's dot: its `Dynamic` row checked.
+/// - `source-sidechain`: `moving` with the source on `Sidechain`, the host giving a key: the live
+///   line is the key's level.
+/// - `no-sidechain`: the source on `Sidechain`, the host giving no sidechain input, nothing
+///   reported: the notice in the live line's place.
+/// - `several-no-sidechain`: `no-sidechain` with band 4 (3 kHz, on `Input`) selected too: the
+///   notice is the shown band's.
 #[must_use]
 pub fn scene(id: &'static str) -> Scene {
     let at = |shape: Shape, hz: f64, gain: f64, q: f64| band(shape, 12.0, hz, gain, q);
@@ -175,12 +181,35 @@ pub fn scene(id: &'static str) -> Scene {
             scene.state.steps = vec![Step::RightClick(dot)];
             scene
         }
+        "source-sidechain" => s(bell, sidechain(), MOVING),
+        "no-sidechain" => {
+            let mut scene = s(bell, sidechain(), None);
+            scene.state.no_sidechain = true;
+            scene
+        }
+        "several-no-sidechain" => {
+            let mut scene = s(bell, sidechain(), None);
+            let state = &mut scene.state;
+            state.snapshot.bands[3] = at(Shape::Bell, 3000.0, -2.0, 1.0);
+            state.snapshot.dynamics[3] = manual();
+            state.selection.push(band_id(3));
+            state.no_sidechain = true;
+            scene
+        }
         _ => s(bell, auto(), MOVING),
     }
 }
 
+/// Auto on, the detector on the sidechain.
+fn sidechain() -> BandDynamics {
+    BandDynamics {
+        sidechain: true,
+        ..auto()
+    }
+}
+
 /// Every `panel-dyn-*` id, in [`super::all`]'s order.
-pub const IDS: [&str; 23] = [
+pub const IDS: [&str; 26] = [
     "panel-dyn-moving",
     "panel-dyn-rest",
     "panel-dyn-over",
@@ -204,4 +233,7 @@ pub const IDS: [&str; 23] = [
     "panel-dyn-920x384",
     "panel-dyn-150",
     "panel-dyn-band-menu",
+    "panel-dyn-source-sidechain",
+    "panel-dyn-no-sidechain",
+    "panel-dyn-several-no-sidechain",
 ];

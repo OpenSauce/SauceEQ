@@ -39,7 +39,7 @@ pub enum Part {
     Attack,
     /// C6, a labelled value well.
     Release,
-    /// C10: room kept, nothing drawn.
+    /// C10, a segmented well (`Input` | `Sidechain`): what the detector hears.
     Source,
     /// C7, a segmented well (`Band` | `Free`).
     Detector,
@@ -86,6 +86,10 @@ impl Part {
 
 /// The detector's two cells' widths, px: `Band` then `Free`.
 pub const DETECTOR_CELLS: (f32, f32) = (52.0, 48.0);
+/// The source's two cells' widths, px: `Input` then `Sidechain`.
+pub const SOURCE_CELLS: (f32, f32) = (46.0, 74.0);
+/// The source's two cells' words, left to right.
+pub const SOURCE_WORDS: [&str; 2] = ["Input", "Sidechain"];
 /// The live line's left and rows: x 449, y 100 … 118.
 pub const LIVE_LINE: (f32, f32, f32) = (449.0, 100.0, 118.0);
 
@@ -95,13 +99,21 @@ pub const SETTLE_MS: u64 = 400;
 const _: () = assert!(SETTLE_MS == 400);
 
 const _: () = assert!(DETECTOR_CELLS.0 + DETECTOR_CELLS.1 == Part::Detector.rect()[2]);
+const _: () = assert!(SOURCE_CELLS.0 + SOURCE_CELLS.1 == Part::Source.rect()[2]);
+const _: () = assert!(SOURCE_CELLS.0 == 46.0 && SOURCE_CELLS.1 == 74.0);
 // The last part ends at x 783, inside the block's 8 px inset.
 const _: () = assert!(Part::Threshold.rect()[0] + Part::Threshold.rect()[2] <= DYN_BLOCK_W - 8.0);
 
-/// The section's press cells, block-local and inclusive (each well's rectangle): Auto and the
-/// detector's two cells. Consulted only while the section is open ([`open_on`]).
-pub const CELLS: [(PanelButton, Cells); 3] = [
+/// The section's press cells, block-local and inclusive (each well's rectangle): Auto, the
+/// source's two cells and the detector's two cells. Consulted only while the section is open
+/// ([`open_on`]).
+pub const CELLS: [(PanelButton, Cells); 5] = [
     (PanelButton::Auto, cells(575.0, 626.0, 8.0, 33.0)),
+    (PanelButton::SourceInput, cells(663.0, 708.0, 40.0, 63.0)),
+    (
+        PanelButton::SourceSidechain,
+        cells(709.0, 782.0, 40.0, 63.0),
+    ),
     (PanelButton::DetectorBand, cells(449.0, 500.0, 70.0, 93.0)),
     (PanelButton::DetectorFree, cells(501.0, 548.0, 70.0, 93.0)),
 ];
@@ -133,7 +145,7 @@ pub fn inactive(m: &Model) -> bool {
 
 /// Whether `part` of the open section of `m` takes input: none while the section is inactive;
 /// Threshold, Attack and Release none while Auto is on; the corners only while the detector
-/// is Free; the order sign and the source (room kept) never.
+/// is Free; the order sign never. The source is not dimmed by Auto.
 #[must_use]
 pub fn active(part: Part, m: &Model) -> bool {
     let d = m.dynamics;
@@ -141,8 +153,8 @@ pub fn active(part: Part, m: &Model) -> bool {
         && match part {
             Part::Threshold | Part::Attack | Part::Release => !d.auto,
             Part::Low | Part::High => d.free,
-            Part::Order | Part::Source => false,
-            Part::Range | Part::Auto | Part::Detector => true,
+            Part::Order => false,
+            Part::Range | Part::Auto | Part::Source | Part::Detector => true,
         }
 }
 
@@ -232,6 +244,20 @@ pub fn detector(eq: &EqState, free: bool) -> Vec<Action> {
     }
     write(eq, &selected(eq), BandParam::DetFree, |d| BandDynamics {
         free,
+        ..d
+    })
+}
+
+/// A source cell pressed: every selected used band's detector to the sidechain (`sidechain`) or
+/// the main input; a press on the cell already chosen changes no band that has it. Nothing while
+/// the section is closed or inactive.
+#[must_use]
+pub fn source(eq: &EqState, sidechain: bool) -> Vec<Action> {
+    if takes(eq).is_none_or(|b| !eq.snapshot.dynamics[b.index()].on) {
+        return Vec::new();
+    }
+    write(eq, &selected(eq), BandParam::Sidechain, |d| BandDynamics {
+        sidechain,
         ..d
     })
 }
