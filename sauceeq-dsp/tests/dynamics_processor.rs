@@ -426,8 +426,8 @@ fn a10_non_finite_input_clears_the_move_within_a_chunk() {
     }
 }
 
-/// A +∞ in the key, inside a block that spans two chunks: the tick between reads the cleared
-/// detector (flush before the level), so the key's quiet tone keeps the band at rest.
+/// A +∞ in the key, inside a block that spans two chunks: the detector reads it as silence (a
+/// non-finite key sample is 0.0), so the key's quiet tone keeps the band at rest.
 #[test]
 fn a10_an_infinite_key_sample_reads_as_cleared_at_the_next_tick() {
     let input = tone(FS, secs(FS, 0.3), &[(0, -28.0)]);
