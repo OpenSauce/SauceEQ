@@ -112,7 +112,7 @@ fn double_click_and_ctrl_click_on_a_well() {
     assert_eq!(undo_depth(&rig), 1);
     let (x, y) = at_block(&rig, 570.5, 52.5);
     rig.move_to(x, y);
-    modifiers(&mut rig, Modifiers::CTRL);
+    modifiers(&mut rig, Modifiers::COMMAND);
     rig.press();
     rig.release();
     modifiers(&mut rig, Modifiers::empty());

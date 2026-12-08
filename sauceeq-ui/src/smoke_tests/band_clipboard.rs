@@ -129,8 +129,8 @@ fn copy_on_a_dot_then_paste_on_the_empty_display_through_the_app() {
 /// each).
 fn ctrl(rig: &mut Rig, letter: &str) {
     use iced::keyboard::{Event as Key, Modifiers};
-    rig.send_event(Event::Keyboard(Key::ModifiersChanged(Modifiers::CTRL)));
-    rig.send_event(super::typed_entry::char_key(letter, Modifiers::CTRL));
+    rig.send_event(Event::Keyboard(Key::ModifiersChanged(Modifiers::COMMAND)));
+    rig.send_event(super::typed_entry::char_key(letter, Modifiers::COMMAND));
     rig.send_event(Event::Keyboard(Key::ModifiersChanged(Modifiers::empty())));
 }
 

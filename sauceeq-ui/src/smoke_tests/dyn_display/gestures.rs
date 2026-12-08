@@ -140,7 +140,7 @@ fn a_double_click_or_ctrl_click_resets() {
         let (x, y) = on_handle(&r);
         r.move_to(x, y);
         if ctrl {
-            r.send_event(Event::Keyboard(ModifiersChanged(Modifiers::CTRL)));
+            r.send_event(Event::Keyboard(ModifiersChanged(Modifiers::COMMAND)));
             r.press();
             r.release();
             r.send_event(Event::Keyboard(ModifiersChanged(Modifiers::empty())));
