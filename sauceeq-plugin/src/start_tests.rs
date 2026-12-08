@@ -573,7 +573,7 @@ fn filter_state_writes_the_serializers_variant_for_every_absent_id() {
         fields: BTreeMap::new(),
     };
     <SauceEq as Plugin>::filter_state(&mut state);
-    assert_eq!(state.params.len(), 24 * 16 + 5);
+    assert_eq!(state.params.len(), 24 * 17 + 5);
     let shown = |s: &PluginState| -> Vec<String> {
         s.params
             .iter()

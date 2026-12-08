@@ -1864,6 +1864,7 @@ pub(crate) mod dynamics_section {
             free: true,
             low_hz: 300.0,
             high_hz: 3000.0,
+            sidechain: false,
         }
     }
 
@@ -1967,6 +1968,7 @@ pub(crate) mod dynamics_section {
             free: false,
             low_hz: 100.0,
             high_hz: 10_000.0,
+            sidechain: false,
         };
         assert!(read.bands.iter().all(Option::is_some), "24 bands");
         assert_eq!(read.dynamics, [defaults; 24]);
@@ -1999,6 +2001,7 @@ pub(crate) mod dynamics_section {
             free: false,
             low_hz: 100.0,
             high_hz: 10_000.0,
+            sidechain: false,
         };
         let on = BandDynamics {
             on: true,
@@ -2028,6 +2031,42 @@ pub(crate) mod dynamics_section {
             ]
         );
         assert!(frozen_v1::bands(r#"{ "format": 2 }"#).is_err());
+    }
+
+    // (5b) Sidechain: band 3 keyed round trips exactly with `"sidechain": true` in its section
+    // (still format 1); the frozen reader opens that file; a section without the key (a 0.6
+    // file) reads Sidechain off; a band whose only change is Sidechain holds a section; a static
+    // band at the defaults still writes none.
+    #[test]
+    fn the_sidechain_key_round_trips_and_defaults_off() {
+        let mut p = dynamic_preset();
+        p.dynamics[2].sidechain = true;
+        let text = file::write(&p);
+        assert!(text.contains("\"sidechain\": true"), "{text}");
+        assert!(text.contains("\"format\": 1"), "still format 1");
+        assert_eq!(
+            text.matches("\"dynamics\"").count(),
+            1,
+            "band 5 static: none"
+        );
+        let read = file::read(&text).expect("reads");
+        assert!(read.dynamics[2].sidechain);
+        assert_eq!(read, p);
+        assert_eq!(frozen_v1::bands(&text).map(|b| b.len()), Ok(2), "0.1 … 0.5");
+        let old = format!(
+            r#"{{ "format": 1, "bands": [ {} ] }}"#,
+            entry(3, r#", "dynamics": { "on": true, "range_db": -12.0 }"#),
+        );
+        let read = file::read(&old).expect("reads");
+        assert!(
+            read.dynamics[2].on && !read.dynamics[2].sidechain,
+            "0.6: off"
+        );
+        let mut keyed_only = dynamic_preset();
+        keyed_only.dynamics[4].sidechain = true;
+        let text = file::write(&keyed_only);
+        assert_eq!(text.matches("\"dynamics\"").count(), 2, "{text}");
+        assert_eq!(file::read(&text), Ok(keyed_only));
     }
 
     // (6) `is_in` compares each used band's dynamics within the host's storage precision (range:

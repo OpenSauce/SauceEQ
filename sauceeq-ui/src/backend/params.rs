@@ -45,11 +45,13 @@ pub enum BandParam {
     DetLow,
     /// The Free detector's high corner in Hz ([`BandDynamics::high_hz`]).
     DetHigh,
+    /// The detector hears the sidechain ([`BandDynamics::sidechain`]).
+    Sidechain,
 }
 
 impl BandParam {
     /// Every band parameter, in emission order.
-    pub const ALL: [BandParam; 17] = [
+    pub const ALL: [BandParam; 18] = [
         BandParam::Used,
         BandParam::Enabled,
         BandParam::Shape,
@@ -67,6 +69,7 @@ impl BandParam {
         BandParam::DetFree,
         BandParam::DetLow,
         BandParam::DetHigh,
+        BandParam::Sidechain,
     ];
 }
 
@@ -520,11 +523,14 @@ pub struct BandDynamics {
     pub low_hz: f64,
     /// The Free detector's high corner in Hz, 10 … 20000.
     pub high_hz: f64,
+    /// The detector hears the plug-in's sidechain input instead of its main input.
+    pub sidechain: bool,
 }
 
 impl Default for BandDynamics {
     /// The host defaults: static, Auto on, range −6 dB, threshold −30 dBFS, attack and
-    /// release 50 %, the detector following the band with corners 100 Hz / 10 kHz.
+    /// release 50 %, the detector following the band with corners 100 Hz / 10 kHz, on the
+    /// main input.
     fn default() -> Self {
         BandDynamics {
             on: false,
@@ -536,6 +542,7 @@ impl Default for BandDynamics {
             free: false,
             low_hz: dynamics::CORNER_LOW_DEFAULT_HZ,
             high_hz: dynamics::CORNER_HIGH_DEFAULT_HZ,
+            sidechain: false,
         }
     }
 }
@@ -675,6 +682,7 @@ impl EqSnapshot {
                     BandParam::DetFree => ParamValue::Bool(d.free),
                     BandParam::DetLow => ParamValue::Float(d.low_hz),
                     BandParam::DetHigh => ParamValue::Float(d.high_hz),
+                    BandParam::Sidechain => ParamValue::Bool(d.sidechain),
                 }
             }
             ParamId::Output(op) => {
@@ -748,6 +756,7 @@ impl EqSnapshot {
                     (BandParam::DetFree, V::Bool(x)) => d.free = x,
                     (BandParam::DetLow, V::Float(x)) => d.low_hz = x,
                     (BandParam::DetHigh, V::Float(x)) => d.high_hz = x,
+                    (BandParam::Sidechain, V::Bool(x)) => d.sidechain = x,
                     _ => return false,
                 }
             }
@@ -826,19 +835,21 @@ mod tests {
     #[test]
     fn all_ids_are_unique_and_counted() {
         let ids = ParamId::all();
-        // 24 bands × 17 + 6 output + 7 analyzer + display range + piano.
-        assert_eq!(ParamId::COUNT, 423);
+        // 24 bands × 18 + 6 output + 7 analyzer + display range + piano.
+        assert_eq!(ParamId::COUNT, 447);
         assert_eq!(ids.len(), ParamId::COUNT);
         let set: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(set.len(), ids.len());
         assert_eq!(ids.first(), Some(&ParamId::Band(b(0), BandParam::Used)));
-        assert_eq!(ids[17], ParamId::Band(b(1), BandParam::Used));
+        assert_eq!(ids[17], ParamId::Band(b(0), BandParam::Sidechain));
+        assert_eq!(ids[18], ParamId::Band(b(1), BandParam::Used));
         assert_eq!(ids[7], ParamId::Band(b(0), BandParam::Solo));
-        assert_eq!(ids[407], ParamId::Band(b(23), BandParam::DetHigh));
-        assert_eq!(ids[398], ParamId::Band(b(23), BandParam::Solo));
-        assert_eq!(ids[408], ParamId::Output(OutputParam::Gain));
-        assert_eq!(ids[414], ParamId::Analyzer(AnalyzerParam::Pre));
-        assert_eq!(ids[421], ParamId::DisplayRange);
+        assert_eq!(ids[430], ParamId::Band(b(23), BandParam::DetHigh));
+        assert_eq!(ids[431], ParamId::Band(b(23), BandParam::Sidechain));
+        assert_eq!(ids[421], ParamId::Band(b(23), BandParam::Solo));
+        assert_eq!(ids[432], ParamId::Output(OutputParam::Gain));
+        assert_eq!(ids[438], ParamId::Analyzer(AnalyzerParam::Pre));
+        assert_eq!(ids[445], ParamId::DisplayRange);
         assert_eq!(ids.last(), Some(&ParamId::PianoDisplay));
     }
 
@@ -1044,8 +1055,8 @@ mod tests {
         );
     }
 
-    /// The nine dynamics ids of band 3 with a non-default value each.
-    const DYN_WRITES: [(BandParam, ParamValue); 9] = [
+    /// The nine dynamics ids and Sidechain of band 3 with a non-default value each.
+    const DYN_WRITES: [(BandParam, ParamValue); 10] = [
         (BandParam::Dynamic, ParamValue::Bool(true)),
         (BandParam::Auto, ParamValue::Bool(false)),
         (BandParam::Range, ParamValue::Float(9.0)),
@@ -1055,6 +1066,7 @@ mod tests {
         (BandParam::DetFree, ParamValue::Bool(true)),
         (BandParam::DetLow, ParamValue::Float(300.0)),
         (BandParam::DetHigh, ParamValue::Float(3000.0)),
+        (BandParam::Sidechain, ParamValue::Bool(true)),
     ];
 
     // Each dynamics id stores into its own field of band 3's `dynamics` entry and reads back;
@@ -1077,6 +1089,7 @@ mod tests {
             free: true,
             low_hz: 300.0,
             high_hz: 3000.0,
+            sidechain: true,
         };
         assert_eq!(s.dynamics[3], want);
         let mut rest = s.clone();
@@ -1110,7 +1123,12 @@ mod tests {
             }
             assert!(!s.set(p, ParamValue::Bool(true)), "{bp:?} Bool");
         }
-        for bp in [BandParam::Dynamic, BandParam::Auto, BandParam::DetFree] {
+        for bp in [
+            BandParam::Dynamic,
+            BandParam::Auto,
+            BandParam::DetFree,
+            BandParam::Sidechain,
+        ] {
             let p = ParamId::Band(b(0), bp);
             assert!(!s.set(p, ParamValue::Float(1.0)), "{bp:?} Float");
             assert!(!s.set(p, ParamValue::Int(1)), "{bp:?} Int");
@@ -1134,6 +1152,7 @@ mod tests {
                 free: false,
                 low_hz: 100.0,
                 high_hz: 10_000.0,
+                sidechain: false,
             }
         );
         assert!(
@@ -1189,6 +1208,7 @@ mod tests {
             free: true,
             low_hz: 5.0,
             high_hz: 30_000.0,
+            sidechain: true,
         };
         assert_eq!(
             wild.clamp(),
@@ -1202,6 +1222,7 @@ mod tests {
                 free: true,
                 low_hz: 10.0,
                 high_hz: 20_000.0,
+                sidechain: true,
             }
         );
         let nan = BandDynamics {

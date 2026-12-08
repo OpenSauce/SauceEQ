@@ -118,6 +118,13 @@ const PASS: usize = 64;
 /// Sample rate before the first `activate`.
 const DEFAULT_SAMPLE_RATE: f32 = 48_000.0;
 
+/// The port names of a layout with the sidechain input: the aux port is "Sidechain" (hosts show
+/// it); every other name the wrapper generates.
+const SIDECHAIN_NAMES: PortNames = PortNames {
+    aux_inputs: &["Sidechain"],
+    ..PortNames::const_default()
+};
+
 /// The plugin. Holds the parameters shared with the host wrapper and the editor.
 pub struct SauceEq {
     params: Arc<SauceEqParams>,
@@ -148,6 +155,9 @@ pub struct SauceEq {
     /// Last value handed to `processor.set_dynamics` per slot (`None` = static). A new
     /// processor has every slot static, so all-`None` matches it.
     sent_dyn: [Option<Dynamics>; MAX_BANDS],
+    /// Last value handed to `processor.set_dynamic_source` per slot (`false` = the input). A
+    /// new processor has every source on the input, so all-`false` matches it.
+    sent_src: [bool; MAX_BANDS],
     /// Last `SauceEqParams::solo` value handed to `processor.set_solo`
     /// (0 = none, as a new processor). The processor keeps the request and
     /// re-evaluates it when the band changes, so sending only changes is
@@ -244,6 +254,7 @@ impl SauceEq {
             processor: EqProcessor::new(f64::from(DEFAULT_SAMPLE_RATE), MAX_CHANNELS),
             sent: [None; MAX_BANDS],
             sent_dyn: [None; MAX_BANDS],
+            sent_src: [false; MAX_BANDS],
             sent_solo: 0,
             sent_drags: 0,
             wet: ramp_len(BYPASS_FADE_S, DEFAULT_SAMPLE_RATE),
@@ -630,6 +641,24 @@ fn pass_slices<'a>(
     (slices, count)
 }
 
+/// `range` of the first [`MAX_CHANNELS`] key channels, borrowed on the stack (no allocation):
+/// each clipped to its own length (the processor reads samples past a key channel's end as
+/// silence), so a short channel keeps its place in the count.
+fn key_slices<'a, C: AsRef<[f32]>>(
+    key: &'a [C],
+    range: Range<usize>,
+) -> ([&'a [f32]; MAX_CHANNELS], usize) {
+    let mut slices: [&'a [f32]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
+    let mut count = 0;
+    for (slot, channel) in slices.iter_mut().zip(key) {
+        let channel = channel.as_ref();
+        let end = range.end.min(channel.len());
+        *slot = channel.get(range.start.min(end)..end).unwrap_or_default();
+        count += 1;
+    }
+    (slices, count)
+}
+
 impl SauceEq {
     /// Hands every band whose host values or Depth changed since the
     /// last call to the processor: unsmoothed snapshots, each through
@@ -667,8 +696,10 @@ impl SauceEq {
     /// Depth every block: a used slot's `SauceEqParams::dynamics` (`None` with Dynamic off), an
     /// unused slot's `None` whatever its switch (it stays static), compared with `sent_dyn`;
     /// `set_dynamic_depth` gets `gain_scale` with the static scale's fallback (1.0 if it were
-    /// ever non-finite). The detector reads the input (the processor's default). Call with
-    /// `sync_bands`. Allocation-free (atomic loads, compares and the processor's setters).
+    /// ever non-finite). Each slot's detector source goes to `set_dynamic_source` when it
+    /// changes, compared with `sent_src`: a used slot's "Band n Sidechain", an unused slot's
+    /// `false`. Call with `sync_bands`. Allocation-free (atomic loads, compares and the
+    /// processor's setters).
     fn sync_dynamics(&mut self) {
         let scale = f64::from(self.params.gain_scale.value());
         let scale = if scale.is_finite() { scale } else { 1.0 };
@@ -682,6 +713,13 @@ impl SauceEq {
             if dynamics != *sent {
                 self.processor.set_dynamics(i, dynamics);
                 *sent = dynamics;
+            }
+        }
+        for (i, sent) in self.sent_src.iter_mut().enumerate() {
+            let sidechain = self.params.band_used(i) && self.params.sidechain(i);
+            if sidechain != *sent {
+                self.processor.set_dynamic_source(i, sidechain);
+                *sent = sidechain;
             }
         }
     }
@@ -733,7 +771,18 @@ impl SauceEq {
     /// so the inverted output is
     /// the bit-exact negation throughout. No allocation, lock or panic path;
     /// every per-sample step is O(1).
-    fn run(&mut self, channels: &mut [&mut [f32]], bypass: bool, invert: bool, auto_gain: bool) {
+    ///
+    /// `key` (the sidechain over the same frames as `channels`) goes to the processor pass by
+    /// pass over the same range: within the crossfade the processed path hears it as it hears
+    /// the input; settled Bypass does not read it.
+    fn run(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        key: Option<&[&[f32]]>,
+        bypass: bool,
+        invert: bool,
+        auto_gain: bool,
+    ) {
         let target = if bypass { 0 } else { self.fade_len };
         let polarity: f32 = if invert { -1.0 } else { 1.0 };
         // Output Level's target, once per call (nice-plug splits blocks at
@@ -781,7 +830,11 @@ impl SauceEq {
                     }
                 }
             }
-            self.processor.process(pass);
+            let (pass_key, keys) = key.map_or(([&[][..]; MAX_CHANNELS], 0), |key| {
+                key_slices(key, from..to)
+            });
+            let pass_key = key.map(|_| pass_key.get(..keys).unwrap_or_default());
+            self.processor.process_with_key(pass, pass_key);
             // One factor per sample: Output Level × polarity × Auto Gain.
             // Constant for the pass when neither ramp moves (the usual case);
             // Auto Gain resting at 1 multiplies by exactly 1.0, so the output
@@ -835,12 +888,28 @@ impl Plugin for SauceEq {
     const EMAIL: &'static str = "opensauce@users.noreply.github.com";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    /// Stereo in → stereo out, then mono in → mono out (the product's
-    /// "stereo and mono"). Stereo stays first: hosts take the first layout as the default, and
-    /// Ardour caches that layout's bus width at load and masks every later request with it, so a
-    /// mono-first list would turn a stereo track's request into mono. The
-    /// sidechain layout comes with its own task.
+    /// 0: stereo in → stereo out with a 2-channel "Sidechain" input; 1: mono in → mono out with a
+    /// 1-channel one; 2 and 3: the same main widths without a sidechain (the product's "stereo
+    /// and mono", the band detectors' external key). Stereo stays first: hosts take the first
+    /// layout as the default, and Ardour caches that layout's bus width at load and masks every
+    /// later request with it, so a mono-first list would turn a stereo track's request into
+    /// mono. Indices 0 and 1 keep the main widths they had before the sidechain (CLAP config
+    /// ids are these indices, so saved sessions keep their layout).
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            aux_input_ports: &[new_nonzero_u32(2)],
+            aux_output_ports: &[],
+            names: SIDECHAIN_NAMES,
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(1),
+            main_output_channels: NonZeroU32::new(1),
+            aux_input_ports: &[new_nonzero_u32(1)],
+            aux_output_ports: &[],
+            names: SIDECHAIN_NAMES,
+        },
         AudioIOLayout {
             main_input_channels: NonZeroU32::new(2),
             main_output_channels: NonZeroU32::new(2),
@@ -940,8 +1009,13 @@ impl Plugin for SauceEq {
         // an open editor so its next frame has the new count.
         self.meter.set_channels(channels.min(MAX_CHANNELS));
         self.sent = [None; MAX_BANDS];
-        // The new processor is static everywhere: re-send every dynamic slot and Depth.
+        // The new processor is static everywhere, every detector on the input: re-send every
+        // dynamic slot, every source and Depth.
         self.sent_dyn = [None; MAX_BANDS];
+        self.sent_src = [false; MAX_BANDS];
+        // The editor's "has a sidechain": the layout's port, not a signal (`DynamicsSlots::sidechain`).
+        self.dynamics
+            .set_sidechain(!audio_io_layout.aux_input_ports.is_empty());
         self.sync_dynamics();
         self.sent_solo = 0;
         self.sent_drags = 0;
@@ -1016,15 +1090,24 @@ impl Plugin for SauceEq {
     /// output gain, phase invert and Auto Gain apply to it as to
     /// the EQ's output, Bypass still plays the dry input, and the post tap
     /// sees what is played. Parameters are read once per block: nice-plug
-    /// splits blocks at parameter changes (`SAMPLE_ACCURATE_AUTOMATION`).
+    /// splits blocks at parameter changes (`SAMPLE_ACCURATE_AUTOMATION`), and the sidechain with
+    /// them: the wrapper fills the aux input over the same `block_start .. block_start + len` as
+    /// the main buffer (`BufferManager::create_buffers`), zeros when the host passed none.
+    /// The sidechain (the layout's aux input 0; `None` on a layout without one) is the key of
+    /// every band whose Sidechain is on, borrowed on the stack ([`key_slices`]).
     /// Nothing here allocates, locks or logs.
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        _aux: &mut AuxiliaryBuffers,
+        aux: &mut AuxiliaryBuffers,
         _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        self.process_channels(buffer.as_slice());
+        let sidechain = aux.inputs.first();
+        let (key, count) = sidechain.map_or(([&[][..]; MAX_CHANNELS], 0), |s| {
+            key_slices(s.as_slice_immutable(), 0..buffer.samples())
+        });
+        let key = sidechain.map(|_| key.get(..count).unwrap_or_default());
+        self.process_keyed(buffer.as_slice(), key);
         ProcessStatus::Normal
     }
 }
@@ -1033,8 +1116,15 @@ impl SauceEq {
     /// `process` on the host block's `channels` (split out so the tests drive it without a
     /// `Buffer`): the parameters read once, the pre tap, `run`, the post tap, then the output
     /// meter's tap on what leaves the plug-in. The meter is not gated by Bypass (the analyzer
-    /// taps are): settled Bypass meters the dry input (INFERRED).
+    /// taps are): settled Bypass meters the dry input (INFERRED). No sidechain.
+    #[cfg(test)]
     fn process_channels(&mut self, channels: &mut [&mut [f32]]) {
+        self.process_keyed(channels, None);
+    }
+
+    /// [`Self::process_channels`] with the sidechain `key` (`None`: the layout has none) for
+    /// the bands whose detector hears it; `key` covers the same frames as `channels`.
+    fn process_keyed(&mut self, channels: &mut [&mut [f32]], key: Option<&[&[f32]]>) {
         let bypass = self.params.bypass.value();
         let invert = self.params.phase_invert.value();
         let auto_gain = self.params.auto_gain.value();
@@ -1047,7 +1137,7 @@ impl SauceEq {
             taps.set_bypass(bypass);
             taps.push_pre(channels);
         }
-        self.run(channels, bypass, invert, auto_gain);
+        self.run(channels, key, bypass, invert, auto_gain);
         self.publish_dynamics(bypass);
         if let Some(taps) = &mut self.analyzer_taps {
             taps.push_post(channels);
@@ -1430,7 +1520,13 @@ mod tests {
             let mut right = left.clone();
             plugin.sync_bands();
             plugin.sync_solo();
-            plugin.run(&mut [&mut left[..], &mut right[..]], false, false, false);
+            plugin.run(
+                &mut [&mut left[..], &mut right[..]],
+                None,
+                false,
+                false,
+                false,
+            );
             for (n, v) in left.into_iter().enumerate() {
                 if window.contains(&(k * buffer + n)) {
                     tail.push(v);
@@ -1473,7 +1569,13 @@ mod tests {
         );
         plugin.sync_bands();
         plugin.sync_solo();
-        plugin.run(&mut [&mut left[..], &mut right[..]], bypass, invert, on);
+        plugin.run(
+            &mut [&mut left[..], &mut right[..]],
+            None,
+            bypass,
+            invert,
+            on,
+        );
     }
 
     // review condition C5 — two band changes 10 samples
@@ -1667,7 +1769,7 @@ mod tests {
             ("band_gain_1", ParamValue::F32(4.0)),
         ]);
         <SauceEq as Plugin>::filter_state(&mut old);
-        assert_eq!(old.params.len(), 389);
+        assert_eq!(old.params.len(), 413);
         assert!(matches!(old.params["bypass"], ParamValue::Bool(true)));
         assert!(matches!(old.params["band_gain_2"], ParamValue::F32(v) if v == 0.0));
         assert!(matches!(old.params["gain_scale"], ParamValue::F32(v) if v == 1.0));
@@ -1677,6 +1779,16 @@ mod tests {
         ));
         assert!(matches!(old.params["auto_gain"], ParamValue::Bool(false)));
         assert!(matches!(old.params["band_gain_1"], ParamValue::F32(v) if v == 4.0));
+        // A 0.6 state has no Sidechain: every band's comes in off.
+        for n in 1..=24 {
+            assert!(
+                matches!(
+                    old.params[&format!("band_sidechain_{n}")],
+                    ParamValue::Bool(false)
+                ),
+                "band_sidechain_{n}"
+            );
+        }
 
         let mut current = state(&[
             ("gain_scale", ParamValue::F32(0.5)),
@@ -1684,7 +1796,7 @@ mod tests {
             ("auto_gain", ParamValue::Bool(true)),
         ]);
         <SauceEq as Plugin>::filter_state(&mut current);
-        assert_eq!(current.params.len(), 389);
+        assert_eq!(current.params.len(), 413);
         assert!(matches!(current.params["gain_scale"], ParamValue::F32(v) if v == 0.5));
         assert!(matches!(
             current.params["phase_invert"],

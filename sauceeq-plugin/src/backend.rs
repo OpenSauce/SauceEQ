@@ -205,9 +205,9 @@ fn same_px(a: PhysicalSize, b: PhysicalSize) -> bool {
 }
 
 /// Host parameters per band slot (Used, Enabled, Frequency, Gain, Q, Shape, Slope, then
-/// Dynamic, Auto, Range, Threshold, Attack, Release, Detector Free, Low, High).
-const BAND_HOST_PARAMS: usize = 16;
-/// Watch slot of `output_gain`; band slot `i` param `k` is `i * 16 + k`.
+/// Dynamic, Auto, Range, Threshold, Attack, Release, Detector Free, Low, High, Sidechain).
+const BAND_HOST_PARAMS: usize = 17;
+/// Watch slot of `output_gain`; band slot `i` param `k` is `i * 17 + k`.
 const OUTPUT_GAIN_SLOT: usize = MAX_BANDS * BAND_HOST_PARAMS;
 /// Watch slot of `bypass`.
 const BYPASS_SLOT: usize = OUTPUT_GAIN_SLOT + 1;
@@ -217,10 +217,10 @@ const GAIN_SCALE_SLOT: usize = BYPASS_SLOT + 1;
 const PHASE_INVERT_SLOT: usize = GAIN_SCALE_SLOT + 1;
 /// Watch slot of `auto_gain`.
 const AUTO_GAIN_SLOT: usize = PHASE_INVERT_SLOT + 1;
-/// Number of watched host parameters (24 × 16 + output gain, bypass, gain
+/// Number of watched host parameters (24 × 17 + output gain, bypass, gain
 /// scale, phase invert, auto gain): every host parameter.
 const HOST_PARAM_COUNT: usize = AUTO_GAIN_SLOT + 1;
-const _: () = assert!(HOST_PARAM_COUNT == 389);
+const _: () = assert!(HOST_PARAM_COUNT == 413);
 
 /// Polls (1/64 s each) an unconfirmed UI write waits for the host to apply
 /// it before a different host value is reported: 125 ms covers a process
@@ -265,7 +265,7 @@ struct Watched {
     held: bool,
 }
 
-/// Host-change detector over the 389 host parameters' normalised values
+/// Host-change detector over the 413 host parameters' normalised values
 /// (module docs "Host → UI", "Echoes"). Pure: the values come in as a
 /// closure, so it is tested without a host.
 #[derive(Debug)]
@@ -454,6 +454,7 @@ fn host_slot(p: ParamId) -> Option<usize> {
                 BandParam::DetFree => 13,
                 BandParam::DetLow => 14,
                 BandParam::DetHigh => 15,
+                BandParam::Sidechain => 16,
                 BandParam::Solo => return None,
             };
             Some(b.index() * BAND_HOST_PARAMS + k)
@@ -494,7 +495,8 @@ fn host_param(params: &SauceEqParams, slot: usize) -> Option<HostParam<'_>> {
         12 => HostParam::Float(&band.release),
         13 => HostParam::Bool(&band.det_free),
         14 => HostParam::Float(&band.det_low),
-        _ => HostParam::Float(&band.det_high),
+        15 => HostParam::Float(&band.det_high),
+        _ => HostParam::Bool(&band.sidechain),
     })
 }
 
@@ -511,7 +513,8 @@ fn host_plain(p: ParamId, v: ParamValue) -> Option<Plain> {
                 | BandParam::Enabled
                 | BandParam::Dynamic
                 | BandParam::Auto
-                | BandParam::DetFree,
+                | BandParam::DetFree
+                | BandParam::Sidechain,
             ),
             ParamValue::Bool(x),
         )
@@ -1117,6 +1120,7 @@ impl ParamBackend for PluginBackend {
                 free: plain_of(&watch, at + 13, &set.det_free),
                 low_hz: f64::from(plain_of(&watch, at + 14, &set.det_low)).exp2(),
                 high_hz: f64::from(plain_of(&watch, at + 15, &set.det_high)).exp2(),
+                sidechain: plain_of(&watch, at + 16, &set.sidechain),
             }
             .clamp();
             slot.solo = solo == i + 1;
@@ -1244,6 +1248,13 @@ impl ParamBackend for PluginBackend {
     /// block has been published for [`DYNAMICS_STALE`] ([`PluginBackend::dynamics_live_at`]).
     fn dynamics_live(&self, band: BandId) -> Option<DynamicsLive> {
         self.dynamics_live_at(band, Instant::now())
+    }
+
+    /// Whether the last `activate`'s layout has a sidechain input (`DynamicsSlots::sidechain`);
+    /// `false` without the slots. A host that passes no bus into the offered input (VST3 with
+    /// fewer buses than the layout) still reads `true`: it plays as a silent sidechain.
+    fn sidechain_present(&self) -> bool {
+        self.dynamics.as_ref().is_some_and(|d| d.sidechain())
     }
 
     fn window_state(&self) -> WindowState {
@@ -3260,6 +3271,7 @@ mod tests {
                 "band_det_high_1",
                 0.750_409,
             ),
+            (BandParam::Sidechain, Bool(true), "band_sidechain_1", 1.0),
         ];
         for (bp, v, id, n) in cases {
             assert_gesture(band(bp), v, id, n);
@@ -3352,13 +3364,17 @@ mod tests {
         );
     }
 
-    // A host change to band 24's Range (watch slot 23 · 16 + 9 = 377) is reported by
+    // A host change to band 24's Range (watch slot 23 · 17 + 9 = 400) is reported by
     // `poll_host` and read by `read_all`; normalised 0.75 is +15 dB.
     #[test]
     fn host_range_change_on_band_24_is_seen() {
-        assert_eq!(host_slot(ParamId::Band(b(23), BandParam::Range)), Some(377));
+        assert_eq!(host_slot(ParamId::Band(b(23), BandParam::Range)), Some(400));
         assert_eq!(host_slot(ParamId::Band(b(0), BandParam::DetHigh)), Some(15));
-        assert_eq!(host_slot(ParamId::Band(b(1), BandParam::Used)), Some(16));
+        assert_eq!(
+            host_slot(ParamId::Band(b(0), BandParam::Sidechain)),
+            Some(16)
+        );
+        assert_eq!(host_slot(ParamId::Band(b(1), BandParam::Used)), Some(17));
         let (be, _) = backend(SauceEqParams::default());
         assert!(!be.poll_host());
         host_apply(be.params.bands[23].range.as_ptr(), 0.75);
@@ -3384,9 +3400,16 @@ mod tests {
         band.release = float(&band.release, 90.0);
         band.det_low = float(&band.det_low, 300f64.log2() as f32);
         band.det_high = float(&band.det_high, 3000f64.log2() as f32);
+        band.sidechain = BoolParam::new("s", true);
         let (be, _) = backend(params);
-        let d = be.read_all().dynamics[2];
-        assert!(d.on && !d.auto && d.free);
+        let snap = be.read_all();
+        let d = snap.dynamics[2];
+        assert!(d.on && !d.auto && d.free && d.sidechain);
+        assert_eq!(
+            snap.dynamics.iter().filter(|d| d.sidechain).count(),
+            1,
+            "band 3 only"
+        );
         assert_eq!(
             (d.range_db, d.threshold_db, d.attack_pct, d.release_pct),
             (9.0, -50.0, 10.0, 90.0)
@@ -3403,6 +3426,24 @@ mod tests {
                 .all(|d| sauceeq_ui::preset::stored_dynamics_same(d, &defaults)),
             "a fresh instance reads the defaults"
         );
+    }
+
+    // `sidechain_present` reads the slots' flag the plug-in sets at `activate`: `false` without
+    // the slots and before any activation, then whatever the layout said, both ways.
+    #[test]
+    fn sidechain_present_follows_the_activated_layout() {
+        use crate::dynamics_live::DynamicsTap;
+        use nice_plug_iced::iced::PollSubNotifier;
+        let tap = DynamicsTap::new(PollSubNotifier::new());
+        let (be, rec) = backend(SauceEqParams::default());
+        assert!(!be.sidechain_present(), "no slots");
+        let be = be.with_dynamics(tap.shared());
+        assert!(!be.sidechain_present(), "not activated");
+        tap.set_sidechain(true);
+        assert!(be.sidechain_present());
+        tap.set_sidechain(false);
+        assert!(!be.sidechain_present());
+        assert!(lock(&rec.calls).is_empty(), "no host call");
     }
 
     const _: fn() = || {

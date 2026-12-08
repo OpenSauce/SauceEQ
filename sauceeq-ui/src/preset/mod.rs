@@ -104,8 +104,9 @@ pub fn stored_dynamics_same(a: &BandDynamics, b: &BandDynamics) -> bool {
         free,
         low_hz,
         high_hz,
+        sidechain,
     } = *a;
-    (on, auto, free) == (b.on, b.auto, b.free)
+    (on, auto, free, sidechain) == (b.on, b.auto, b.free, b.sidechain)
         && abs(range_db, b.range_db)
         && abs(threshold_db, b.threshold_db)
         && abs(attack_pct, b.attack_pct)

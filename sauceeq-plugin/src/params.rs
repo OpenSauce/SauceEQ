@@ -228,6 +228,10 @@ pub struct BandParamSet {
     /// default log2(10000).
     #[id = "band_det_high"]
     pub det_high: FloatParam,
+    /// "Band n Sidechain": the band's detector hears the plug-in's sidechain input instead of
+    /// its main input. Default off (a 0.6 session loads with every band on the input).
+    #[id = "band_sidechain"]
+    pub sidechain: BoolParam,
 }
 
 impl SauceEqParams {
@@ -258,6 +262,14 @@ impl SauceEqParams {
     #[must_use]
     pub fn dynamics(&self, i: usize) -> Option<Dynamics> {
         self.bands.get(i).and_then(BandParamSet::dynamics)
+    }
+
+    /// Whether band slot `i`'s (0-based) detector hears the sidechain ("Band n Sidechain"),
+    /// whatever its Dynamic switch. `false` for an index ≥ [`MAX_BANDS`]. Pure and
+    /// allocation-free; called per block.
+    #[must_use]
+    pub fn sidechain(&self, i: usize) -> bool {
+        self.bands.get(i).is_some_and(|b| b.sidechain.value())
     }
 }
 
@@ -358,6 +370,7 @@ impl BandParamSet {
             det_free: BoolParam::new(name("Detector Free"), false),
             det_low: corner_param(name("Detector Low"), CORNER_LOW_DEFAULT_HZ),
             det_high: corner_param(name("Detector High"), CORNER_HIGH_DEFAULT_HZ),
+            sidechain: BoolParam::new(name("Sidechain"), false),
         }
     }
 
@@ -622,8 +635,9 @@ mod tests {
     use super::*;
 
     /// Per-band ids in the per-band order (Used, Enabled, Frequency,
-    /// Gain, Q, Shape, Slope, then the nine dynamics), before the derive's `_<n>` suffix (`band_freq_1`).
-    const BAND_IDS: [&str; 16] = [
+    /// Gain, Q, Shape, Slope, then the nine dynamics and Sidechain), before the derive's `_<n>`
+    /// suffix (`band_freq_1`).
+    const BAND_IDS: [&str; 17] = [
         "band_used",
         "band_enabled",
         "band_freq",
@@ -640,6 +654,7 @@ mod tests {
         "band_det_free",
         "band_det_low",
         "band_det_high",
+        "band_sidechain",
     ];
 
     const fn db(s: f32) -> Slope {
@@ -679,7 +694,7 @@ mod tests {
         }
     }
 
-    // Spec: 24 × 16 band ids + output_gain + bypass + gain_scale +
+    // Spec: 24 × 17 band ids + output_gain + bypass + gain_scale +
     // phase_invert + auto_gain, unique, exact
     // strings; per-band ids carry the 1-based slot suffix, groups are "Band n".
     #[test]
@@ -700,10 +715,10 @@ mod tests {
             expected.push(id.to_owned());
         }
         assert_eq!(ids, expected);
-        assert_eq!(ids.len(), 389);
-        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 389, "ids unique");
+        assert_eq!(ids.len(), 413);
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 413, "ids unique");
         assert_eq!(
-            ids[384..389],
+            ids[408..413],
             [
                 "output_gain",
                 "bypass",
@@ -712,10 +727,16 @@ mod tests {
                 "auto_gain"
             ]
         );
-        assert_eq!(ids[383], "band_det_high_24");
+        assert_eq!(ids[406], "band_det_high_24");
+        assert_eq!(ids[407], "band_sidechain_24");
+        // Sidechain follows Detector High in every band's block of 17.
+        for n in 0..24 {
+            assert_eq!(ids[n * 17 + 15], format!("band_det_high_{}", n + 1));
+            assert_eq!(ids[n * 17 + 16], format!("band_sidechain_{}", n + 1));
+        }
         // The id constants `SauceEq::filter_state` fills are the attributes'.
         assert_eq!(
-            [ids[386], ids[387], ids[388]],
+            [ids[410], ids[411], ids[412]],
             [GAIN_SCALE_ID, PHASE_INVERT_ID, AUTO_GAIN_ID]
         );
         for id in [
@@ -748,15 +769,15 @@ mod tests {
         let cases = [
             (
                 0,
-                "Band 1 Exists|Band 1 Active|Band 1 Frequency|Band 1 Gain|Band 1 Q|Band 1 Shape|Band 1 Slope|Band 1 Dynamic|Band 1 Auto Threshold|Band 1 Range|Band 1 Threshold|Band 1 Attack|Band 1 Release|Band 1 Detector Free|Band 1 Detector Low|Band 1 Detector High",
+                "Band 1 Exists|Band 1 Active|Band 1 Frequency|Band 1 Gain|Band 1 Q|Band 1 Shape|Band 1 Slope|Band 1 Dynamic|Band 1 Auto Threshold|Band 1 Range|Band 1 Threshold|Band 1 Attack|Band 1 Release|Band 1 Detector Free|Band 1 Detector Low|Band 1 Detector High|Band 1 Sidechain",
             ),
             (
                 11,
-                "Band 12 Exists|Band 12 Active|Band 12 Frequency|Band 12 Gain|Band 12 Q|Band 12 Shape|Band 12 Slope|Band 12 Dynamic|Band 12 Auto Threshold|Band 12 Range|Band 12 Threshold|Band 12 Attack|Band 12 Release|Band 12 Detector Free|Band 12 Detector Low|Band 12 Detector High",
+                "Band 12 Exists|Band 12 Active|Band 12 Frequency|Band 12 Gain|Band 12 Q|Band 12 Shape|Band 12 Slope|Band 12 Dynamic|Band 12 Auto Threshold|Band 12 Range|Band 12 Threshold|Band 12 Attack|Band 12 Release|Band 12 Detector Free|Band 12 Detector Low|Band 12 Detector High|Band 12 Sidechain",
             ),
             (
                 23,
-                "Band 24 Exists|Band 24 Active|Band 24 Frequency|Band 24 Gain|Band 24 Q|Band 24 Shape|Band 24 Slope|Band 24 Dynamic|Band 24 Auto Threshold|Band 24 Range|Band 24 Threshold|Band 24 Attack|Band 24 Release|Band 24 Detector Free|Band 24 Detector Low|Band 24 Detector High",
+                "Band 24 Exists|Band 24 Active|Band 24 Frequency|Band 24 Gain|Band 24 Q|Band 24 Shape|Band 24 Slope|Band 24 Dynamic|Band 24 Auto Threshold|Band 24 Range|Band 24 Threshold|Band 24 Attack|Band 24 Release|Band 24 Detector Free|Band 24 Detector Low|Band 24 Detector High|Band 24 Sidechain",
             ),
         ];
         for (i, names) in cases {
@@ -778,6 +799,7 @@ mod tests {
                 b.det_free.name(),
                 b.det_low.name(),
                 b.det_high.name(),
+                b.sidechain.name(),
             ];
             assert_eq!(actual.join("|"), names);
         }
@@ -1225,7 +1247,7 @@ mod tests {
 
     // The Gain-Q switch is off when the instance is
     // created and is neither a host parameter nor a saved field: with it on, the host parameter
-    // list is still the 24 × 16 + 5 ids `id_list_is_exact_unique_and_stable` pins, and the saved
+    // list is still the 24 × 17 + 5 ids `id_list_is_exact_unique_and_stable` pins, and the saved
     // fields are still the two attributes' ("preset", "ui") with the values of a new instance.
     #[test]
     fn gain_q_is_off_and_neither_a_host_parameter_nor_saved() {
@@ -1233,7 +1255,7 @@ mod tests {
         let params = SauceEqParams::default();
         assert!(!params.gain_q.load(Ordering::Relaxed), "off when created");
         params.gain_q.store(true, Ordering::Relaxed);
-        assert_eq!(params.param_map().len(), 24 * 16 + 5);
+        assert_eq!(params.param_map().len(), 24 * 17 + 5);
         let fields = params.serialize_fields();
         let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
         assert_eq!(keys, ["preset", "ui"]);
@@ -1261,7 +1283,12 @@ mod tests {
     fn dynamics_params_kinds_ranges_and_defaults() {
         let params = SauceEqParams::default();
         for b in &params.bands {
-            for (p, on) in [(&b.dynamic, false), (&b.auto, true), (&b.det_free, false)] {
+            for (p, on) in [
+                (&b.dynamic, false),
+                (&b.auto, true),
+                (&b.det_free, false),
+                (&b.sidechain, false),
+            ] {
                 assert_eq!(p.default_plain_value(), on, "{}", p.name());
                 assert_eq!(p.value(), on, "{}", p.name());
                 let n = p.preview_normalized(p.default_plain_value());
@@ -1380,6 +1407,18 @@ mod tests {
         assert_eq!(params.dynamics(MAX_BANDS), None);
         let fresh = SauceEqParams::default();
         assert!((0..MAX_BANDS).all(|i| fresh.dynamics(i).is_none()));
+    }
+
+    // `sidechain(i)`: off for every fresh slot and out of range; the slot's own switch,
+    // independent of Dynamic.
+    #[test]
+    fn sidechain_reads_the_slot_switch() {
+        let mut params = SauceEqParams::default();
+        assert!((0..=MAX_BANDS).all(|i| !params.sidechain(i)));
+        params.bands[5].sidechain = BoolParam::new("set", true);
+        assert!(params.sidechain(5));
+        assert_eq!(params.dynamics(5), None, "Dynamic stays off");
+        assert!(!params.sidechain(4) && !params.sidechain(6));
     }
 
     // The corner decode shares the band frequency's rounding and clamps to 10 … 20000 Hz;

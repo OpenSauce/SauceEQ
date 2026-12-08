@@ -88,7 +88,8 @@ fn drained(source: &mut impl SampleSource) -> Vec<f32> {
 }
 
 /// The layouts are exactly stereo → stereo, then mono → mono (stereo first: hosts take the
-/// first as the default); neither has an aux port.
+/// first as the default), each with its sidechain (2 and 1 channels, #53), then the same two
+/// without one; no aux output anywhere.
 ///
 /// The order is load-bearing (mono first, issue #5): Ardour caches the default layout's bus
 /// width when the plug-in loads and masks every later `setBusArrangements` request with it. With
@@ -107,7 +108,15 @@ fn layouts_are_stereo_then_mono() {
             )
         })
         .collect();
-    assert_eq!(io, [(Some(2), Some(2), 0, 0), (Some(1), Some(1), 0, 0)]);
+    assert_eq!(
+        io,
+        [
+            (Some(2), Some(2), 1, 0),
+            (Some(1), Some(1), 1, 0),
+            (Some(2), Some(2), 0, 0),
+            (Some(1), Some(1), 0, 0)
+        ]
+    );
 }
 
 /// The CLAP features name both channel configurations.

@@ -16,10 +16,10 @@
 //! `bands` lists the used slots by band number (1–24); a slope is dB/oct or `"brickwall"`, the
 //! output gain dB or `"-inf"`. A dynamic band (or one whose dynamics are off but changed) also
 //! holds a `"dynamics"` object — `on`, `auto`, `range_db`, `threshold_dbfs`, `attack_pct`,
-//! `release_pct`, `free`, `low_hz`, `high_hz` — written only when they are not all the defaults,
-//! so a static band's text is the one SauceEQ 0.1 … 0.5 wrote; those versions read the file and
-//! ignore the section (still format 1). Reading: an unknown field is ignored, a missing one takes
-//! its default (a missing slope the shape's default slope, a missing `dynamics` every dynamics
+//! `release_pct`, `free`, `low_hz`, `high_hz`, `sidechain` — written only when they are not all
+//! the defaults, so a static band's text is the one SauceEQ 0.1 … 0.5 wrote; those versions read
+//! the file and ignore the section, and 0.6 ignores `sidechain` (still format 1). Reading: an
+//! unknown field is ignored, a missing one takes its default (a missing slope the shape's default slope, a missing `dynamics` every dynamics
 //! default: the band static), every value is clamped ([`Preset::clamped`]); a band entry whose
 //! number is outside 1–24, or repeats an earlier one, is dropped. A `format` above 1, text that
 //! does not parse or a value of the wrong type is an error ([`PresetError`]).
@@ -92,6 +92,8 @@ struct DynamicsV1 {
     free: bool,
     low_hz: f64,
     high_hz: f64,
+    /// The detector hears the sidechain; absent (a 0.6 file) is off.
+    sidechain: bool,
 }
 
 impl Default for DynamicsV1 {
@@ -112,6 +114,7 @@ impl From<BandDynamics> for DynamicsV1 {
             free: d.free,
             low_hz: d.low_hz,
             high_hz: d.high_hz,
+            sidechain: d.sidechain,
         }
     }
 }
@@ -128,6 +131,7 @@ impl From<DynamicsV1> for BandDynamics {
             free: d.free,
             low_hz: d.low_hz,
             high_hz: d.high_hz,
+            sidechain: d.sidechain,
         }
     }
 }
