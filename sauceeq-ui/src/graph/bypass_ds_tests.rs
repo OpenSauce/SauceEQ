@@ -22,11 +22,12 @@ use sauceeq_dsp::band::BandId;
 
 use super::MEMBERS;
 use super::draw;
-use super::geometry::{band_db, node_pos};
+use super::geometry::{band_db, composite_db_at, node_pos};
 use super::layout::{FreqView, Layout};
 use crate::backend::EqSnapshot;
-use crate::scenes::render::{Rendered, render};
+use crate::scenes::render::{Backend, Rendered, render, render_in};
 use crate::scenes::{Scene, bypassed_set5, hover_preview};
+use crate::theme::Mode;
 
 /// `--op-dim` (0.38, both modes) — the clauses' opacity.
 const OP_DIM: f64 = 0.38;
@@ -100,9 +101,9 @@ struct Frames {
     bare: Rendered,
     bare_off: Rendered,
     alone: Vec<Rendered>,
-    /// The `top` member alone with Bypass on: its summed curve lies flat on the 0 dB line there,
-    /// off the Bypass-off curve's pixels.
-    top_on: Rendered,
+    /// The `stems` member alone with Bypass on: the stems and the flat line on 0 dB at full
+    /// strength, which no Bypass-off frame draws.
+    stems_on: Rendered,
     layout: Layout,
     snapshot: EqSnapshot,
 }
@@ -117,21 +118,21 @@ impl Frames {
             bare: shot(&on, 0),
             bare_off: shot(&off, 0),
             alone: (0..6).map(|i| shot(&off, 1 << i)).collect(),
-            top_on: shot(&on, 1 << TOP),
+            stems_on: shot(&on, 1 << STEMS),
             layout: layout_of(scene),
             snapshot: scene.state.snapshot.clone(),
         }
     }
 
-    /// The members drawing at `p` (bit `i`: [`NAMES`]`[i]`; `top` also where it draws with Bypass
-    /// on, [`Frames::top_on`]), when nothing but L5 – L9 changes there
+    /// The members drawing at `p` (bit `i`: [`NAMES`]`[i]`; `stems` also where it draws with
+    /// Bypass on, [`Frames::stems_on`]: the flat line), when nothing but L5 – L9 changes there
     /// with the flag (no dot, no spectrum: the frames without members agree); `None` otherwise.
     fn members(&self, p: Px) -> Option<u8> {
         same(&self.bare, &self.bare_off, p).then(|| {
             (0..6)
                 .filter(|&i| {
                     !same(&self.alone[i], &self.bare_off, p)
-                        || (i == TOP && !same(&self.top_on, &self.bare, p))
+                        || (i == STEMS && !same(&self.stems_on, &self.bare, p))
                 })
                 .fold(0u8, |m, i| m | 1 << i)
         })
@@ -149,16 +150,24 @@ impl Frames {
 
     /// Whether one item of member `i` draws at `p` (a member holds several: the band curves, the
     /// stems), from the layout: no other item of it within 3 px. Each fills cache here holds one
-    /// fill (the all-bands fill or one band's). The `top` member is never asked: bypassed its
-    /// summed curve lies on its 0 dB line ([`bypassed_top_per_item`]).
+    /// fill (the all-bands fill or one band's). For `top` the item is the shaped summed curve,
+    /// more than 3 px off the 0 dB line (its other item); a stem more than 3 px off the 0 dB row,
+    /// where the flat line (in the same member, bypassed) draws.
     fn one_item(&self, i: usize, (x, y): Px) -> bool {
         let near = |v: f64| (v - f64::from(y)).abs() <= 3.0;
+        let zero = self.layout.y_of_db(0.0) + 0.5;
         match i {
             CURVES => self.rows(x).iter().filter(|&&r| near(r)).count() <= 1,
+            TOP => {
+                let at = f64::from(x) + 0.5;
+                let sum = composite_db_at(&self.snapshot, &self.layout, at);
+                near(self.layout.y_of_db(sum) + 0.5) && !near(zero)
+            }
             STEMS => {
                 let used = self.snapshot.bands.iter().filter(|b| b.used);
                 let columns = used.map(|b| node_pos(&b.params, &self.layout).x);
-                columns.filter(|&c| (c - f64::from(x)).abs() <= 3.0).count() == 1
+                let one = columns.filter(|&c| (c - f64::from(x)).abs() <= 3.0).count() == 1;
+                one && !near(zero)
             }
             _ => true,
         }
@@ -304,8 +313,8 @@ fn unchanged(what: &str, f: &Frames, rect: Rectangle) -> (Px, [f64; 3]) {
 
 /// The bypass group in its per-item form, on `bypassed-set5`: (i) where one member draws, Bypass on is
 /// 0.38 · (Bypass off) + 0.62 · (the frame without L5 – L9) ± 1 per channel — the all-bands fill,
-/// the band curves, the stems (not the 0 dB line and summed curve: bypassed the curve lies flat
-/// on the line); (ii) where two overlap — a band
+/// the band curves, the shaped summed curve, the stems (the flat line over them, at full
+/// strength, is [`bypassed_top_per_item`]'s); (ii) where two overlap — a band
 /// curve over a selected fill, a stem over a fill, with B5 (High Shelf
 /// 10 kHz +2 dB) selected — it is the per-item value, ≥ 3 levels from the group value the clause's
 /// text states (pinned while the per-item form stands: the day the group form is built this check changes); (iii)
@@ -314,10 +323,9 @@ fn unchanged(what: &str, f: &Frames, rect: Rectangle) -> (Px, [f64; 3]) {
 #[test]
 fn bypass_group_opacity() {
     let none = Frames::of(&set5(true, &[]));
-    // The `top` member is not here: bypassed, its summed curve lies flat on the 0 dB line
-    // (`graph::draw::curves::bypass_flat_tests`), so it is not the
-    // Bypass-off frame dimmed.
-    single_members("(i) set5", &none, &[FILLS, CURVES, STEMS], 5);
+    // The `top` member where its shaped summed curve draws alone (bypassed it keeps its shape;
+    // the flat line over the group is the `stems` member's, `bypassed_top_per_item`).
+    single_members("(i) set5", &none, &[FILLS, CURVES, TOP, STEMS], 5);
 
     let b5 = Frames::of(&set5(true, &[4]));
     overlap(
@@ -366,7 +374,7 @@ fn bypass_group_opacity() {
 }
 
 /// The bypassed display in its per-item form: each member at its own state's look × 0.38 — idle band
-/// curves and the all-bands fill (nothing selected; the summed curve lies flat bypassed);
+/// curves, the all-bands fill and the shaped summed curve (nothing selected);
 /// a selected band's fill and curve (B5); a bypassed band's dashed curve, fill and dashed stem
 /// (B3 off, selected); the preview's fill and curve, solid and dashed (`hover-preview`,
 /// `hover-preview-dashed`, whose selected Bell's fill too). Each where one item draws: Bypass on =
@@ -376,8 +384,8 @@ fn bypassed_display() {
     single_members(
         "idle",
         &Frames::of(&set5(true, &[])),
-        // Not `top`: its summed curve lies flat bypassed.
-        &[FILLS, CURVES],
+        // `top`: the shaped summed curve where it draws alone.
+        &[FILLS, CURVES, TOP],
         20,
     );
     single_members(
@@ -457,18 +465,19 @@ fn painted(size: Size, draw: impl Fn(&mut Frame)) -> Rendered {
     }
 }
 
-/// The bypass group in its per-item form for the `top` member — L7 the 0 dB line, L8 the
-/// summed curve — on `bypassed-set5`. Bypassed the summed curve lies flat on the 0 dB row,
-/// so the two items always overlap and the member is
-/// checked item by item:
-/// - the summed curve: `top_at` with the band canvas's bypassed arguments (`bypass_factor(true)`,
-///   `bypassed`), against the same flat curve drawn at full α through the same path
-///   (`curves::draw_composite_flat` at k = 1) over what lies beneath it (the display's ground and
-///   the 0 dB line at its α × 0.38) — every pixel the flat curve covers = 0.38 · full + 0.62 ·
-///   bare ± 1 per channel, bare the frame without the curve;
-/// - the 0 dB line: under Bypass it never draws alone — the flat sum lies on it — so its own
-///   α × 0.38 shows nowhere by itself: every pixel it lights is also one the flat curve covers.
-///   Its bypassed α is held by the first check (it is the `bare` beneath the curve on its rows).
+/// The bypass group in its per-item form for the `top` member — L7 the 0 dB line, L8 the summed
+/// curve — and the flat line over the group, on `bypassed-set5`, item by item through the band
+/// canvas's own draw functions:
+/// - the shaped summed curve: `top_at` at the band canvas's bypassed factor
+///   (`bypass_factor(true)`) against the same shaped curve at full α (`curves::draw_composite` at
+///   k = 1) over what lies beneath it (the display's ground and the 0 dB line at its α × 0.38) —
+///   every pixel the curve covers = 0.38 · full + 0.62 · bare ± 1 per channel, bare the frame
+///   without the curve; off the curve `top_at` draws nothing over `bare`;
+/// - the 0 dB line: where the shaped curve leaves it, it draws alone at its α × 0.38 =
+///   0.38 · (the line at full α) + 0.62 · (the ground) ± 1 per channel;
+/// - the 0 dB line's own α off the curve: `top_at` there is `zero_line_faded` at 0.38, bit for bit;
+/// - the flat line, drawn by the scene's `stems` member: at full strength over every member
+///   ([`flat_core`]), and every pixel the scene's 0 dB line lights is one it covers.
 #[test]
 fn bypassed_top_per_item() {
     let scene = set5(true, &[]);
@@ -478,72 +487,289 @@ fn bypassed_top_per_item() {
     let dim = draw::solo::Dim::of(draw::solo::Solo::of(&bands).as_ref());
     let op_dim = OP_DIM as f32;
     let ground = |f: &mut Frame| draw::display(f, &layout);
-    let line = |f: &mut Frame| draw::grid::zero_line_faded(f, &layout, 1.0, op_dim);
+    let line = |f: &mut Frame, k: f32| draw::grid::zero_line_faded(f, &layout, 1.0, k);
     let flat = |f: &mut Frame, k: f32| {
         let flat = |f: &mut Frame| draw::curves::draw_composite_flat(f, &layout, &curves, dim, k);
         f.with_clip(layout.plot(), flat);
+    };
+    let shaped = |f: &mut Frame, k: f32| {
+        let shaped = |f: &mut Frame| draw::curves::draw_composite(f, &layout, &curves, dim, k);
+        f.with_clip(layout.plot(), shaped);
     };
     let k = super::bypass_factor(true);
     let paint = |draw: &dyn Fn(&mut Frame)| painted(scene.size, draw);
     let on = paint(&|f| {
         ground(f);
-        draw::top_at(f, &layout, (&curves, &bands), 1.0, (k, true));
+        draw::top_at(f, &layout, (&curves, &bands), 1.0, k);
     });
     let full = paint(&|f| {
         ground(f);
-        line(f);
-        flat(f, 1.0);
+        line(f, op_dim);
+        shaped(f, 1.0);
     });
     let bare = paint(&|f| {
         ground(f);
-        line(f);
+        line(f, op_dim);
     });
     let empty = paint(&ground);
-    let flat_alone = paint(&|f| {
+    let line_full = paint(&|f| {
         ground(f);
-        flat(f, op_dim);
+        line(f, 1.0);
+    });
+    let curve_alone = paint(&|f| {
+        ground(f);
+        shaped(f, 1.0);
+    });
+    let flat_full = paint(&|f| {
+        ground(f);
+        flat(f, 1.0);
     });
     let pixels = || {
         let (w, h) = (on.width, on.height);
         (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)))
     };
 
-    let (mut covered, mut worst_seen) = (0usize, (0.0f64, (0, 0)));
-    for p in pixels().filter(|&p| !same(&full, &bare, p)) {
+    // The curve's stroke is cut into one path above, one inside and one below the meter tracks'
+    // rows (`curves::stroke_masked`); the two pieces' round ends overlap on a seam row, where two
+    // strokes blend (not one at α × 0.38): those rows are left out.
+    let seams = draw::curves::EdgeFade::new(&layout).rows;
+    let off_seams = |(_, y): Px| {
+        let y = f64::from(y) + 0.5;
+        (y - seams.0).abs() > 3.0 && (y - seams.1).abs() > 3.0
+    };
+    println!("the stroke's seam rows {seams:?}");
+    let (mut covered, mut worst_seen, mut sum) = (0usize, (0.0f64, (0, 0)), 0.0f64);
+    for p in pixels().filter(|&p| !same(&full, &bare, p) && off_seams(p)) {
         let want = group(px(&full, p), px(&bare, p));
         let got = px(&on, p);
         let apart = worst(got, want);
         assert!(
-            apart <= 1.0,
-            "the summed curve at {p:?}: {got:?} bypassed, want 0.38 · {:?} + 0.62 · {:?}",
+            apart <= RENDER_TOLERANCE,
+            "the shaped summed curve at {p:?}: {got:?} bypassed, want 0.38 · {:?} + 0.62 · {:?}",
             px(&full, p),
             px(&bare, p)
         );
         covered += 1;
+        sum += (0..3).map(|c| got[c] - want[c]).sum::<f64>() / 3.0;
         if apart > worst_seen.0 {
             worst_seen = (apart, p);
         }
     }
-    println!("the flat curve covers {covered} pixels; worst {worst_seen:?}");
-    // 3 rows across the plot's width, less the edge mask's columns.
+    let mean = sum / covered.max(1) as f64;
+    println!("the shaped curve covers {covered} pixels; mean {mean:+.2}, worst {worst_seen:?}");
+    // The anti-aliased pixels of a sloped stroke round as `RENDER_TOLERANCE` says; the mean holds
+    // ± 1, which a factor off by 0.02 breaks.
+    assert!(
+        mean.abs() <= 1.0,
+        "the shaped summed curve: mean {mean:+.2}"
+    );
+    // 3 rows across the plot's width at the least.
     assert!(
         covered >= 3 * 1100,
-        "the flat curve covers {covered} pixels"
+        "the shaped curve covers {covered} pixels"
     );
     let off_the_curve = pixels().find(|&p| !same(&on, &bare, p) && same(&full, &bare, p));
-    assert_eq!(off_the_curve, None, "the bypassed `top` off the flat curve");
+    assert_eq!(
+        off_the_curve, None,
+        "the bypassed `top` off the shaped curve"
+    );
 
+    let (mut alone, mut sum) = (0usize, 0.0f64);
+    for p in pixels().filter(|&p| !same(&line_full, &empty, p) && same(&curve_alone, &empty, p)) {
+        let (got, want) = (px(&on, p), group(px(&line_full, p), px(&empty, p)));
+        assert!(
+            worst(got, want) <= RENDER_TOLERANCE,
+            "the 0 dB line alone at {p:?}: {got:?} bypassed, want {want:.1?}"
+        );
+        alone += 1;
+        sum += (0..3).map(|c| got[c] - want[c]).sum::<f64>() / 3.0;
+    }
+    // One solid 1 px line: its pixels share one 8-bit rounding (measured +1.31 on every one), so
+    // no mean averages it out; its α × 0.38 is held bit for bit by `off_the_curve` above (`top_at`
+    // off the curve is `zero_line_faded` at 0.38 exactly).
+    let mean = sum / alone.max(1) as f64;
+    println!("the 0 dB line draws alone at {alone} pixels, mean {mean:+.2}");
+    assert!(alone >= 50, "the 0 dB line draws alone at {alone} pixels");
+
+    // The flat line in the scene (the `stems` member): at full strength over every member.
+    flat_core("dark", &scene, Mode::Dark);
     // The 0 dB line where the scene shows the `top` member (the frame with only it against the
-    // frame without L5 – L9): the meter tracks and the `0` label's plate draw over both items.
+    // frame without L5 – L9): the meter tracks and the `0` label's plate draw over both.
     let (shown, hidden) = (shot(&scene, 1 << TOP), shot(&scene, 0));
     let mut lit = 0usize;
     for p in pixels().filter(|&p| !same(&bare, &empty, p) && !same(&shown, &hidden, p)) {
         assert!(
-            !same(&flat_alone, &empty, p),
-            "the 0 dB line alone at {p:?} under Bypass"
+            !same(&flat_full, &empty, p),
+            "the 0 dB line uncovered at {p:?} under Bypass"
         );
         lit += 1;
     }
-    println!("the 0 dB line lights {lit} pixels, each under the flat curve");
-    assert!(lit >= 2 * 1100, "the 0 dB line lights {lit} pixels");
+    println!("the 0 dB line lights {lit} pixels, each under the flat line");
+    assert!(lit >= 2 * 1000, "the 0 dB line lights {lit} pixels");
+}
+
+/// `scene` in colour mode `mode` with only the L5 – L9 members of `members` (as [`shot`]).
+fn shot_in(scene: &Scene, members: u8, mode: Mode) -> Rendered {
+    /// Puts [`MEMBERS`]' old value back, also on a panic.
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MEMBERS.set(self.0);
+        }
+    }
+    let _restore = Restore(MEMBERS.replace(members));
+    render_in(scene, Backend::TinySkia, mode).expect("render")
+}
+
+/// The light palette's bypassed `bypassed-set5`, the same two facts: (1) each member where one
+/// item of it draws — the shaped summed curve among them — at 0.38 · (Bypass off) + 0.62 · (the
+/// frame without L5 – L9), as [`single_members`] states it; (2) the flat line at full strength:
+/// on its three core rows (the 0 dB row and the rows above and below it, which a 3 px stroke
+/// centred there covers whole), off the dots and stems, the frame with every member equals the
+/// empty display's unbypassed frame (its summed curve, the 0 dB curve at k = 1).
+#[test]
+fn bypassed_set5_light() {
+    let mode = Mode::Light;
+    let scene = set5(true, &[]);
+    let (on, off) = (bypass(scene.clone(), true), bypass(scene.clone(), false));
+    let f = Frames {
+        on: shot_in(&on, 0b11_1111, mode),
+        off: shot_in(&off, 0b11_1111, mode),
+        bare: shot_in(&on, 0, mode),
+        bare_off: shot_in(&off, 0, mode),
+        alone: (0..6).map(|i| shot_in(&off, 1 << i, mode)).collect(),
+        stems_on: shot_in(&on, 1 << STEMS, mode),
+        layout: layout_of(&scene),
+        snapshot: scene.state.snapshot.clone(),
+    };
+    // At least 5 pixels each, as `bypass_group_opacity` (i) on the same scene (the stems alone
+    // at 8 there).
+    single_members("light", &f, &[FILLS, CURVES, TOP, STEMS], 5);
+    flat_core("light", &scene, mode);
+}
+
+/// The flat line at full strength in `scene` (Bypass on) in colour mode `mode`: on its three core
+/// rows (the 0 dB row and the rows above and below it, which a 3 px stroke centred there covers
+/// whole), off the dots and the stems, the frame with every member equals the empty display's
+/// unbypassed frame (its summed curve, the 0 dB curve at k = 1) — whatever the dimmed members
+/// beneath. At least 3 × 900 pixels.
+fn flat_core(what: &str, scene: &Scene, mode: Mode) {
+    let on = shot_in(&bypass(scene.clone(), true), 0b11_1111, mode);
+    let mut empty = bypass(scene.clone(), false);
+    for b in &mut empty.state.snapshot.bands {
+        b.used = false;
+    }
+    let empty = shot_in(&empty, 0b11_1111, mode);
+    let l = layout_of(scene);
+    let zero = l.y_of_db(0.0) + 0.5;
+    let used: Vec<_> = scene
+        .state
+        .snapshot
+        .bands
+        .iter()
+        .filter(|b| b.used)
+        .collect();
+    let clear = |(x, y): Px| {
+        used.iter().all(|b| {
+            let c = node_pos(&b.params, &l);
+            let (dx, dy) = (c.x - f64::from(x) - 0.5, c.y - f64::from(y) - 0.5);
+            dx.abs() > 3.0 && dx.hypot(dy) > 16.0
+        })
+    };
+    let p = l.plot();
+    let (x0, y0) = (p.x.max(0.0) as u32, p.y.max(0.0) as u32);
+    let (x1, y1) = ((p.x + p.width) as u32, (p.y + p.height) as u32);
+    let (x1, y1) = (x1.min(on.width), y1.min(on.height));
+    let mut compared = 0usize;
+    for q in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))) {
+        if (f64::from(q.1) + 0.5 - zero).abs() > 1.0 || !clear(q) {
+            continue;
+        }
+        assert!(
+            same(&on, &empty, q),
+            "{what} {q:?}: {:?} bypassed, the flat line {:?}",
+            px(&on, q),
+            px(&empty, q)
+        );
+        compared += 1;
+    }
+    println!("{what}: the flat line's core, {compared} pixels compared");
+    assert!(compared >= 3 * 900, "{what}: {compared} pixels compared");
+}
+
+/// One frame of `display` through iced on `cache` (the widget state, so both canvases' layers,
+/// kept across frames as the shell does), at the product window: a redraw pass, the draw, a
+/// screenshot. Returns the pixels and the cache for the next frame.
+fn frame(r: &mut Renderer, cache: Cache, display: super::Display, size: Size) -> (Vec<u8>, Cache) {
+    let root = super::element(super::Graph {
+        display,
+        spectra: None,
+        regions: &crate::regions::Regions::PRODUCT,
+    });
+    let mut ui = UserInterface::build(root, size, cache, r);
+    let redraw = [iced::Event::Window(iced::window::Event::RedrawRequested(
+        std::time::Instant::now(),
+    ))];
+    let none = mouse::Cursor::Unavailable;
+    let _ = ui.update(&redraw, none, r, &mut clipboard::Null, &mut Vec::new());
+    let style = renderer::Style {
+        text_color: Color::WHITE,
+    };
+    ui.draw(r, &Theme::Dark, &style, none);
+    let shot = r.screenshot(
+        Size::new(size.width as u32, size.height as u32),
+        1.0,
+        Color::BLACK,
+    );
+    (shot, ui.into_cache())
+}
+
+/// The flat line's cache: `bypassed-set5`'s display drawn one frame after another on one widget
+/// state — Bypass off, on, on with B1 soloed (the flat line's solo factor), on soloed at the
+/// 30 dB range (its row), on, off. Each frame equals a fresh render of its display; the soloed
+/// and the 30 dB frames differ from the frame before them, and Bypass on then off gives the
+/// first frame again, bit for bit.
+#[test]
+fn the_flat_line_follows_the_flag_solo_and_range() {
+    let base = bypassed_set5();
+    let display = |solo: bool, range: Option<super::DisplayRange>, on: bool| {
+        let mut s = base.clone();
+        s.state.snapshot.bands[0].solo = solo;
+        if let Some(range) = range {
+            s.state.snapshot.display_range = range;
+        }
+        s.state.snapshot.output.bypass = on;
+        super::display_of(s.app().state())
+    };
+    let db30 = Some(super::DisplayRange::Db30);
+    let displays = [
+        display(false, None, false),
+        display(false, None, true),
+        display(true, None, true),
+        display(true, db30, true),
+        display(false, None, true),
+        display(false, None, false),
+    ];
+    crate::theme::load_fonts();
+    let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(
+        crate::theme::FONT,
+        iced::Pixels(16.0),
+        Some("tiny-skia"),
+    ))
+    .expect("headless renderer");
+    let size = base.size;
+    let mut cache = Cache::default();
+    let mut frames = Vec::new();
+    for (i, d) in displays.into_iter().enumerate() {
+        let (shot, next) = frame(&mut r, cache, d, size);
+        cache = next;
+        let (fresh, _) = frame(&mut r, Cache::default(), d, size);
+        assert!(shot == fresh, "frame {i}: equals a fresh render");
+        frames.push(shot);
+    }
+    assert!(frames[1] != frames[0], "the flag dims");
+    assert!(frames[2] != frames[1], "the solo is drawn");
+    assert!(frames[3] != frames[2], "the range is drawn");
+    assert!(frames[4] == frames[1], "back to the plain bypassed frame");
+    assert!(frames[5] == frames[0], "off: the first frame, bit for bit");
 }

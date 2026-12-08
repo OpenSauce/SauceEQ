@@ -29,7 +29,8 @@
 //! While the plug-in is bypassed the members of L5 – L9 — [`fills`], [`band_curves`],
 //! the preview's fill and curve, [`top_at`], [`stems`] — each take the global bypass's factor on
 //! their α (per item), and the spectrum its own
-//! ([`analyzer::draw`]).
+//! ([`analyzer::draw`]); the summed curve keeps its shape there, and its flat form on 0 dB
+//! ([`curves::draw_bypass_flat`]) is drawn over them at full strength, under the solo picture.
 
 pub mod allpass;
 pub mod analyzer;
@@ -406,24 +407,20 @@ pub fn band_curves(
 /// L7 and L8 of the layer order: the 0 dB line ([`grid::zero_line_at`], on whole device pixels at UI
 /// scale `scale`) over the fills and band curves, then the composite over it, clipped
 /// to the plot ([`curves::draw_composite`]); each one's α × `bypass` (the global bypass's factor,
-/// as in [`fills`]). While the plug-in is `bypassed` (the display's flag, the one the factor is
-/// made from) the composite lies flat on the 0 dB row ([`curves::draw_composite_flat`]), in
-/// the same look.
+/// as in [`fills`]). While the plug-in is bypassed the composite keeps its shape at that factor;
+/// its flat form at full strength is drawn over L5 – L9 by
+/// [`curves::draw_bypass_flat`], not here.
 pub fn top_at(
     frame: &mut Frame,
     layout: &Layout,
     (curves, bands): (&curves::Curves, &Bands),
     scale: f32,
-    (bypass, bypassed): (f32, bool),
+    bypass: f32,
 ) {
     grid::zero_line_faded(frame, layout, scale, bypass);
     let dim = solo_dim(bands);
     frame.with_clip(layout.plot(), |f| {
-        if bypassed {
-            curves::draw_composite_flat(f, layout, curves, dim, bypass);
-        } else {
-            curves::draw_composite(f, layout, curves, dim, bypass);
-        }
+        curves::draw_composite(f, layout, curves, dim, bypass);
     });
 }
 

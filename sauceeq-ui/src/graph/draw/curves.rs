@@ -570,7 +570,7 @@ pub fn composite_look(dim: Dim) -> CurveLook {
 }
 
 /// The composite curve, above the band curves, in its [`composite_look`], its α × `k` (the global
-/// bypass's factor, as [`draw_bands_faded`]'s).
+/// bypass's factor, as [`draw_bands_faded`]'s): bypassed, it keeps its shape at that factor.
 pub fn draw_composite(frame: &mut Frame, layout: &Layout, curves: &Curves, dim: Dim, k: f32) {
     let points = curves
         .xs
@@ -580,13 +580,22 @@ pub fn draw_composite(frame: &mut Frame, layout: &Layout, curves: &Curves, dim: 
     stroke_composite(frame, layout, canvas(layout, points), dim, k);
 }
 
-/// The composite while the plug-in is bypassed: flat on the 0 dB row at
-/// every sample of `curves` — nothing is applied — in [`draw_composite`]'s look and mask, its
-/// α × `k` (the global bypass's factor). The summed curve lies at
-/// 0 dB while bypassed, whatever the bands; the bands' own curves keep their shapes.
+/// The composite's flat form: on the 0 dB row at every sample of `curves` — what is heard while
+/// the plug-in is bypassed, nothing applied — in [`draw_composite`]'s look and mask, its α × `k`.
 pub fn draw_composite_flat(frame: &mut Frame, layout: &Layout, curves: &Curves, dim: Dim, k: f32) {
     let points = curves.xs.iter().map(|&x| (x, 0.0));
     stroke_composite(frame, layout, canvas(layout, points), dim, k);
+}
+
+/// The flat line while the plug-in is bypassed: [`draw_composite_flat`] at full
+/// strength (k = 1, the composite's normal look with `bands`' solo factor), clipped to the plot —
+/// drawn over L5 – L9 (after the stems, which hold the shaped summed curve's dimmed members
+/// beneath it) and under the solo picture.
+pub fn draw_bypass_flat(frame: &mut Frame, layout: &Layout, curves: &Curves, bands: &Bands) {
+    let dim = Dim::of(super::solo::Solo::of(bands).as_ref());
+    frame.with_clip(layout.plot(), |f| {
+        draw_composite_flat(f, layout, curves, dim, 1.0);
+    });
 }
 
 /// `line` (canvas points) in the composite's look ([`composite_look`] of `dim`), α × `k`, through

@@ -247,7 +247,8 @@ pub struct BackdropLayers {
 /// to top, and what they last drew. A cache also redraws by itself when the bounds change size.
 /// The hovered band's fill lies among the band fills in band order (L5b), under
 /// the curves. While the plug-in is bypassed each member of L5 – L9 is drawn
-/// at its own α × [`theme::DIM`] (per item; [`bypass_factor`]). The dots, the ghost and the dots' numbers
+/// at its own α × [`theme::DIM`] (per item; [`bypass_factor`]), the summed curve with its shape,
+/// and the summed curve's flat form on 0 dB over them at full strength (in [`Self::stems`]). The dots, the ghost and the dots' numbers
 /// are the marks canvas's ([`plot_layers::Marks`]); the range button and the meter the edges canvas's
 /// under it ([`plot_layers::Edges`]), the hover readout the readouts canvas's ([`plot_layers::Readouts`]).
 #[derive(Debug, Default)]
@@ -268,10 +269,12 @@ pub struct Layers {
     /// The 0 dB line and the composite ([`draw::top_at`], L7, L8): cleared under
     /// [`Cleared::bands`] and on a change of UI scale ([`Self::sync_scale`]).
     top: canvas::Cache,
-    /// The stems and, while a band is soloed, the solo picture ([`draw::stems`],
-    /// [`draw::solo_picture`]; L9, L10a, L10b): cleared under [`Cleared::overlay`]. While bypassed
-    /// the stems take the global bypass's factor (L9 is in the bypass group's L5 – L9), the solo picture
-    /// does not (L10 is outside them).
+    /// The stems, while bypassed the flat line, and while a band is soloed the solo picture
+    /// ([`draw::stems`], [`draw::curves::draw_bypass_flat`], [`draw::solo_picture`]; L9, the flat
+    /// line, L10a, L10b): cleared under [`Cleared::overlay`] (the bands, range and view, so the
+    /// solo factor too) and on a flip of the flag ([`Self::sync_dimmed`]). While bypassed the
+    /// stems take the global bypass's factor (L9 is in the bypass group's L5 – L9); the flat line
+    /// (full strength, over the group) and the solo picture (L10 is outside them) do not.
     stems: canvas::Cache,
     /// The bypass flag the six L5 – L9 caches (`fills`, `preview_fill`, `curves`,
     /// `preview_curve`, `top`, `stems`) were last drawn with ([`Self::sync_dimmed`]): reported by
@@ -996,10 +999,15 @@ impl canvas::Program<Message> for Graph<'_> {
                 draw::preview::draw_curve_faded(f, &layout, (look, k), bands);
             }),
             layers.top.draw(renderer, size, |f| {
-                draw::top_at(f, &layout, (curves(), bands), scale, (k, display.bypassed));
+                draw::top_at(f, &layout, (curves(), bands), scale, k);
             }),
             layers.stems.draw(renderer, size, |f| {
                 draw::stems(f, &layout, bands, k);
+                // Bypassed, the flat line over L5 – L9 at full strength. It depends on
+                // the layout, the flag and the solo factor: this cache clears on each.
+                if display.bypassed {
+                    draw::curves::draw_bypass_flat(f, &layout, curves(), bands);
+                }
                 draw::solo_picture(f, &layout, bands);
             }),
         ];
