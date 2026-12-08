@@ -1803,6 +1803,12 @@ fn ghost_mark_below_while_the_left_box_holds_and_fades() {
         }
         let key = super::mark_key(&left, &l, shown.map(|(band, _)| band));
         assert_eq!(key, Some(ghost_mark_at(g, below, shape)), "{ms} ms");
+        // Through the display the app builds: its shown box is the one the marks canvas reads.
+        let drawn = Display {
+            shown_box: shown.map(|(band, _)| band),
+            ..left
+        };
+        assert_eq!(ghost_key(&drawn), key, "{ms} ms: through the display");
     }
 }
 

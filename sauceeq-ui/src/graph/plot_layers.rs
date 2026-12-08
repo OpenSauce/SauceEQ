@@ -343,12 +343,13 @@ pub(crate) fn box_above(display: &Display, layout: &Layout) -> bool {
     placed.is_some_and(|p| p.side == crate::param_display::placement::Side::Above)
 }
 
-/// The band whose hover box the marks canvas takes as drawn now: the hovered band (the box shows
-/// at once with the hover, `param_display::state::Visibility::shown`). The box a leave holds and
-/// fades (up to 1.265 s after it) is the app's (`SauceApp::param_display`) and does not reach the
-/// graph's [`Display`]: until it does, the held box is not read here.
+/// The band whose hover box the marks canvas takes as drawn now: the app's box at any strength,
+/// its hold and fade-out after a leave included ([`Display::shown_box`]); without one, the hovered
+/// band (the box shows at once with the hover, `param_display::state::Visibility::shown`).
 pub(crate) fn drawn_box(display: &Display) -> Option<sauceeq_dsp::band::BandId> {
-    display.hover.and_then(|h| h.band)
+    display
+        .shown_box
+        .or_else(|| display.hover.and_then(|h| h.band))
 }
 
 /// The creation-shape mark `display` draws on `layout`, and the `ghost` cache's key beside

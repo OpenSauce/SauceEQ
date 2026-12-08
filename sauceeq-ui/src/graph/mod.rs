@@ -80,6 +80,10 @@ pub struct Display {
     /// through [`view_held`]); the default — the hover fill at once, the summed fill full — in
     /// [`display_of`]. A change redraws the fills ([`Cleared::hover_fill`]).
     pub fills: fades::Fills,
+    /// The band whose hover box the app draws now at any strength, its hold and fade-out
+    /// included (`SauceApp::param_display`, through [`view_held`]); `None` from [`display_of`],
+    /// where the marks canvas takes the hovered band ([`plot_layers::drawn_box`]).
+    pub shown_box: Option<sauceeq_dsp::band::BandId>,
     /// The output meter's rows, flags and readout; the default is the idle
     /// meter ("-INF", empty tracks).
     pub meter: crate::meter::MeterDraw,
@@ -130,6 +134,7 @@ impl Default for Display {
             held: 0,
             fades: draw::nodes::Fades::default(),
             fills: fades::Fills::default(),
+            shown_box: None,
             meter: crate::meter::MeterDraw::default(),
             range_open: false,
             drawn_out: None,
@@ -239,7 +244,7 @@ pub struct BackdropLayers {
     ranges: Cell<Option<(DisplayRange, AnalyzerRange, FreqView)>>,
     /// The palette the layers were last filled in ([`mode_changed`]).
     drawn_in: DrawnIn,
-    /// The UI scale [`Self::grid`] and [`Self::near`] are snapped for ([`Scaled`]).
+    /// The UI scale [`Self::grid`], [`Self::near`] and the spectrum are drawn for ([`Scaled`]).
     scale: Scaled,
 }
 
@@ -1243,8 +1248,8 @@ impl Plot<'_> {
     }
 
     /// Hands the app's UI scale to the layers snapped for it:
-    /// B): the backdrop's (the grid, the near tint) and the band canvas's (the 0 dB line) —
-    /// children 0 and 1 of the `Stack`'s tree, as [`Plot::copy_pointer`] reads them.
+    /// B): the backdrop's (the grid, the near tint, the spectrum) and the band canvas's (the 0 dB
+    /// line) — children 0 and 1 of the `Stack`'s tree, as [`Plot::copy_pointer`] reads them.
     fn copy_scale(&self, tree: &Tree) {
         let [backdrop, bands, ..] = tree.children.as_slice() else {
             return;
@@ -1410,6 +1415,7 @@ pub fn display_of(state: &EqState) -> Display {
         // The app's fade clock, not the state's: [`view_held`] sets them; every form at once.
         fades: draw::nodes::Fades::default(),
         fills: fades::Fills::default(),
+        shown_box: None,
         // The app's meter, not the state's: [`view`] sets it.
         meter: crate::meter::MeterDraw::default(),
         // The app's drop-down, not the state's: [`view_held`] sets it.
@@ -1447,7 +1453,7 @@ pub fn view<'a>(
             [None; sauceeq_dsp::band::MAX_BANDS],
             None,
         ),
-        (draw::nodes::Fades::default(), fades::Fills::default()),
+        (draw::nodes::Fades::default(), fades::Fills::default(), None),
     )
 }
 
@@ -1481,7 +1487,11 @@ pub fn view_held<'a>(
         [Option<crate::backend::DynamicsLive>; sauceeq_dsp::band::MAX_BANDS],
         Option<interaction::dynamics::Pointer>,
     ),
-    (fades, fills): (draw::nodes::Fades, fades::Fills),
+    (fades, fills, shown_box): (
+        draw::nodes::Fades,
+        fades::Fills,
+        Option<sauceeq_dsp::band::BandId>,
+    ),
 ) -> Element<'a, Message> {
     let base = display_of(state);
     let display = Display {
@@ -1495,6 +1505,7 @@ pub fn view_held<'a>(
         dyn_pointer,
         fades,
         fills,
+        shown_box,
         ..base
     };
     let graph = Graph {

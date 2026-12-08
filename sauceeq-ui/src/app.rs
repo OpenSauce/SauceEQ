@@ -3661,7 +3661,11 @@ impl SauceApp {
                     self.interaction.dyn_pointer(),
                 );
                 let hover_now = graph::fades::hover_now(&self.state);
-                let faded = (self.fades.fades(), self.fades.fills(hover_now));
+                let shown_box = self
+                    .param_display()
+                    .filter(|m| m.alpha > 0.0)
+                    .map(|m| m.band);
+                let faded = (self.fades.fades(), self.fades.fills(hover_now), shown_box);
                 graph::view_held(&self.state, regions, self.spectra(), meter, shown, faded)
             }
         };
