@@ -2452,7 +2452,7 @@ mod drawn {
     /// after the release still draws the mark (it holds until 74 ms after the first frame);
     /// once the fades have run out the box equals a fresh app's with nothing selected (0 differ).
     #[test]
-    fn deselected_at_once_without_a_fade_value() {
+    fn deselect_holds_the_mark_then_reaches_the_rest_form() {
         let s = scene(&[bell_slot(1500.0, 6.0, true)], &[0]);
         let unselected = scene(&[bell_slot(1500.0, 6.0, true)], &[]);
         for mode in MODES {

@@ -24,6 +24,8 @@ fn obs(selected: u32, hover: Option<usize>, input: Input) -> Observed {
         used: USED,
         hover,
         range_open: false,
+        covered: false,
+        zone: Zone::On,
         input,
     }
 }
@@ -351,10 +353,14 @@ fn a_hover_the_clock_has_not_observed_is_drawn_at_once() {
     assert_eq!(hover(&c, None), None, "a hover dropped without an update");
 }
 
-/// Band 1 selected, the pointer leaves the display.
+const AWAY: Input = Input::Zone(Zone::Away);
+
+/// Band 1 selected, the pointer goes away (out of the window, or onto the top bar), then the
+/// display's leave.
 fn away() -> Clock {
     let mut c = Clock::default();
     c.observe(obs(1, None, Input::Pointer));
+    c.observe(obs(1, None, AWAY));
     c.observe(obs(1, None, Input::Leave));
     c
 }
@@ -373,8 +379,12 @@ fn idle_form_after_the_pointer_left() {
     c.tick(at(t0, 3550));
     assert_eq!(c.fades().idle, 1.0, "3550 ms: the idle form");
     assert!(!c.animating(), "the idle form: at rest");
-    c.observe(obs(1, None, Input::Pointer));
-    assert_eq!(c.fades().idle, 0.0, "one move: the selected form at once");
+    c.observe(obs(1, None, Input::Zone(Zone::On)));
+    assert_eq!(
+        c.fades().idle,
+        0.0,
+        "back on the display: the selected form at once"
+    );
     assert!(!c.animating());
 }
 
@@ -383,22 +393,29 @@ fn idle_only_after_a_leave_with_no_button_held() {
     let t0 = Instant::now();
     let mut c = Clock::default();
     c.observe(obs(1, None, Input::Pointer));
+    c.observe(obs(1, None, Input::LeftPress));
+    c.observe(obs(1, None, AWAY));
     c.observe(obs(1, None, Input::LeaveHeld));
+    c.observe(obs(1, None, Input::Pointer));
     c.tick(t0);
     c.tick(at(t0, 3550));
-    assert_eq!(c.fades().idle, 0.0, "LeaveHeld: a drag goes on");
+    assert_eq!(
+        c.fades().idle,
+        0.0,
+        "away with a press held: a drag goes on"
+    );
     assert!(!c.animating());
-    // A pointer event during the wait ends it.
+    // Back on the display during the wait ends it.
     let mut c = away();
     c.tick(t0);
     c.tick(at(t0, 2000));
-    c.observe(obs(1, None, Input::Pointer));
+    c.observe(obs(1, None, Input::Zone(Zone::On)));
     c.tick(at(t0, 2800));
     assert_eq!(c.fades().idle, 0.0, "back inside during the wait");
     assert!(!c.animating());
     // Nothing selected: nothing to settle, no frames.
     let mut c = Clock::default();
-    c.observe(obs(0, None, Input::Leave));
+    c.observe(obs(0, None, AWAY));
     assert!(!c.animating(), "nothing selected");
 }
 
@@ -424,7 +441,7 @@ fn at_rest_nothing_ticks() {
 fn settle_ends_every_fill_fade_and_the_idle_wait() {
     let t0 = Instant::now();
     let mut c = deselected();
-    c.observe(obs(0, Some(1), Input::Leave));
+    c.observe(obs(0, Some(1), AWAY));
     c.tick(t0);
     c.settle();
     assert_eq!(c.fades(), Fades::default());
@@ -472,16 +489,232 @@ fn input_of_the_display_events() {
         ),
         (release(Button::Right), &deselect, Input::Pointer),
         (press(Button::Left), &Mode::Idle, Input::LeftPress),
-        (press(Button::Right), &Mode::Idle, Input::Pointer),
+        (press(Button::Right), &Mode::Idle, Input::RightPress),
         (InputEvent::Leave, &Mode::Idle, Input::Leave),
         (InputEvent::LeaveHeld, &Mode::Idle, Input::LeaveHeld),
         (
             InputEvent::Move { pos, mods, t_ms: 0 },
             &Mode::Idle,
-            Input::Pointer,
+            Input::Move,
         ),
     ];
     for (event, mode, want) in cases {
         assert_eq!(Input::of(event, mode), want, "{event:?} after {mode:?}");
+    }
+}
+
+/// The idle form's "away" is the pointer outside the window or over the top bar only: the
+/// display's leave (onto the band controls, the hover box, a menu, a drawer, the bottom strip)
+/// starts no wait, and nor does the pointer back on the display.
+#[test]
+fn a_display_leave_alone_starts_no_idle_wait() {
+    let t0 = Instant::now();
+    let mut c = Clock::default();
+    c.observe(obs(1, None, Input::Pointer));
+    c.observe(obs(1, None, Input::Leave));
+    assert!(!c.animating(), "the leave alone: no wait");
+    c.tick(t0);
+    c.tick(at(t0, 3550));
+    assert_eq!(
+        c.fades().idle,
+        0.0,
+        "3550 ms after the leave: still the selected form"
+    );
+    c.observe(obs(1, None, Input::Zone(Zone::On)));
+    c.tick(at(t0, 7100));
+    assert_eq!(c.fades().idle, 0.0, "on the display");
+}
+
+/// A dot drag released away (the pointer left the window with the button held): the wait
+/// starts from the release — idle 0 at 2049 ms, 0.5 at 2800 ms after its first frame.
+#[test]
+fn a_drag_released_away_starts_the_wait_at_the_release() {
+    let t0 = Instant::now();
+    let mut c = Clock::default();
+    c.observe(obs(1, None, Input::Pointer));
+    c.observe(obs(1, None, Input::LeftPress));
+    c.observe(obs(1, None, Input::LeaveHeld));
+    c.observe(obs(1, None, AWAY));
+    c.observe(obs(1, None, Input::Pointer));
+    assert!(!c.animating(), "held: no wait");
+    c.observe(obs(1, None, Input::LeftRelease { deselect: false }));
+    assert!(c.animating(), "the release away starts the wait");
+    for (ms, want) in [(0, 0.0), (2049, 0.0), (2800, 0.5)] {
+        c.tick(at(t0, ms));
+        let idle = c.fades().idle;
+        assert!(near(idle, want), "{ms} ms: idle {idle} want {want}");
+    }
+}
+
+/// A band created under the pointer selected (a curve drag, a double-click; the update that
+/// made it names it hovered): its fill full at once, no wait and no rise.
+#[test]
+fn a_band_created_under_the_pointer_shows_its_fill_at_once() {
+    let mut c = Clock::default();
+    let o = |selected: u32, used: u32, hover: Option<usize>, input: Input| Observed {
+        selected,
+        used,
+        hover,
+        range_open: false,
+        covered: false,
+        zone: Zone::On,
+        input,
+    };
+    c.observe(o(0, 0b1, None, Input::Pointer));
+    c.observe(o(0b10, 0b11, Some(1), Input::Move));
+    assert_eq!(
+        hover(&c, Some(1)),
+        Some((1, 1.0)),
+        "full in the creating update"
+    );
+    assert!(!c.animating(), "no arrival runs");
+    // An existing band reached later arrives as ever.
+    c.observe(o(0, 0b11, Some(0), Input::Move));
+    assert_eq!(hover(&c, Some(0)), None, "an existing band: 0 until 50 ms");
+}
+
+/// A band a single click created, unselected, under the pointer: no hover fill and the summed
+/// fill full while the pointer stays (a key, a frame); the first move on it starts the arrival:
+/// 0 until 50 ms after its first frame, 0.5 at 250 ms, full at 450 ms. Left without a move: no
+/// fill and nothing to fade.
+#[test]
+fn a_band_a_single_click_created_waits_for_the_first_move() {
+    let t0 = Instant::now();
+    let o = |used: u32, hover: Option<usize>, input: Input| Observed {
+        selected: 0,
+        used,
+        hover,
+        range_open: false,
+        covered: false,
+        zone: Zone::On,
+        input,
+    };
+    let mut c = Clock::default();
+    c.observe(o(0b1, None, Input::Move));
+    c.observe(o(0b11, Some(1), Input::LeftRelease { deselect: false }));
+    c.observe(o(0b11, Some(1), Input::Other));
+    c.tick(t0);
+    c.tick(at(t0, 1000));
+    assert_eq!(hover(&c, Some(1)), None, "no hover fill while still");
+    assert_eq!(c.fills(Some(1)).sum, 1.0, "the summed fill stays");
+    assert!(!c.animating(), "nothing ticks while still");
+    c.observe(o(0b11, Some(1), Input::Move));
+    assert!(c.animating(), "the first move starts the arrival");
+    let t1 = at(t0, 2000);
+    for (ms, want) in [(0, 0.0), (50, 0.0), (250, 0.5), (450, 1.0)] {
+        c.tick(t1 + Duration::from_millis(ms));
+        let got = hover(&c, Some(1)).map_or(0.0, |(_, a)| a);
+        assert!(near(got, want), "{ms} ms: {got} want {want}");
+    }
+    let mut c = Clock::default();
+    c.observe(o(0b1, None, Input::Move));
+    c.observe(o(0b11, Some(1), Input::LeftRelease { deselect: false }));
+    c.observe(o(0b11, None, Input::Move));
+    assert_eq!(hover(&c, None), None, "moved off it: nothing");
+    assert!(!c.animating(), "nothing to fade");
+}
+
+/// A double-click with nothing selected: its first click creates the band unselected (no fill),
+/// its second press selects it: the fill shows at once, full — with the band named hovered, and
+/// with the press naming no hover (held then as after any hover: full until 2109 ms).
+#[test]
+fn a_double_click_creation_shows_the_fill_at_its_second_press() {
+    let t0 = Instant::now();
+    for on_press in [Some(1), None] {
+        let o = |selected: u32, hover: Option<usize>, input: Input| Observed {
+            selected,
+            used: 0b11,
+            hover,
+            range_open: false,
+            covered: false,
+            zone: Zone::On,
+            input,
+        };
+        let mut c = Clock::default();
+        c.observe(Observed {
+            used: 0b1,
+            ..o(0, None, Input::Move)
+        });
+        c.observe(o(0, Some(1), Input::LeftRelease { deselect: false }));
+        assert_eq!(hover(&c, Some(1)), None, "the first click: none yet");
+        c.observe(o(0b10, on_press, Input::LeftPress));
+        let want = Some((1, 1.0));
+        assert_eq!(
+            hover(&c, on_press),
+            want,
+            "{on_press:?}: the second press: full"
+        );
+        c.tick(t0);
+        c.tick(at(t0, 2109));
+        assert_eq!(hover(&c, on_press), want, "{on_press:?}: still full");
+    }
+}
+
+/// An open menu or list counts as on the display: away under it starts no wait, however long;
+/// at its close the zone is the one the window's root saw then ([`Observed::zone`]): on the
+/// display — no wait; away — the wait starts from the close (0.5 at 2800 ms after it).
+#[test]
+fn an_open_menu_counts_as_on_the_display() {
+    let t0 = Instant::now();
+    for zone in [Zone::On, Zone::Away] {
+        let covered = |input: Input| Observed {
+            covered: true,
+            ..obs(1, None, input)
+        };
+        let mut c = Clock::default();
+        c.observe(covered(Input::RightPress));
+        c.observe(covered(AWAY));
+        c.observe(covered(Input::Leave));
+        c.tick(t0);
+        c.tick(at(t0, 4000));
+        assert_eq!(c.fades().idle, 0.0, "a menu open: no wait");
+        assert!(!c.animating(), "nothing ticks under the menu");
+        c.observe(Observed {
+            zone,
+            ..obs(1, None, Input::Other)
+        });
+        assert_eq!(c.animating(), zone == Zone::Away, "closed {zone:?}");
+        let t1 = at(t0, 5000);
+        let want = if zone == Zone::Away { 0.5 } else { 0.0 };
+        for (ms, want) in [(0, 0.0), (2049, 0.0), (2800, want)] {
+            c.tick(t1 + Duration::from_millis(ms));
+            let idle = c.fades().idle;
+            assert!(
+                near(idle, want),
+                "{zone:?} {ms} ms: idle {idle} want {want}"
+            );
+        }
+    }
+}
+
+/// A selection that comes with no pointer event (Ctrl+A, Redo) takes the zone the window's root
+/// last saw ([`Observed::zone`]), whatever the clock was told before: on the display — no wait;
+/// away — the wait starts from the selection, whatever frames ran before.
+#[test]
+fn a_selection_by_key_takes_the_zone_last_seen() {
+    let t0 = Instant::now();
+    let seen = |selected: u32, zone: Zone| Observed {
+        zone,
+        ..obs(selected, None, Input::Other)
+    };
+    let mut c = Clock::default();
+    c.observe(obs(0, None, AWAY));
+    c.observe(seen(1, Zone::On));
+    c.tick(t0);
+    c.tick(at(t0, 4000));
+    assert_eq!(c.fades().idle, 0.0, "on the display: no wait");
+    assert!(!c.animating());
+    let mut c = Clock::default();
+    c.observe(obs(0, None, AWAY));
+    c.tick(t0);
+    c.tick(at(t0, 5000));
+    c.observe(seen(1, Zone::Away));
+    assert_eq!(c.fades().idle, 0.0, "the selected form first");
+    assert!(c.animating(), "away: the wait ticks");
+    let t1 = at(t0, 6000);
+    for (ms, want) in [(0, 0.0), (2049, 0.0), (2800, 0.5)] {
+        c.tick(t1 + Duration::from_millis(ms));
+        let idle = c.fades().idle;
+        assert!(near(idle, want), "{ms} ms: idle {idle} want {want}");
     }
 }

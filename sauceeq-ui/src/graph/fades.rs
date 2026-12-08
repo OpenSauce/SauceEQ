@@ -18,9 +18,21 @@
 //!   at once. A deleted band's fill, and any with the range list open, goes at once. While a
 //!   hover fill shows (above 0) the summed fill is not drawn; when it has cleared the summed fill
 //!   is drawn at once at the strength it has then.
-//! - **The idle form** (pointer away): after the pointer left the display with no button held
-//!   ([`Input::Leave`]) the selected dots wait [`IDLE_DELAY_MS`], then go idle over
-//!   [`IDLE_FADE_MS`]; any pointer event in the window takes them back at once.
+//! - **The idle form** (pointer away): once the pointer is **away** — outside the window or
+//!   over the top bar ([`Zone::Away`], published by the window's root [`watch::Watch`], which
+//!   sees every pointer event first; a left press made off the top bar — the plot, a knob, a
+//!   well, a drawer control — holds "on" until its release) — with no left press of the display held, the selected dots wait
+//!   [`IDLE_DELAY_MS`], then go idle over [`IDLE_FADE_MS`]. Everything else in the window (the
+//!   plot, the band controls, the hover box, a menu, a drawer, the bottom strip) counts as on the
+//!   display and starts no wait. A dot drag released away starts the wait from the release. The
+//!   pointer back ([`Zone::On`], or a left press of the display) takes them back at once.
+//!   An open menu or list sits over the display and counts as on it ([`Observed::covered`]);
+//!   when it closes the zone is the pointer's then. A selection that appears with the pointer
+//!   away (a key, Redo) starts the wait from then.
+//! - **A band created under the pointer**, selected (a curve drag, a double-click): its hover
+//!   fill shows at once at full strength — no wait, no rise. Unselected (a single click): no
+//!   hover fill and the summed fill stays until the pointer's first move on it, which starts the
+//!   hover fill's arrival.
 //!
 //! Every fade is linear (the design's rule until measured otherwise). [`Clock::animating`] holds from a trigger until its last
 //! fade ends, through the waits before a fade; at rest, in the idle form and with the summed fill
@@ -32,6 +44,8 @@ use super::draw::hover_fill_of;
 use super::draw::nodes::Fades;
 use super::interaction::{BackgroundClick, Button, InputEvent, Mode};
 use crate::model::EqState;
+
+pub mod watch;
 
 /// The mark and the selected fill stay full this long after the first frame after a deselecting
 /// release, ms. Ours: the middle of the measured ≈ 65 – 83 ms ("mark and band fill start
@@ -82,7 +96,7 @@ const fn ms(v: u64) -> Duration {
 }
 
 /// 0 until `delay`, then linear up to 1 over `fade`, 1 after (`t` from the first frame).
-fn rise(t: Duration, delay: Duration, fade: Duration) -> f32 {
+pub(crate) fn rise(t: Duration, delay: Duration, fade: Duration) -> f32 {
     let into = t.saturating_sub(delay);
     (into.as_secs_f32() / fade.as_secs_f32()).min(1.0)
 }
@@ -93,9 +107,13 @@ pub enum Input {
     /// No pointer event (a key, a host change, a frame, a menu row …).
     #[default]
     Other,
-    /// A pointer event in the window that is none of the below: a move, a wheel notch, a right
-    /// or middle press or release, the pointer on a hover box.
+    /// A pointer event in the window that is none of the below: a wheel notch, a middle press,
+    /// a right or middle release, the pointer on a hover box.
     Pointer,
+    /// A pointer move on the display ([`InputEvent::Move`]).
+    Move,
+    /// A right press on the display ([`InputEvent::Press`]).
+    RightPress,
     /// A left press on the display.
     LeftPress,
     /// A left release on the display; `deselect` when it ended a background press that deselects
@@ -109,6 +127,20 @@ pub enum Input {
     Leave,
     /// The pointer left the window with the left button held ([`InputEvent::LeaveHeld`]).
     LeaveHeld,
+    /// The pointer moved into another zone of the window ([`Zone`]), as the window's root saw it
+    /// ([`watch::Watch`]).
+    Zone(Zone),
+}
+
+/// Where the pointer is, as far as the idle form goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Zone {
+    /// In the window, not over the top bar: on the display (the plot, the band controls, the
+    /// hover box, a menu, a drawer, the bottom strip).
+    #[default]
+    On,
+    /// Away: outside the window, or over the top bar.
+    Away,
 }
 
 impl Input {
@@ -132,18 +164,17 @@ impl Input {
                     }
                 ),
             },
+            InputEvent::Press {
+                button: Button::Right,
+                ..
+            } => Input::RightPress,
             InputEvent::Leave => Input::Leave,
             InputEvent::LeaveHeld => Input::LeaveHeld,
-            InputEvent::Move { .. }
-            | InputEvent::Press { .. }
-            | InputEvent::Release { .. }
-            | InputEvent::Scroll { .. } => Input::Pointer,
+            InputEvent::Move { .. } => Input::Move,
+            InputEvent::Press { .. } | InputEvent::Release { .. } | InputEvent::Scroll { .. } => {
+                Input::Pointer
+            }
         }
-    }
-
-    /// Whether the pointer is in the window by this input (every pointer event but a leave).
-    fn inside(self) -> bool {
-        !matches!(self, Input::Other | Input::Leave)
     }
 }
 
@@ -158,6 +189,12 @@ pub struct Observed {
     pub hover: Option<usize>,
     /// Whether the range list is open (no hover fill while it is).
     pub range_open: bool,
+    /// Whether a menu or a list is open: it sits over the display, so the pointer counts as on
+    /// the display while it is (no idle wait starts).
+    pub covered: bool,
+    /// The pointer's zone as the window's root last saw it ([`watch::ZoneCell`]): a selection
+    /// that appears takes it (a key, Redo: no pointer event says where the pointer is).
+    pub zone: Zone,
     /// What the update was.
     pub input: Input,
 }
@@ -175,6 +212,8 @@ impl Observed {
             used,
             hover: hover_fill_of(selected, eq.hover),
             range_open,
+            covered: false,
+            zone: Zone::On,
             input,
         }
     }
@@ -195,7 +234,7 @@ pub fn hover_now(eq: &EqState) -> Option<usize> {
 /// Where a timed fade is: waiting for its first frame, or running since `start` (that frame),
 /// `t` after it as of the last frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Timed {
+pub(crate) enum Timed {
     /// The trigger came; the time starts at the next frame.
     Pending,
     /// Running since `start`, at `t` as of the last frame.
@@ -204,7 +243,7 @@ enum Timed {
 
 impl Timed {
     /// The time since the first frame, as of the last one (0 until it).
-    fn t(self) -> Duration {
+    pub(crate) fn t(self) -> Duration {
         match self {
             Timed::Pending => Duration::ZERO,
             Timed::Running { t, .. } => t,
@@ -212,7 +251,7 @@ impl Timed {
     }
 
     /// A frame at `now`.
-    fn tick(&mut self, now: Instant) {
+    pub(crate) fn tick(&mut self, now: Instant) {
         *self = match *self {
             Timed::Pending => Timed::Running {
                 start: now,
@@ -260,6 +299,10 @@ impl Deselect {
 /// Where the shown hover fill is in its life.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum HoverPhase {
+    /// Its band, created unselected under the pointer by a single click, is pointed at with the
+    /// pointer not moved since: no fill yet (the summed fill shows); the first move on it starts
+    /// the arrival.
+    Waiting,
     /// Its band is pointed at, arriving.
     Arriving(Timed),
     /// Its band is pointed at, at full strength.
@@ -272,6 +315,7 @@ impl HoverPhase {
     /// Its strength as of the last frame.
     fn alpha(self) -> f32 {
         match self {
+            HoverPhase::Waiting => 0.0,
             HoverPhase::Arriving(time) => rise(time.t(), ms(HOVER_DELAY_MS), ms(HOVER_FADE_IN_MS)),
             HoverPhase::Full => 1.0,
             HoverPhase::Leaving { from, time } => {
@@ -341,17 +385,50 @@ pub struct Clock {
     hover: Option<(usize, HoverPhase)>,
     /// The pointer-away state.
     idle: Idle,
+    /// The pointer is away ([`Zone::Away`]) as last observed.
+    away: bool,
+    /// A menu, a list or a dialog was open over the display as last observed.
+    covered: bool,
+    /// A left press of the display is held (from its press to its release or its lost release).
+    held: bool,
+    /// The bands that existed as last observed (`None` before the first observation).
+    used: Option<u32>,
 }
 
 impl Clock {
     /// After an update: what it shows now (`o`).
     pub fn observe(&mut self, o: Observed) {
+        let appeared = self.selected == 0 && o.selected != 0;
         self.observe_selection(o);
         self.observe_hover(o);
-        self.idle = match (o.input, self.idle) {
-            (Input::Leave, Idle::In) => Idle::Away(Timed::Pending),
-            (input, _) if input.inside() => Idle::In,
-            (_, idle) => idle,
+        self.observe_pointer(o, appeared);
+    }
+
+    /// The idle form's trigger: away with no display press held and no menu or list open; a
+    /// selection that `appeared` with the pointer away starts the wait from now.
+    fn observe_pointer(&mut self, o: Observed, appeared: bool) {
+        let input = o.input;
+        match input {
+            Input::Zone(zone) => self.away = zone == Zone::Away,
+            // A selection that appeared, or a menu that closed: the zone the root saw last.
+            _ if appeared || (self.covered && !o.covered) => self.away = o.zone == Zone::Away,
+            // A left press of the display: the pointer is on it (the bars take every press on
+            // the top strip). Its moves say nothing: the display spans the top strip, and a held
+            // press's moves reach it from outside the window.
+            Input::LeftPress => self.away = false,
+            _ => {}
+        }
+        self.held = match input {
+            Input::LeftPress => true,
+            Input::LeftRelease { .. } | Input::Leave => false,
+            _ => self.held,
+        };
+        self.covered = o.covered;
+        self.idle = match (self.away && !self.held && !o.covered, self.idle) {
+            (true, Idle::In) => Idle::Away(Timed::Pending),
+            (true, _) if appeared => Idle::Away(Timed::Pending),
+            (true, idle) => idle,
+            (false, _) => Idle::In,
         };
     }
 
@@ -392,16 +469,49 @@ impl Clock {
 
     fn observe_hover(&mut self, o: Observed) {
         let used = |b: usize| o.used & (1 << b) != 0;
+        let selected = |b: usize| o.selected & (1 << b) != 0;
+        // The bands this update created. One under the pointer: selected (a curve drag, a
+        // double-click) its fill shows at once; unselected (a single click) none shows until the
+        // pointer moves on it (the summed fill stays).
+        let created = self.used.replace(o.used).map_or(0, |was| o.used & !was);
         let now = o.hover.filter(|&b| used(b));
+        let created_phase = |b: usize| {
+            if selected(b) {
+                HoverPhase::Full
+            } else {
+                HoverPhase::Waiting
+            }
+        };
         self.hover = match (now, self.hover) {
             // Never shown with the range list open; it goes at once.
             _ if o.range_open => None,
+            (Some(b), _) if created & (1 << b) != 0 => Some((b, created_phase(b))),
+            (Some(b), Some((was, HoverPhase::Waiting))) if b == was => Some((
+                b,
+                match o.input {
+                    // Selected since (a double-click's second press): at once.
+                    _ if selected(b) => HoverPhase::Full,
+                    Input::Move => HoverPhase::Arriving(Timed::Pending),
+                    _ => HoverPhase::Waiting,
+                },
+            )),
             (Some(b), Some((was, phase))) if b == was => match phase {
                 HoverPhase::Leaving { .. } => Some((b, HoverPhase::Full)),
                 phase => Some((b, phase)),
             },
             (Some(b), _) => Some((b, HoverPhase::Arriving(Timed::Pending))),
             (None, Some((b, _))) if !used(b) => None,
+            // Selected since with the pointer named on nothing (a double-click's second press
+            // holds the new dot): shown at once, then held as after any hover.
+            (None, Some((b, HoverPhase::Waiting))) if selected(b) => Some((
+                b,
+                HoverPhase::Leaving {
+                    from: 1.0,
+                    time: Timed::Pending,
+                },
+            )),
+            // Nothing drawn yet: nothing to fade.
+            (None, Some((_, HoverPhase::Waiting))) => None,
             (None, Some((b, phase @ (HoverPhase::Arriving(_) | HoverPhase::Full)))) => {
                 let from = phase.alpha();
                 (from > 0.0).then_some((
@@ -429,7 +539,7 @@ impl Clock {
         if let Some((b, phase)) = self.hover.as_mut() {
             match phase {
                 HoverPhase::Arriving(time) | HoverPhase::Leaving { time, .. } => time.tick(now),
-                HoverPhase::Full => {}
+                HoverPhase::Waiting | HoverPhase::Full => {}
             }
             let alpha = phase.alpha();
             self.hover = match *phase {
@@ -452,9 +562,11 @@ impl Clock {
         self.deselect = None;
         self.hover = self.hover.and_then(|(b, phase)| match phase {
             HoverPhase::Leaving { .. } => None,
+            HoverPhase::Waiting => Some((b, phase)),
             _ => Some((b, HoverPhase::Full)),
         });
         self.idle = Idle::In;
+        self.away = false;
     }
 
     /// The dots' fade values.

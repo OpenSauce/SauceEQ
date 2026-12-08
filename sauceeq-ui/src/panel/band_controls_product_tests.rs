@@ -28,6 +28,16 @@ pub(crate) const FREQS: [f64; 9] = [
     10.0, 20.0, 40.0, 300.0, 1000.0, 3000.0, 8000.0, 10_000.0, 20_000.0,
 ];
 
+/// Runs the band controls' hold, fade out or arrival on `app` to its end: frames at `t0` and
+/// `t0` + the hold and the fade out (715 ms; an arrival ends at 260 ms).
+pub(crate) fn run_out_block(app: &mut crate::app::SauceApp) {
+    let t0 = std::time::Instant::now();
+    let end = std::time::Duration::from_millis(panel::fade::HOLD_MS + panel::fade::FADE_OUT_MS);
+    for now in [t0, t0 + end] {
+        app.update(crate::app::Message::Tick(now));
+    }
+}
+
 /// An EQ with one used band of `params`, selected.
 pub(crate) fn eq_with(params: BandParams) -> EqState {
     let mut eq = EqState::default();
@@ -4324,9 +4334,10 @@ mod c7 {
     /// 0 not one pixel of it is drawn — block, labels, wells, number block, value lines and the
     /// three knobs alike (the frame equals the layer with no band) — and at 1 it is the build's
     /// layer (equal to the default, unfaded panel); (b) through the app, the fade value is 1 in
-    /// the update that selects a band and 0 in the update of the deselecting click — the block
-    /// goes whole in that frame (its rectangle reads as the app with nothing selected) and comes
-    /// back whole on the next selecting click (its rectangle equal to the first frame's); (c) a
+    /// the update that selects a band; after the deselecting click it holds (1 in the click's
+    /// update and at 514 ms after its first frame), is 0.5 at 615 ms and 0 at 715 ms
+    /// (`panel::fade`) — then its rectangle reads as the app with nothing selected — and the block
+    /// comes back whole on the next selecting click (its rectangle equal to the first frame's); (c) a
     /// new shown band (the next step) is drawn at once: the frame after the click shows the same
     /// block as an app that had band 2 shown from the start, the pointer at the same place.
     #[test]
@@ -4360,7 +4371,14 @@ mod c7 {
         let _ = app.left(true);
         let _ = app.left(false);
         assert!(app.app.state().selection.is_empty(), "the click deselected");
-        assert_eq!(app.app.panel_fade(), 0.0, "gone in the update of the click");
+        assert_eq!(app.app.panel_fade(), 1.0, "held in the update of the click");
+        let t0 = std::time::Instant::now();
+        for (ms, want) in [(0, 1.0), (514, 1.0), (615, 0.5), (715, 0.0)] {
+            let now = t0 + std::time::Duration::from_millis(ms);
+            app.app.update(crate::app::Message::Tick(now));
+            let k = app.app.panel_fade();
+            assert!((k - want).abs() < 1e-4, "{ms} ms: fade {k} want {want}");
+        }
         let gone = app.frame(Mode::Dark);
         let mut empty = App::new(&[bell(1000.0, true)]);
         empty.app.state_mut().clear_selection();
@@ -4474,7 +4492,7 @@ mod c7 {
     /// place. (b) Redo of the creation (Ctrl+Shift+Z) brings B2 back selected and shows its
     /// block whole in the update of the Redo: fade 1, the rectangle as an app with B1 and B2 and
     /// B2 selected from the start. (c) From no block — Undo again, then a deselecting click on
-    /// the plot (fade 0, nothing of the block in the rectangle, as an app with nothing
+    /// the plot (fade 0 once its hold and fade out ran, nothing of the block in the rectangle, as an app with nothing
     /// selected) — the Redo shows B2's block whole in the update of the Redo. (An Undo of a
     /// creation with nothing selected before it still selects the band left, so "no
     /// block" is reached by the click.) Frames are taken after one redraw pass whose messages
@@ -4567,7 +4585,13 @@ mod c7 {
         let _ = app.left(true);
         let _ = app.left(false);
         assert!(app.app.state().selection.is_empty(), "the click deselected");
-        assert_eq!(app.app.panel_fade(), 0.0, "no block");
+        assert_eq!(app.app.panel_fade(), 1.0, "held in the update of the click");
+        super::run_out_block(&mut app.app);
+        assert_eq!(
+            app.app.panel_fade(),
+            0.0,
+            "no block once held and faded out"
+        );
         app.settle();
         let mut nothing = fresh(&[b1], None);
         let (gone, empty) = (app.frame(Mode::Dark), nothing.frame(Mode::Dark));
@@ -5417,6 +5441,246 @@ mod c7 {
             let _ = app.left(false);
             let o = app.origin();
             write(mode, "step-after", &crop(&app.frame(mode), o));
+        }
+    }
+}
+
+/// The band controls' hold and fades through the product app (`panel::fade`): what a leaving
+/// block takes (nothing: drawn only) and what an arriving one takes (everything: live).
+mod c8 {
+    use std::time::{Duration, Instant};
+
+    use iced::Point;
+    use sauceeq_dsp::band::BandParams;
+
+    use super::c6_app::App;
+    use crate::app::Message;
+    use crate::graph::interaction::InputEvent;
+    use crate::panel::KnobId;
+    use crate::regions::Regions;
+
+    fn bell(hz: f64) -> BandParams {
+        BandParams {
+            freq_hz: hz,
+            ..BandParams::default_for(sauceeq_dsp::band::Shape::Bell)
+        }
+    }
+
+    /// A message the band controls publish (a knob, a cell, a well).
+    fn from_the_block(m: &Message) -> bool {
+        matches!(
+            m,
+            Message::Panel { .. }
+                | Message::PanelButton { .. }
+                | Message::PanelPress { .. }
+                | Message::PanelWell { .. }
+                | Message::PanelSlopeWheel { .. }
+        )
+    }
+
+    fn presses_the_display(m: &Message) -> bool {
+        matches!(
+            m,
+            Message::Interaction {
+                event: InputEvent::Press { .. },
+                ..
+            }
+        )
+    }
+
+    /// Frames at `t0` and `t0` + `ms`.
+    fn frames(app: &mut App, ms: u64) {
+        let t0 = Instant::now();
+        for now in [t0, t0 + Duration::from_millis(ms)] {
+            app.app.update(Message::Tick(now));
+        }
+    }
+
+    /// A 40 px drag up from `from`: every message its events published.
+    fn drag_up(app: &mut App, from: Point) -> Vec<Message> {
+        app.move_to(from);
+        let (_, mut seen) = app.left(true);
+        let to = Point::new(from.x, from.y - 40.0);
+        let (_, m) = app.send(iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: to,
+        }));
+        seen.extend(m);
+        let (_, m) = app.left(false);
+        seen.extend(m);
+        seen
+    }
+
+    /// During the hold (300 ms after the deselecting click's first frame, the block drawn full)
+    /// the block takes nothing: a 40 px drag up from its FREQ knob's centre reaches the display —
+    /// its press is the display's, no message comes from the block, band 1's frequency stays
+    /// 1 kHz; a click there then does what the display does with nothing selected and no block
+    /// (a fresh app with nothing selected given the same click ends with the same bands).
+    #[test]
+    fn a_press_on_the_held_block_reaches_the_display() {
+        let mut app = App::new(&[bell(1000.0)]);
+        let o = app.origin();
+        let knob = KnobId::Freq.centre_on(o, &Regions::PRODUCT);
+        app.move_to(Point::new(300.0, 150.0));
+        let _ = app.left(true);
+        let _ = app.left(false);
+        assert!(app.app.state().selection.is_empty(), "the click deselected");
+        frames(&mut app, 300);
+        assert_eq!(app.app.panel_fade(), 1.0, "300 ms: held, full");
+        let seen = drag_up(&mut app, knob);
+        assert!(
+            seen.iter().any(presses_the_display),
+            "the press reaches the display"
+        );
+        assert!(
+            !seen.iter().any(from_the_block),
+            "nothing from the block: {seen:?}"
+        );
+        let freq = app.app.state().snapshot.bands[0].params.freq_hz;
+        assert_eq!(freq, 1000.0, "no knob moved");
+        // A click there: the display's, as with no block.
+        app.move_to(knob);
+        let (_, a) = app.left(true);
+        let (_, b) = app.left(false);
+        assert!(
+            a.iter().any(presses_the_display),
+            "the click's press: the display's"
+        );
+        assert!(
+            !a.iter().chain(&b).any(from_the_block),
+            "the click: not the block's"
+        );
+        let mut fresh = App::new(&[bell(1000.0)]);
+        fresh.app.state_mut().clear_selection();
+        fresh.move_to(knob);
+        let _ = fresh.left(true);
+        let _ = fresh.left(false);
+        assert_eq!(
+            app.app.state().snapshot.bands,
+            fresh.app.state().snapshot.bands,
+            "the click did what the display does"
+        );
+    }
+
+    /// During the fade in after a creating double-click (100 ms after its first frame: 0.2) the
+    /// block is live: a 40 px drag up on its FREQ knob turns the new band's frequency up.
+    #[test]
+    fn a_knob_drag_works_during_the_fade_in() {
+        let mut app = App::new(&[bell(1000.0)]);
+        app.app.state_mut().clear_selection();
+        app.move_to(Point::new(300.0, 150.0));
+        for pressed in [true, false, true, false] {
+            let _ = app.left(pressed);
+        }
+        let selected = app.app.state().selection.bands().to_vec();
+        let new = *selected.first().expect("created, selected");
+        assert_eq!(app.app.panel_fade(), 0.0, "nothing before the first frame");
+        frames(&mut app, 100);
+        let k = app.app.panel_fade();
+        assert!((k - 0.2).abs() < 1e-4, "100 ms: fading in at {k}");
+        let before = app.app.state().snapshot.band(new).params.freq_hz;
+        let knob = KnobId::Freq.centre_on(app.origin(), &Regions::PRODUCT);
+        let seen = drag_up(&mut app, knob);
+        assert!(seen.iter().any(from_the_block), "the knob takes the drag");
+        let after = app.app.state().snapshot.band(new).params.freq_hz;
+        assert!(after > before, "the frequency rose: {before} → {after}");
+    }
+}
+
+/// The band controls' fade drawn part by part (`panel::fade`), through the product app, both
+/// modes, 615 ms after the deselecting click's first frame (k 0.5): (a) a pixel of the block's
+/// ground with no part over it (the bare point, block-local (436, 63)) reads 0.5 · the ground +
+/// 0.5 · the display's pixel (± 2 levels); (b) the FREQ label's pixel of most contrast and (c)
+/// the FREQ knob's ring pixel nearest the band's accent (its value arc) differ from the full block
+/// (300 ms, held) toward the display by at least a third of their contrast with it. The display's
+/// pixel is the same app at 615 ms with the block's fade ended (`BlockFade::settle`).
+#[cfg(feature = "render")]
+mod c8_drawn {
+    use std::time::{Duration, Instant};
+
+    use iced::Point;
+
+    use super::c6_app::{App, at};
+    use super::drawn::bell;
+    use crate::app::Message;
+    use crate::knob::widget::LABEL_PX;
+    use crate::panel::{KnobId, Model};
+    use crate::regions::Regions;
+    use crate::theme::Mode;
+
+    const MODES: [Mode; 2] = [Mode::Dark, Mode::Light];
+
+    fn dist(a: [u8; 3], b: [u8; 3]) -> i32 {
+        (0..3)
+            .map(|i| (i32::from(a[i]) - i32::from(b[i])).abs())
+            .sum()
+    }
+
+    #[test]
+    fn the_fade_draws_every_part_at_half() {
+        let regions = &Regions::PRODUCT;
+        for mode in MODES {
+            let mut app = App::new(&[bell(1000.0, true)]);
+            let o = app.origin();
+            let accent = Model::of(app.app.state()).expect("a panel").accent;
+            app.move_to(Point::new(300.0, 150.0));
+            let _ = app.left(true);
+            let _ = app.left(false);
+            let t0 = Instant::now();
+            let tick = |app: &mut App, ms: u64| {
+                app.app
+                    .update(Message::Tick(t0 + Duration::from_millis(ms)));
+            };
+            tick(&mut app, 0);
+            tick(&mut app, 300);
+            assert_eq!(app.app.panel_fade(), 1.0);
+            let full = app.frame(mode);
+            tick(&mut app, 615);
+            assert!((app.app.panel_fade() - 0.5).abs() < 1e-4);
+            let mid = app.frame(mode);
+            app.app.block_fade.settle();
+            let under = app.frame(mode);
+            // (a) The ground.
+            let bare = (436, 63);
+            let (g, d, m) = (at(&full, o, bare), at(&under, o, bare), at(&mid, o, bare));
+            for i in 0..3 {
+                let want = 0.5 * f32::from(g[i]) + 0.5 * f32::from(d[i]);
+                let got = f32::from(m[i]);
+                assert!(
+                    (got - want).abs() <= 2.0,
+                    "{mode:?} ground ch {i}: {got} want {want} (ground {g:?}, display {d:?})"
+                );
+            }
+            // (b) The label, (c) the arc.
+            let line = KnobId::Freq.label_line(o, regions);
+            let w = crate::bar::draw::advance("Freq", crate::theme::FONT_SEMIBOLD, LABEL_PX);
+            let local = |p: Point| ((p.x - o.x) as i32, (p.y - o.y) as i32);
+            let (lx, ly) = local(line);
+            let label = (lx..lx + w.ceil() as i32)
+                .flat_map(|x| (ly..ly + LABEL_PX as i32).map(move |y| (x, y)))
+                .max_by_key(|&p| dist(at(&full, o, p), g))
+                .expect("label pixels");
+            let c = local(KnobId::Freq.centre_on(o, regions));
+            let a8 = accent.into_rgba8();
+            let accent = [a8[0], a8[1], a8[2]];
+            let ring = (c.0 - 22..=c.0 + 22)
+                .flat_map(|x| (c.1 - 22..=c.1 + 22).map(move |y| (x, y)))
+                .filter(|&(x, y)| {
+                    let r = f64::from((x - c.0).pow(2) + (y - c.1).pow(2)).sqrt();
+                    (17.0..=21.0).contains(&r)
+                })
+                .min_by_key(|&p| dist(at(&full, o, p), accent))
+                .expect("ring pixels");
+            for (what, p) in [("label", label), ("arc", ring)] {
+                let (f, m, u) = (at(&full, o, p), at(&mid, o, p), at(&under, o, p));
+                let contrast = dist(f, u);
+                assert!(contrast >= 30, "{mode:?} {what} {p:?}: contrast {contrast}");
+                let moved = dist(m, f);
+                assert!(
+                    3 * moved >= contrast,
+                    "{mode:?} {what} {p:?}: moved {moved} of {contrast} (full {f:?} mid {m:?} display {u:?})"
+                );
+                assert!(dist(m, u) < contrast, "{mode:?} {what}: toward the display");
+            }
         }
     }
 }

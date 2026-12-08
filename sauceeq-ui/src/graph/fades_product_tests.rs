@@ -201,6 +201,318 @@ fn the_selected_dot_goes_idle_with_the_pointer_away() {
     assert_eq!(drawn(&rig).0.idle, 0.0, "one move inside: at once");
 }
 
+/// The FREQ knob's centre of the block the rig shows (its layout's place).
+fn freq_knob(rig: &Rig) -> (f32, f32) {
+    let m = crate::panel::Model::of(rig.app.state()).expect("a block");
+    let size = crate::scenes::REFERENCE_SIZE;
+    let o = crate::panel::widget::origin(&m, size, rig.app.regions()).expect("fits");
+    let c = crate::panel::KnobId::Freq.centre_on(o, rig.app.regions());
+    (c.x, c.y)
+}
+
+/// The selected dot's idle value at frames `t0` + each `ms`, against `want`.
+fn idle_at(rig: &mut Rig, t0: Instant, steps: &[(u64, f32)]) {
+    for &(ms, want) in steps {
+        rig.app
+            .update(Message::Tick(t0 + Duration::from_millis(ms)));
+        let idle = drawn(rig).0.idle;
+        assert!(near(idle, want), "{ms} ms: idle {idle} want {want}");
+    }
+}
+
+/// The band controls count as on the display: a knob turn there (the display's leave as the
+/// pointer went onto the block) held 3 s keeps the selected form, and so does resting there
+/// after it.
+#[test]
+fn a_knob_turn_on_the_band_controls_keeps_the_selected_form() {
+    let mut rig = selected_then_away();
+    let (x, y) = freq_knob(&rig);
+    rig.move_to(x, y);
+    rig.press();
+    let t0 = Instant::now();
+    for (i, ms) in [0, 1000, 2050, 3000].into_iter().enumerate() {
+        rig.move_to(x, y - 4.0 * i as f32);
+        idle_at(&mut rig, t0, &[(ms, 0.0)]);
+    }
+    rig.release();
+    idle_at(&mut rig, t0, &[(6000, 0.0)]);
+    assert!(!rig.app.fades.animating(), "on the display: no wait");
+}
+
+/// From the band controls onto the top bar (away): idle 0 at 2049 ms after the first frame,
+/// 0.5 at 2800 ms.
+#[test]
+fn from_the_band_controls_onto_the_top_bar_goes_idle() {
+    let mut rig = selected_then_away();
+    let (x, y) = freq_knob(&rig);
+    rig.move_to(x, y);
+    assert!(!rig.app.fades.animating(), "on the block: no wait");
+    let seen = rig.send_seen(mouse::Event::CursorMoved {
+        position: iced::Point::new(600.0, 10.0),
+    });
+    assert!(
+        seen.contains(&Message::PointerZone(fades::Zone::Away)),
+        "the top bar is away: {seen:?}"
+    );
+    assert!(rig.app.fades.animating(), "the wait ticks");
+    idle_at(
+        &mut rig,
+        Instant::now(),
+        &[(0, 0.0), (2049, 0.0), (2800, 0.5)],
+    );
+}
+
+/// A dot drag released outside the window starts the wait from the release (none while held):
+/// idle 0 at 2049 ms after the release's first frame, 0.5 at 2800 ms.
+#[test]
+fn a_dot_drag_released_outside_the_window_goes_idle() {
+    let mut rig = selected_then_away();
+    let dot = spot(&rig, 1000.0, 6.0);
+    rig.move_to(dot.0, dot.1);
+    rig.press();
+    rig.move_to(dot.0, -30.0);
+    rig.send(mouse::Event::CursorLeft);
+    let t0 = Instant::now();
+    idle_at(&mut rig, t0, &[(0, 0.0), (3000, 0.0)]);
+    assert!(!rig.app.fades.animating(), "held: no wait");
+    rig.release();
+    assert_eq!(rig.app.state().selection.len(), 1, "still selected");
+    assert!(rig.app.fades.animating(), "the release starts the wait");
+    idle_at(
+        &mut rig,
+        Instant::now(),
+        &[(0, 0.0), (2049, 0.0), (2800, 0.5)],
+    );
+}
+
+/// A single click on the background with nothing selected adds a band, unselected, under the
+/// pointer: while the pointer stays, no hover fill is drawn and the summed fill is, full (its
+/// curve, box and readout with it); nothing ticks. The first move on the band (1 px, inside its
+/// hover disc) brings its hover fill in as any hover does: 0 until 50 ms after the first frame,
+/// 0.5 at 250 ms, full at 450 ms.
+#[test]
+fn a_single_click_creation_keeps_the_summed_fill_until_the_pointer_moves() {
+    let mut rig = bell1();
+    run_out(&mut rig.app);
+    let p = background(&rig);
+    rig.move_to(p.0, p.1);
+    rig.press();
+    rig.release();
+    let used = rig.app.state().used_bands();
+    assert_eq!(used.len(), 2, "the click created a band");
+    assert!(rig.app.state().selection.is_empty(), "unselected");
+    let new = used[1].index();
+    assert_eq!(fades::hover_now(rig.app.state()), Some(new), "under it");
+    let want = Fills {
+        hover: HoverFill::Shown(None),
+        sum: 1.0,
+    };
+    assert_eq!(drawn(&rig).1, want, "the summed fill, no hover fill");
+    assert!(!rig.app.fades.animating(), "nothing ticks");
+    run_out(&mut rig.app);
+    assert_eq!(drawn(&rig).1, want, "still, with frames run");
+    rig.move_to(p.0 + 1.0, p.1);
+    assert_eq!(fades::hover_now(rig.app.state()), Some(new), "still on it");
+    assert!(rig.app.fades.animating(), "the move starts the arrival");
+    let t0 = Instant::now();
+    for (ms, want) in [(0, 0.0), (50, 0.0), (250, 0.5), (450, 1.0)] {
+        rig.app
+            .update(Message::Tick(t0 + Duration::from_millis(ms)));
+        let got = match drawn(&rig).1.hover {
+            HoverFill::Shown(h) => h.map_or(0.0, |(b, a)| {
+                assert_eq!(b, new);
+                a
+            }),
+            HoverFill::AtOnce => panic!("the clock names it"),
+        };
+        assert!(near(got, want), "{ms} ms: {got} want {want}");
+    }
+}
+
+/// A curve drag on the empty display creates a band, selected, under the pointer at the drag's
+/// threshold: its hover fill is drawn at once at full strength in that update, no frames.
+#[test]
+fn a_curve_drag_creation_shows_its_hover_fill_at_once() {
+    let mut rig = Rig::product();
+    let (x, y) = spot(&rig, 1000.0, 0.0);
+    rig.move_to(x, y);
+    rig.press();
+    assert!(
+        rig.app.state().used_bands().is_empty(),
+        "the press creates nothing"
+    );
+    rig.move_to(x, y - 6.0);
+    let used = rig.app.state().used_bands();
+    assert_eq!(used.len(), 1, "the threshold's move created the band");
+    assert_eq!(rig.app.state().selection.bands(), &[used[0]], "selected");
+    let new = used[0].index();
+    assert_eq!(drawn(&rig).1.hover, HoverFill::Shown(Some((new, 1.0))));
+    assert!(!rig.app.fades.animating(), "no arrival runs");
+}
+
+/// A double-click on the background with nothing selected creates a band and selects it: its
+/// hover fill is drawn at once at full strength after the second press (held there while the
+/// state names no hover, as after any hover), no arrival.
+#[test]
+fn a_double_click_creation_shows_its_hover_fill_at_once() {
+    let mut rig = bell1();
+    run_out(&mut rig.app);
+    let p = background(&rig);
+    rig.move_to(p.0, p.1);
+    rig.double_click();
+    let used = rig.app.state().used_bands();
+    assert_eq!(used.len(), 2, "the double-click created one band");
+    assert_eq!(rig.app.state().selection.bands(), &[used[1]], "selected");
+    let new = used[1].index();
+    assert_eq!(drawn(&rig).1.hover, HoverFill::Shown(Some((new, 1.0))));
+}
+
+/// The window's height (the rig's size).
+fn window_height() -> f32 {
+    crate::scenes::REFERENCE_SIZE.height
+}
+
+/// The middle of the product's top bar, in window coordinates.
+fn top_bar_y() -> f32 {
+    match Regions::PRODUCT.bar.capture {
+        crate::bar::layout::Capture::TopStrip { rows } => rows / 2.0,
+        crate::bar::layout::Capture::BottomStrip { .. } => panic!("the product's bar is on top"),
+    }
+}
+
+/// A knob turn that runs past the window's bottom edge (then the pointer leaves the window), or
+/// up over the top bar, is held: idle 0 through 3 s of frames; its release there starts the wait
+/// from the release (0 at 2049 ms, 0.5 at 2800 ms).
+#[test]
+fn a_knob_turn_past_the_window_keeps_the_selected_form_until_its_release() {
+    for over_the_bar in [false, true] {
+        let mut rig = selected_then_away();
+        let (x, y) = freq_knob(&rig);
+        rig.move_to(x, y);
+        rig.press();
+        if over_the_bar {
+            rig.move_to(x, top_bar_y());
+        } else {
+            rig.move_to(x, window_height() + 30.0);
+            rig.send(mouse::Event::CursorLeft);
+        }
+        let t0 = Instant::now();
+        idle_at(&mut rig, t0, &[(0, 0.0), (2050, 0.0), (3000, 0.0)]);
+        assert!(!rig.app.fades.animating(), "held: no wait ({over_the_bar})");
+        rig.release();
+        assert!(rig.app.fades.animating(), "the release starts the wait");
+        let t1 = Instant::now();
+        idle_at(&mut rig, t1, &[(0, 0.0), (2049, 0.0), (2800, 0.5)]);
+    }
+}
+
+/// The right-click menu open counts as on the display: the pointer out of the window and back
+/// over the plot, or onto the top bar, starts no wait (idle 0 through 4 s of frames). Closed
+/// (Escape) with the pointer on the top bar, the wait starts from the close (0.5 at 2800 ms).
+#[test]
+fn an_open_context_menu_counts_as_on_the_display() {
+    let mut rig = bell1();
+    run_out(&mut rig.app);
+    let dot = spot(&rig, 1000.0, 6.0);
+    rig.move_to(dot.0, dot.1);
+    rig.send(mouse::Event::ButtonPressed(mouse::Button::Right));
+    rig.send(mouse::Event::ButtonReleased(mouse::Button::Right));
+    assert_eq!(
+        rig.app.state().selection.len(),
+        1,
+        "the right press selects"
+    );
+    assert!(rig.app.display_covered(), "its menu is open");
+    rig.send(mouse::Event::CursorLeft);
+    let away = background(&rig);
+    rig.move_to(away.0, away.1);
+    let t0 = Instant::now();
+    idle_at(&mut rig, t0, &[(0, 0.0), (2800, 0.0)]);
+    rig.move_to(away.0, top_bar_y());
+    idle_at(&mut rig, t0, &[(4000, 0.0)]);
+    assert!(!rig.app.fades.animating(), "under the menu: no wait");
+    assert!(rig.app.display_covered(), "still open");
+    crate::smoke_tests::key_press(&mut rig, iced::keyboard::key::Named::Escape);
+    assert!(!rig.app.display_covered(), "Escape closed it");
+    assert!(
+        rig.app.fades.animating(),
+        "closed over the top bar: the wait"
+    );
+    idle_at(
+        &mut rig,
+        Instant::now(),
+        &[(0, 0.0), (2049, 0.0), (2800, 0.5)],
+    );
+}
+
+/// Ctrl+A, a selection with no pointer event: the pointer on the display as last seen (it went
+/// onto the top bar and came back with nothing selected) — no wait in 3 s of frames; the pointer
+/// out of the window as last seen — the wait starts from the selection (0.5 at 2800 ms).
+#[test]
+fn a_selection_by_key_takes_the_pointer_zone_last_seen() {
+    use iced::keyboard::{self, Key, Modifiers, key};
+    let select_all = |rig: &mut Rig| {
+        let k = Key::Character("a".into());
+        rig.send_event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: k.clone(),
+            modified_key: k,
+            physical_key: key::Physical::Code(key::Code::KeyA),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        }));
+    };
+    let mut rig = bell1();
+    let p = background(&rig);
+    rig.move_to(p.0, p.1);
+    rig.move_to(p.0, top_bar_y());
+    rig.move_to(p.0, p.1);
+    run_out(&mut rig.app);
+    select_all(&mut rig);
+    assert_eq!(rig.app.state().selection.len(), 1, "Ctrl+A selects");
+    idle_at(&mut rig, Instant::now(), &[(0, 0.0), (3000, 0.0)]);
+    assert!(!rig.app.fades.animating(), "on the display: no wait");
+    let mut rig = bell1();
+    rig.move_to(p.0, p.1);
+    rig.send(mouse::Event::CursorLeft);
+    run_out(&mut rig.app);
+    select_all(&mut rig);
+    assert_eq!(rig.app.state().selection.len(), 1, "Ctrl+A selects");
+    assert!(rig.app.fades.animating(), "away: the wait");
+    idle_at(
+        &mut rig,
+        Instant::now(),
+        &[(0, 0.0), (2049, 0.0), (2800, 0.5)],
+    );
+}
+
+/// A right press off any band during the band controls' hold (300 ms) or their fade-out
+/// (615 ms, at 0.5) takes the block at once: value 0, no block, no frames for it.
+#[test]
+fn a_right_press_during_the_hold_or_the_fade_takes_the_block() {
+    for (ms, k) in [(300, 1.0), (615, 0.5)] {
+        let mut rig = selected_then_away();
+        rig.press();
+        rig.release();
+        assert!(rig.app.state().selection.is_empty(), "the click deselects");
+        let t0 = Instant::now();
+        for now in [t0, t0 + Duration::from_millis(ms)] {
+            rig.app.update(Message::Tick(now));
+        }
+        let got = rig.app.panel_fade();
+        assert!(near(got, k), "{ms} ms: {got} want {k}");
+        rig.send(mouse::Event::ButtonPressed(mouse::Button::Right));
+        assert!(rig.app.state().selection.is_empty(), "off any band");
+        assert_eq!(rig.app.panel_fade(), 0.0, "{ms} ms: gone at once");
+        assert!(!rig.app.block_fade.animating(), "{ms} ms: no frames");
+        assert!(
+            rig.app.block_fade.model(rig.app.state()).is_none(),
+            "no block"
+        );
+    }
+}
+
 // ---- pixels ---------------------------------------------------------------
 
 #[cfg(feature = "render")]

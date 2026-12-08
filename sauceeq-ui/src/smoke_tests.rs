@@ -924,8 +924,8 @@ fn panel_origin(rig: &Rig) -> Point {
     o.expect("fits")
 }
 
-/// A created band is selected and the panel appears under it at once
-/// (node x 300 → body columns 80–520).
+/// A created band is selected and the panel appears under it once its arrival has run (the
+/// creating double-click's fade in, `panel::fade`) (node x 300 → body columns 80–520).
 #[test]
 fn creating_a_band_shows_the_panel() {
     let mut rig = Rig::product();
@@ -934,6 +934,7 @@ fn creating_a_band_shows_the_panel() {
     let empty = rig.frame();
     rig.double_click();
     assert_eq!(rig.app.state().selection.len(), 1);
+    crate::panel::band_controls_product_tests::run_out_block(&mut rig.app);
     let shown = rig.frame();
     let n = changed_in(&empty, &shown, 90..=510);
     assert!(n >= 30_000, "panel body: only {n} px changed");
@@ -1012,7 +1013,8 @@ fn a_click_inside_the_panel_body_creates_and_deselects_nothing() {
     }
 }
 
-/// A click on the empty background deselects and the panel hides.
+/// A click on the empty background deselects and the panel hides once its hold and fade out
+/// have run (`panel::fade`).
 #[test]
 fn a_click_on_the_background_hides_the_panel() {
     let (mut rig, _, dot) = rig_with_bell_by(Rig::product_with, 0.0);
@@ -1027,6 +1029,7 @@ fn a_click_on_the_background_hides_the_panel() {
     rig.press();
     rig.release();
     assert!(rig.app.state().selection.is_empty(), "deselected");
+    crate::panel::band_controls_product_tests::run_out_block(&mut rig.app);
     let hidden = rig.frame();
     let n = changed_in(&unselected, &hidden, 400..=930);
     assert_eq!(n, 0, "panel still drawn");
@@ -2408,7 +2411,8 @@ fn a_lasso_through_the_app() {
 
 /// A 1 px background drag through iced (held part):
 /// with B2 selected, a background press at (300, 450) moved 1 px and held keeps the selection and
-/// the panel; the release deselects and the panel hides; nothing is created or recorded.
+/// the panel; the release deselects and the panel hides (once its hold and fade out have run,
+/// `panel::fade`); nothing is created or recorded.
 #[test]
 fn a_held_background_press_keeps_the_panel_through_the_app() {
     let mut rig = rig_two_bands_by(Rig::product_with);
@@ -2429,6 +2433,7 @@ fn a_held_background_press_keeps_the_panel_through_the_app() {
         rig.app.state().selection.is_empty(),
         "deselected on release"
     );
+    crate::panel::band_controls_product_tests::run_out_block(&mut rig.app);
     let hidden = rig.frame();
     assert_eq!(
         changed_in(&unselected, &hidden, 400..=1100),
@@ -2890,6 +2895,8 @@ fn a_held_button_lights_the_row_the_same() {
 /// has no frame subscription of its own).
 pub(crate) fn run_out_fade(rig: &mut Rig) {
     crate::param_display::run_out_fade(&mut rig.app);
+    // A created band's hover fill shows at once and leaves over 2.5 s (`graph::fades`).
+    crate::graph::fades_product_tests::run_out(&mut rig.app);
     // The shape / slope menus' fade keeps the shell's ticks for its length on the wall clock from
     // the opening (`menus::Menus::animating`); the ticks do not run it: wait it out.
     while rig.app.menus().animating() {

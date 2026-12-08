@@ -16,6 +16,7 @@
 pub mod buttons;
 pub mod constants;
 pub mod dynamics;
+pub mod fade;
 pub mod gesture;
 pub mod icons;
 pub mod placement;
@@ -145,12 +146,24 @@ impl Model {
     /// The model of `eq`: shown iff a used band is selected.
     #[must_use]
     pub fn of(eq: &EqState) -> Option<Self> {
-        let band = shown_band(eq)?;
-        let used = eq.selection.bands().iter().filter(|&&b| eq.is_used(b));
-        let logs: Vec<f64> = used
-            .map(|&b| eq.snapshot.band(b).params.freq_hz.log10())
+        Self::kept(eq, &fade::Kept::of(eq)?)
+    }
+
+    /// The model of `kept` (a shown band and its band set) read from `eq` now: the selection's
+    /// ([`Model::of`]) or a leaving block's (`fade`); `None` once a band of it is gone.
+    #[must_use]
+    pub fn kept(eq: &EqState, kept: &fade::Kept) -> Option<Self> {
+        if !kept.exists(eq) {
+            return None;
+        }
+        let band = kept.band();
+        let logs: Vec<f64> = kept
+            .bands()
+            .map(|b| eq.snapshot.band(b).params.freq_hz.log10())
             .collect();
         let shown = eq.snapshot.band(band).params;
+        // The knobs' locks: the shown band's when it is the only band (`gesture::gain_locked`).
+        let lone = (logs.len() == 1).then_some(shown);
         // VERIFIED: the band colour for one band, the overall-curve
         // colour for several.
         let single = (logs.len() == 1).then(|| theme::palette().band_colour(band.index()));
@@ -163,8 +176,8 @@ impl Model {
             multi: logs.len() > 1,
             accent: theme::palette().panel_accent(single),
             dims: Dims::of(&shown),
-            gain_locked: gesture::gain_locked(eq),
-            q_locked: gesture::q_locked(eq),
+            gain_locked: lone.is_some_and(|p| !p.shape.has_gain()),
+            q_locked: lone.is_some_and(|p| Dims::of(&p).q),
             menu: None,
             gain_q: eq.gain_q,
             dynamics: eq.snapshot.dynamics[band.index()],

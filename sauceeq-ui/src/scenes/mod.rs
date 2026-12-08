@@ -250,6 +250,9 @@ fn play_fade(app: &mut SauceApp, fade: Fade, size: Size) {
         }
         Fade::Frames { ms } => ms,
         Fade::Leave { ms } => {
+            // The pointer leaves the window: away (the band controls' layer), then the display's
+            // leave.
+            app.update(Message::PointerZone(crate::graph::fades::Zone::Away));
             send(app, InputEvent::Leave);
             ms
         }
@@ -550,6 +553,7 @@ impl Scene {
             None => {
                 app.observe_fades(crate::graph::fades::Input::Other);
                 app.fades.settle();
+                app.block_fade.settle();
             }
             Some(fade) => play_fade(&mut app, fade, self.size),
         }
@@ -564,8 +568,10 @@ impl Scene {
     /// builds the scene's interface fresh with the menu already open — drawn settled
     /// (`menus::Fade`), whatever instant its redraw carries.
     fn settle(&self, app: &mut SauceApp) {
-        // The dots' and fills' fades at rest, the pointer-away wait not run (`graph::fades`).
+        // The dots' and fills' fades at rest, the pointer-away wait not run (`graph::fades`); the
+        // band controls' hold and fades ended (`panel::fade`).
         app.fades.settle();
+        app.block_fade.settle();
         if self.state.analyzer == AnalyzerFeed::None && app.animating() {
             crate::param_display::run_out_fade(app);
         }
@@ -1084,12 +1090,20 @@ pub const FADE_HOVER_FILL_MS: u64 = 250;
 /// The ms after the pointer left the display `fade-idle-mid` is drawn at: half way to the idle
 /// form.
 pub const FADE_IDLE_MS: u64 = 2800;
+/// The ms after the deselecting click's first frame `fade-block-hold` is drawn at: the band
+/// controls held, full (`panel::fade`).
+pub const FADE_BLOCK_HOLD_MS: u64 = 300;
+/// The ms after the deselecting click's first frame `fade-block-mid` is drawn at: the band
+/// controls half way through their fade out.
+pub const FADE_BLOCK_MID_MS: u64 = 615;
 
 /// `fade-deselect-mid`, `fade-hover-fill-mid`, `fade-idle-mid`: `BELL1` caught half way through
 /// its deselect (selected, then a background click at [`FADE_DESELECT_AT`]), its hover fill's
-/// arrival (the pointer on its dot, unselected) and its selected dot's pointer-away fade.
+/// arrival (the pointer on its dot, unselected) and its selected dot's pointer-away fade;
+/// `fade-block-hold`, `fade-block-mid`: the same click's band controls held
+/// ([`FADE_BLOCK_HOLD_MS`]) and half way out ([`FADE_BLOCK_MID_MS`]).
 #[must_use]
-pub fn fade_scenes() -> [Scene; 3] {
+pub fn fade_scenes() -> [Scene; 5] {
     let range = bell1_snapshot().display_range;
     let click = on_default_plot(&Regions::PRODUCT, FADE_DESELECT_AT, range);
     let dot = on_default_plot(&Regions::PRODUCT, BELL1_HOVER_AT, fresh_range());
@@ -1128,6 +1142,24 @@ pub fn fade_scenes() -> [Scene; 3] {
             vec![band_id(0)],
             None,
             Fade::Leave { ms: FADE_IDLE_MS },
+        ),
+        scene(
+            "fade-block-hold",
+            vec![band_id(0)],
+            Some(click),
+            Fade::Click {
+                at,
+                ms: FADE_BLOCK_HOLD_MS,
+            },
+        ),
+        scene(
+            "fade-block-mid",
+            vec![band_id(0)],
+            Some(click),
+            Fade::Click {
+                at,
+                ms: FADE_BLOCK_MID_MS,
+            },
         ),
     ]
 }

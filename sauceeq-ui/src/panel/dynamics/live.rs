@@ -33,6 +33,7 @@ use crate::graph::draw::scales::CAP_HEIGHT_EM;
 use crate::knob::widget::LABEL_PX;
 use crate::panel::Dims;
 use crate::panel::Model;
+use crate::panel::fade;
 use crate::theme::{self, DynRoles, Palette};
 
 /// The live numbers' clock, ms: a legibility time.
@@ -283,7 +284,7 @@ pub fn draw_bars(
         if w > 0.0 {
             let at = Point::new(o.x + x, o.y + y);
             let shape = Path::rounded_rectangle(at, Size::new(w, h), r.min(w / 2.0).into());
-            frame.fill(&shape, c);
+            frame.fill(&shape, fade::ink(c));
         }
     };
     let r = DYN_BAR.2;
@@ -328,7 +329,7 @@ pub fn draw_line(frame: &mut Frame, o: Point, m: &Model, live: Live) {
             let at = Point::new(x, mid - g / 2.0);
             let rule = StrokeRule::PerUnits(glyphs::GLYPH_STROKE, glyphs::GLYPH_UNITS);
             // Strokes only: no part knocks out, so the ground is never painted.
-            let (ink, ground) = (palette.panel_text, palette.panel_bg);
+            let (ink, ground) = (fade::ink(palette.panel_text), fade::ink(palette.panel_bg));
             glyphs::draw(frame, NOTICE_GLYPH, at, Size::new(g, g), rule, ink, ground);
             x += g + notice_gap;
             ([value, label], [notice_gap, notice_gap])
@@ -364,7 +365,7 @@ fn text(frame: &mut Frame, s: &str, at: Point, (px, font): (f32, Font), c: Color
     frame.fill_text(Text {
         content: s.to_owned(),
         position: at,
-        color: c,
+        color: fade::ink(c),
         size: Pixels(px),
         line_height: LineHeight::Absolute(Pixels(px * CAP_HEIGHT_EM)),
         font,
