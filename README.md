@@ -2,7 +2,7 @@
 
 *The best open source EQ - or your money back.*
 
-![SauceEQ with three bands over the spectrum analyzer and a band's controls open](assets/screenshot.png)
+![SauceEQ with five bands over the spectrum analyzer and a dynamic band's controls open](assets/screenshot.png)
 
 SauceEQ is a zero-latency parametric EQ plug-in in CLAP and VST3 formats, written in Rust. It's free
 and open source.
