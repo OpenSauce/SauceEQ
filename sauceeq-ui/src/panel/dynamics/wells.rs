@@ -493,6 +493,7 @@ pub fn draw(frame: &mut Frame, o: Point, m: &Model, lit: Option<(Well, Tint)>, p
         }
         let mid = at.y + h / 2.0;
         let value = well.text(well.get(&m.dynamics));
+        let on = (ink(dimmed), &crate::panel::widget::pad(m, &look)[..]);
         match well.label() {
             Some(label) => {
                 let left = Point::new(at.x + DYN_WELL_PAD, mid);
@@ -502,16 +503,16 @@ pub fn draw(frame: &mut Frame, o: Point, m: &Model, lit: Option<(Well, Tint)>, p
                     left,
                     Alignment::Left,
                     (LABEL_PX, LABEL_FACE),
-                    ink(dimmed),
+                    on,
                 );
                 let right = Point::new(at.x + w - DYN_WELL_PAD, mid);
                 let face = (VALUE_TEXT_PX, VALUE_TEXT_FACE);
-                text(frame, &value, right, Alignment::Right, face, ink(dimmed));
+                text(frame, &value, right, Alignment::Right, face, on);
             }
             None => {
                 let centre = Point::new(at.x + w / 2.0, mid);
                 let face = (VALUE_TEXT_PX, VALUE_TEXT_FACE);
-                text(frame, &value, centre, Alignment::Center, face, ink(dimmed));
+                text(frame, &value, centre, Alignment::Center, face, on);
             }
         }
     }
@@ -540,13 +541,20 @@ pub fn crossed(d: &BandDynamics) -> bool {
 }
 
 /// `s` at `px` in `font`, one line, its cap box centred on `at.y`, aligned on `at.x` by `align`
-/// (the block's well text rule).
-fn text(frame: &mut Frame, s: &str, at: Point, align: Alignment, face: (f32, Font), c: Color) {
+/// (the block's well text rule), in `c.0` drawn solid on the pad `c.1` ([`fade::solid_ink`]).
+fn text(
+    frame: &mut Frame,
+    s: &str,
+    at: Point,
+    align: Alignment,
+    face: (f32, Font),
+    c: (Color, &[Color]),
+) {
     let (px, font) = face;
     frame.fill_text(Text {
         content: s.to_owned(),
         position: at,
-        color: fade::ink(c),
+        color: fade::solid_ink(c.0, c.1),
         size: Pixels(px),
         line_height: LineHeight::Absolute(Pixels(px * CAP_HEIGHT_EM)),
         font,

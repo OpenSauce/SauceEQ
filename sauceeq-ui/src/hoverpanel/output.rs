@@ -22,6 +22,7 @@ use iced::{Color, Font, Pixels, Point, Radians, Rectangle, Size, Vector, border}
 
 use super::controls::Control;
 use crate::bar::output::gain_scale_text;
+use crate::panel::fade::solid_at;
 use crate::theme;
 
 /// The well's corners, px (`--r-btn` 8): the slider's well and the toggles.
@@ -296,10 +297,10 @@ fn draw_dial(frame: &mut Frame, d: &knob::Dial, alpha: f32) {
         frame.stroke(&ring(lo, hi), stroke(d.arc_colour));
     }
     let dot = Path::circle(d.dot, theme::KNOB_DEFAULT_DOT_PX);
-    frame.fill(&dot, fade(palette.ink_2, alpha));
+    frame.fill(&dot, solid_at(palette.ink_2, &[d.disc], alpha));
     frame.fill(
         &Path::circle(d.head, theme::KNOB_HEAD_PX),
-        fade(palette.ink, alpha),
+        solid_at(palette.ink, &[d.disc, d.arc_colour], alpha),
     );
     let label = knob::LABEL_TEXT.to_owned();
     let ink_2 = fade(palette.ink_2, alpha);
@@ -363,12 +364,13 @@ pub fn draw(
         frame.fill_rectangle(f.position(), f.size(), fade(palette.brand, alpha));
     }
     let mark = Path::circle(s.mark, theme::KNOB_DEFAULT_DOT_PX);
-    frame.fill(&mark, ink_2);
-    frame.fill(&Path::circle(s.head, theme::KNOB_HEAD_PX), ink);
+    frame.fill(&mark, solid_at(palette.ink_2, &[s.well.fill], alpha));
+    let head = solid_at(palette.ink, &[s.well.fill, palette.brand], alpha);
+    frame.fill(&Path::circle(s.head, theme::KNOB_HEAD_PX), head);
     for t in toggles(origin, look, pointed, pressed) {
         fill_well(frame, &t.well, alpha);
         let centre = t.well.rect.center();
-        let ink = fade(t.ink, alpha);
+        let ink = solid_at(t.ink, &[t.well.fill], alpha);
         let content = t.text.to_owned();
         frame.fill_text(text(
             content,

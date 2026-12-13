@@ -37,7 +37,7 @@ use sauceeq_dsp::units::{gain, q};
 use super::buttons::{self as b, PanelButton};
 use super::constants as k;
 use super::dynamics::wells;
-use super::fade::ink;
+use super::fade::{ink, solid_ink};
 use super::placement::{self, BASE_DIAMETER};
 use super::{Dims, KnobId, Model, dynamics, gesture};
 use crate::app::Message;
@@ -119,11 +119,13 @@ impl Panel {
         self
     }
 
-    /// The panel drawn at the fade value `fade` (`super::fade`): every part of the block — the
-    /// ground and its edge, the labels, wells, number block, value lines, the three knobs, the
-    /// dynamics section and its live bars, the text — at its own alpha × `fade`, one part at a
-    /// time (no group-opacity layer; parts pre-composited over the ground take it too). At 0 (or
-    /// below) nothing of the block is drawn; at 1 (or above) the block exactly as unfaded.
+    /// The panel drawn at the fade value `fade` (`super::fade`): every pad of the block — the
+    /// ground and its edge, the wells, number block and chips, the knobs' discs and arcs, the
+    /// dynamics section's live bars — and the ink straight on the ground (labels, value lines,
+    /// the live line) at its own alpha × `fade`, one part at a time (no group-opacity layer); the
+    /// ink on a pad (number, glyphs, words, knob marks) solid, in the colour one layer fading
+    /// over the plot ground gives it (`super::fade::solid`). At 0 (or below) nothing of the
+    /// block is drawn; at 1 (or above) the block exactly as unfaded.
     /// Drawing only: what the block takes is [`Panel::drawn_only`]'s.
     #[must_use]
     pub fn faded(mut self, fade: f32) -> Self {
@@ -299,7 +301,7 @@ fn tint(m: &Model) -> Color {
 /// [`tint`] at the palette's `panel_tint` (`--bc-tint-op`: dark 0.14, light 0), that α ×
 /// `--op-dim` ([`theme::DIM`]) while the shown band is bypassed. The block is filled with it
 /// (`chrome::draw_block`) and a dimmed knob's faded ground is drawn over it.
-fn ground(m: &Model) -> Color {
+pub(crate) fn ground(m: &Model) -> Color {
     let palette = theme::palette();
     let a = palette.panel_tint * if m.dims.bypassed { theme::DIM } else { 1.0 };
     mix(palette.panel_bg, tint(m), a)
@@ -1425,6 +1427,9 @@ fn draw_number_block(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
     let palette = theme::palette();
     let pop = tint(m);
     let colours = palette.number_block(m.accent, pop);
+    // Ink on the tile and on the steps drawn solid ([`solid_ink`]), the knock-out with it.
+    let (base, knock) = (ground(m), solid_ink(colours.ground, &[ground(m)]));
+    let on_tile = [base, colours.ground];
     let [x, y, w, h] = k::NUMBER_BLOCK;
     let tile = Point::new(o.x + x, o.y + y);
     let rounded = |at: Point, size: Size, r: f32| Path::rounded_rectangle(at, size, r.into());
@@ -1443,14 +1448,14 @@ fn draw_number_block(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
             at,
             size,
             stroke,
-            ink(colours.text),
-            ink(colours.ground),
+            solid_ink(colours.text, &on_tile),
+            knock,
         );
     } else {
         frame.fill_text(Text {
             content: b::nav_text(m.band, false),
             position: Point::new(tile.x + w / 2.0, tile.y + k::NUMBER_TEXT_TOP),
-            color: ink(colours.text),
+            color: solid_ink(colours.text, &on_tile),
             size: Pixels(k::NUMBER_TEXT_PX),
             line_height: LineHeight::Absolute(Pixels(k::NUMBER_TEXT_PX)),
             font: k::NUMBER_FACE,
@@ -1474,8 +1479,9 @@ fn draw_number_block(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
             Some(Lit::Pressed(b)) if b == button => Some(palette.well_press),
             _ => None,
         };
-        if let Some(a) = tinted {
-            frame.fill(&shape, ink(alpha(pop, a)));
+        let tint = alpha(pop, tinted.unwrap_or(0.0));
+        if tinted.is_some() {
+            frame.fill(&shape, ink(tint));
         }
         let g = k::STEP_GLYPH_PX;
         let box_at = Point::new(at.x + (sw - g) / 2.0, at.y + (sh - g) / 2.0);
@@ -1486,8 +1492,8 @@ fn draw_number_block(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
             box_at,
             size,
             stroke,
-            ink(colours.glyph),
-            ink(colours.ground),
+            solid_ink(colours.glyph, &[base, colours.ground, colours.step, tint]),
+            knock,
         );
     }
 }
@@ -1526,10 +1532,20 @@ fn draw_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>, link_on:
             box_at,
             size,
             stroke,
-            ink(look.glyph),
-            ink(look.fill),
+            solid_ink(look.glyph, &pad(m, &look)),
+            solid_ink(look.fill, &[ground(m)]),
         );
     }
+}
+
+/// The at-rest colours under ink on a well of `m`'s block drawn in `look`, bottom first: the
+/// block's ground, the well's fill, its tint (transparent: none).
+pub(crate) fn pad(m: &Model, look: &WellLook) -> [Color; 3] {
+    [
+        ground(m),
+        look.fill,
+        look.tint.unwrap_or(alpha(look.fill, 0.0)),
+    ]
 }
 
 /// The state of a toggle or segmented well of the dynamics (the switch, Auto, the detector):
@@ -1594,8 +1610,8 @@ fn draw_switch(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
         box_at,
         Size::new(g, g),
         stroke,
-        ink(look.glyph),
-        ink(look.fill),
+        solid_ink(look.glyph, &pad(m, &look)),
+        solid_ink(look.fill, &[ground(m)]),
     );
 }
 
@@ -1635,7 +1651,14 @@ fn draw_section(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
     let look = dyn_look(state, palette.ink, m);
     let (at, size) = well(frame, dynamics::Part::Auto, look);
     let centre = Point::new(at.x + size.width / 2.0, at.y + size.height / 2.0);
-    well_text(frame, k::DYN_AUTO, centre, Alignment::Center, look.glyph);
+    let under = pad(m, &look);
+    well_text(
+        frame,
+        k::DYN_AUTO,
+        centre,
+        Alignment::Center,
+        (look.glyph, &under),
+    );
     // The source and the detector.
     let source = [PanelButton::SourceInput, PanelButton::SourceSidechain];
     let look = dyn_look(dyn_state(&source, false, dimmed, lit), palette.ink, m);
@@ -1644,23 +1667,25 @@ fn draw_section(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
     let (input_w, sidechain_w) = dynamics::SOURCE_CELLS;
     let words = [(input, input_w), (sidechain, sidechain_w)];
     let chosen = usize::from(m.dynamics.sidechain);
-    draw_segmented(frame, (at, size), words, chosen, (dimmed, roles.dim_on));
+    let dim = (dimmed, roles.dim_on);
+    draw_segmented(frame, (at, size, pad(m, &look)), words, chosen, dim);
     let detector = [PanelButton::DetectorBand, PanelButton::DetectorFree];
     let look = dyn_look(dyn_state(&detector, false, dimmed, lit), palette.ink, m);
     let (at, size) = well(frame, dynamics::Part::Detector, look);
     let (band_w, free_w) = dynamics::DETECTOR_CELLS;
     let words = [(k::DYN_BAND, band_w), (k::DYN_FREE, free_w)];
     let chosen = usize::from(m.dynamics.free);
-    draw_segmented(frame, (at, size), words, chosen, (dimmed, roles.dim_on));
+    let dim = (dimmed, roles.dim_on);
+    draw_segmented(frame, (at, size, pad(m, &look)), words, chosen, dim);
 }
 
 /// A segmented well's cells inside its drawn well `(at, size)`: `words` with their cells'
 /// widths left to right; the `chosen` one a `--c-chip-on` chip inset 2, r 6, its word
 /// `--c-chip-on-text`, the other `--bc-text`. Dimmed (`dim.0`), the chip at `--op-dim`, its word
-/// `dim.1` (`--bc-dyn-dim-on`), the other `--bc-ink-dim`.
+/// `dim.1` (`--bc-dyn-dim-on`), the other `--bc-ink-dim`. `under`: the well's pad ([`pad`]).
 fn draw_segmented(
     frame: &mut Frame,
-    (at, size): (Point, Size),
+    (at, size, under): (Point, Size, [Color; 3]),
     words: [(&str, f32); 2],
     chosen: usize,
     (dimmed, dim_on): (bool, Color),
@@ -1676,15 +1701,13 @@ fn draw_segmented(
             let radius = crate::chrome::constants::DYN_SEG_RADIUS;
             let chip = Path::rounded_rectangle(chip_at, chip_size, radius.into());
             let fill = palette.bar_chip_on;
-            frame.fill(
-                &chip,
-                ink(if dimmed {
-                    alpha(fill, theme::DIM)
-                } else {
-                    fill
-                }),
-            );
+            frame.fill(&chip, ink(chip_fill(fill, dimmed)));
         }
+        let chip = if chosen {
+            chip_fill(palette.bar_chip_on, dimmed)
+        } else {
+            alpha(palette.bar_chip_on, 0.0)
+        };
         let ink = match (chosen, dimmed) {
             (true, false) => palette.bar_chip_on_text,
             (true, true) => dim_on,
@@ -1692,8 +1715,18 @@ fn draw_segmented(
             (false, true) => palette.panel_ink_dim,
         };
         let centre = Point::new(at.x + dx + cw / 2.0, at.y + size.height / 2.0);
-        well_text(frame, word, centre, Alignment::Center, ink);
+        let stack = [under[0], under[1], under[2], chip];
+        well_text(frame, word, centre, Alignment::Center, (ink, &stack));
         dx += cw;
+    }
+}
+
+/// The chosen cell's chip fill: `fill`, at `--op-dim` dimmed.
+fn chip_fill(fill: Color, dimmed: bool) -> Color {
+    if dimmed {
+        alpha(fill, theme::DIM)
+    } else {
+        fill
     }
 }
 
@@ -1721,6 +1754,7 @@ fn draw_wide_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
             frame.fill(&shape, ink(t));
         }
         let centre = o.y + k::WELL_CENTRE_Y;
+        let under = pad(m, &text);
         match well {
             WideWell::Shape => {
                 let (mw, mh) = k::SHAPE_MARK;
@@ -1733,12 +1767,12 @@ fn draw_wide_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
                     mark_at,
                     Size::new(mw, mh),
                     stroke,
-                    ink(mark_ink),
-                    ink(text.fill),
+                    solid_ink(mark_ink, &under),
+                    solid_ink(text.fill, &[ground(m)]),
                 );
                 let name_at = Point::new(at.x + k::SHAPE_NAME_DX, centre);
                 let name = m.shown.shape.name();
-                well_text(frame, name, name_at, Alignment::Left, text.glyph);
+                well_text(frame, name, name_at, Alignment::Left, (text.glyph, &under));
                 let g = k::SHAPE_CHEVRON_PX;
                 let box_at = Point::new(at.x + w - k::SHAPE_CHEVRON_PAD_R - g, centre - g / 2.0);
                 let chevron_ink = look(palette.ink_2).glyph;
@@ -1749,14 +1783,14 @@ fn draw_wide_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
                     box_at,
                     Size::new(g, g),
                     stroke,
-                    ink(chevron_ink),
-                    ink(text.fill),
+                    solid_ink(chevron_ink, &under),
+                    solid_ink(text.fill, &[ground(m)]),
                 );
             }
             WideWell::Slope => {
                 let line = Point::new(at.x + w / 2.0, at.y + h / 2.0 + k::SLOPE_TEXT_DROP);
                 let label = format_slope(m.shown.slope);
-                well_text(frame, &label, line, Alignment::Center, text.glyph);
+                well_text(frame, &label, line, Alignment::Center, (text.glyph, &under));
             }
         }
     }
@@ -1765,13 +1799,14 @@ fn draw_wide_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
 /// Text in a well: `s` in [`k::VALUE_TEXT_FACE`] at [`k::VALUE_TEXT_PX`], one line,
 /// its cap box (Nunito's cap height, [`CAP_HEIGHT_EM`]) centred on `at.y` — the clause places the
 /// shape name by its cap centre (y 21 ± 0.5) and the slope text by its ink (7 rows above, 6
-/// below), not by the line box — aligned on `at.x` by `align`; not snapped.
-fn well_text(frame: &mut Frame, s: &str, at: Point, align: Alignment, colour: Color) {
+/// below), not by the line box — aligned on `at.x` by `align`; not snapped. `(colour, under)`:
+/// the text's at-rest colour and the pad under it, the ink drawn solid ([`solid_ink`]).
+fn well_text(frame: &mut Frame, s: &str, at: Point, align: Alignment, ink: (Color, &[Color])) {
     let cap = k::VALUE_TEXT_PX * CAP_HEIGHT_EM;
     frame.fill_text(Text {
         content: s.to_owned(),
         position: at,
-        color: ink(colour),
+        color: solid_ink(ink.0, ink.1),
         size: Pixels(k::VALUE_TEXT_PX),
         line_height: LineHeight::Absolute(Pixels(cap)),
         font: k::VALUE_TEXT_FACE,

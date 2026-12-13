@@ -118,6 +118,9 @@ pub struct SceneState {
     /// pointer's move to [`SceneState::cursor`], its frames on synthetic instants. `None` (every
     /// other scene): the dots' and fills' fades drawn at rest (`graph::fades::Clock::settle`).
     pub fade: Option<Fade>,
+    /// A drawer caught mid-fade (`fade-*-panel-mid`): a click on its button, then one frame this
+    /// many 60 fps frames later; played after the settle (whose frames would run the fade out).
+    pub drawer: Option<(crate::hoverpanel::Which, f64)>,
 }
 
 /// A user action a scene replays, as the widgets publish it.
@@ -557,6 +560,15 @@ impl Scene {
                 app.block_fade.settle();
             }
             Some(fade) => play_fade(&mut app, fade, self.size),
+        }
+        if let Some((which, frames)) = self.state.drawer {
+            use crate::hoverpanel::Event;
+            let at = Instant::now();
+            use crate::app::Message;
+            use crate::hoverpanel::constants::FRAMES_PER_SECOND;
+            app.update(Message::HoverPanel(Event::Click { which, at }));
+            let at = at + Duration::from_secs_f64(frames / FRAMES_PER_SECOND);
+            app.update(Message::HoverPanel(Event::Tick { at }));
         }
         app
     }
@@ -1161,6 +1173,100 @@ pub fn fade_scenes() -> [Scene; 5] {
                 at,
                 ms: FADE_BLOCK_MID_MS,
             },
+        ),
+    ]
+}
+
+/// The deselecting background click of [`fade_ink_scenes`]' blocks (a fixture on the 1187 × 712
+/// plot, [`on_default_plot`]): high on the right, clear of every band's curve and fill.
+pub const FADE_INK_CLICK_AT: Point = Point::new(1000.0, 100.0);
+/// The ms after the deselecting click's first frame `fade-block-curve-quarter` is drawn at: the
+/// band controls a quarter in (t 0.25).
+pub const FADE_BLOCK_QUARTER_MS: u64 = 665;
+/// The 60 fps frames after the opening click the `fade-*-panel-mid` drawers are drawn at: α 0.5
+/// (the analyzer's α rises 1/11 a frame, the output's 1/10: `hoverpanel::machine`).
+pub const DRAWER_MID_FRAMES: (f64, f64) = (5.5, 5.0);
+
+/// The mid-fade scenes of the ink on the pads (each also drawn light, `catch_up::LIGHT_IDS`):
+/// - `fade-block-dyn-mid`: `panel-dyn-moving`'s dynamic Bell (band 2: Auto on, Input and Band
+///   chosen, the switch engaged) deselected by a background click, at [`FADE_BLOCK_MID_MS`];
+/// - `fade-block-multi-mid`: `BELL1` and a Bell at 4 kHz, −4 dB, Q 1.5 both selected (the
+///   several-bands mark), deselected, at [`FADE_BLOCK_MID_MS`];
+/// - `fade-block-curve-mid`, `fade-block-curve-quarter`: `BELL1` and a Low Shelf at 700 Hz,
+///   −20 dB, Q 0.7, band 1 selected: the summed curve runs through the number; deselected, at
+///   t 0.5 and t 0.25 ([`FADE_BLOCK_QUARTER_MS`]): where a bright curve crosses solid ink;
+/// - `fade-analyzer-panel-mid`: `analyzer-panel-open` (Pre and Post on) at α 0.5;
+/// - `fade-output-panel-mid`: the output drawer, gain +36 dB, Phase invert and Auto gain on
+///   (`output-panel-gain-max`, `output-panel-toggles-on`), Depth 150 % (the slider's head on its
+///   fill), at α 0.5.
+#[must_use]
+pub fn fade_ink_scenes() -> Vec<Scene> {
+    use crate::hoverpanel::Which;
+    let block = |id, mut scene: Scene, ms| {
+        let range = scene.state.snapshot.display_range;
+        let at = on_default_plot(&Regions::PRODUCT, FADE_INK_CLICK_AT, range);
+        scene.id = id;
+        scene.state.cursor = Some(at);
+        scene.state.fade = Some(Fade::Click { at, ms });
+        scene
+    };
+    let with = |second: BandSlot, selection: Vec<BandId>| {
+        let mut snapshot = bell1_snapshot();
+        snapshot.bands[1] = second;
+        Scene {
+            id: "",
+            size: PRODUCT_SIZE,
+            scale: 1.0,
+            state: SceneState {
+                snapshot,
+                selection,
+                ..SceneState::default()
+            },
+            demo: None,
+            regions: &Regions::PRODUCT,
+        }
+    };
+    let multi = with(
+        band(Shape::Bell, 12.0, 4000.0, -4.0, 1.5),
+        vec![band_id(0), band_id(1)],
+    );
+    let curve = || {
+        with(
+            band(Shape::LowShelf, 12.0, 700.0, -20.0, 0.7),
+            vec![band_id(0)],
+        )
+    };
+    let drawer = |id, mut scene: Scene, which, frames| {
+        scene.id = id;
+        scene.state.steps.clear();
+        scene.state.drawer = Some((which, frames));
+        scene
+    };
+    let mut output = catch_up::output_panel_toggles_on();
+    output.state.snapshot.output.gain_db = crate::backend::params::OUTPUT_GAIN_MAX_DB;
+    output.state.snapshot.output.gain_scale = 1.5;
+    let (analyzer_frames, output_frames) = DRAWER_MID_FRAMES;
+    let mid = FADE_BLOCK_MID_MS;
+    vec![
+        block(
+            "fade-block-dyn-mid",
+            panel_dyn::scene("panel-dyn-moving"),
+            mid,
+        ),
+        block("fade-block-multi-mid", multi, mid),
+        block("fade-block-curve-mid", curve(), mid),
+        block("fade-block-curve-quarter", curve(), FADE_BLOCK_QUARTER_MS),
+        drawer(
+            "fade-analyzer-panel-mid",
+            analyzer_panel_open(),
+            Which::Analyzer,
+            analyzer_frames,
+        ),
+        drawer(
+            "fade-output-panel-mid",
+            output,
+            Which::Output,
+            output_frames,
         ),
     ]
 }
@@ -2475,6 +2581,7 @@ pub fn all() -> Vec<Scene> {
     .into_iter()
     .chain(dyn_scenes())
     .chain(fade_scenes())
+    .chain(fade_ink_scenes())
     .chain(catch_up::scenes())
     .chain(scale::scenes())
     .collect()
@@ -3105,6 +3212,37 @@ pub fn by_id(id: &str) -> Option<Scene> {
 mod tests {
     use super::*;
     use crate::regions::Regions;
+
+    /// The ink fade scenes catch their fades where their ids say: the blocks at t 0.5 (615 ms
+    /// after the deselecting click's first frame) and 0.25 (665 ms), the drawers at α 0.5.
+    #[test]
+    fn fade_ink_scenes_catch_the_fades_mid_way() {
+        use crate::hoverpanel::Which;
+        let want = [
+            ("fade-block-dyn-mid", None, 0.5),
+            ("fade-block-multi-mid", None, 0.5),
+            ("fade-block-curve-mid", None, 0.5),
+            ("fade-block-curve-quarter", None, 0.25),
+            ("fade-analyzer-panel-mid", Some(Which::Analyzer), 0.5),
+            ("fade-output-panel-mid", Some(Which::Output), 0.5),
+        ];
+        let scenes = fade_ink_scenes();
+        assert_eq!(scenes.len(), want.len());
+        for (scene, (id, drawer, value)) in scenes.iter().zip(want) {
+            assert_eq!(scene.id, id);
+            let app = scene.app();
+            let got = match drawer {
+                None => app.panel_fade(),
+                Some(which) => app.hover.panels().shown(which).unwrap_or(0.0),
+            };
+            assert!((got - value).abs() < 1e-4, "{id}: {got}, want {value}");
+            if drawer.is_some() {
+                assert_eq!(app.panel_fade(), 0.0, "{id}: no band controls");
+            } else {
+                assert!(app.state().selection.bands().is_empty(), "{id}: deselected");
+            }
+        }
+    }
 
     /// `size-list-open` has the size list open from the grip, where its rule puts
     /// it — right edge W − 4 = 1308, bottom H − 24 = 644 (2 px above the product's 21 × 22 grip

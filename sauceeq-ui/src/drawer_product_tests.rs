@@ -301,3 +301,285 @@ fn drawer_roles() {
         });
     }
 }
+
+/// The drawers' ink during a fade (#85, part 1): `drawer_ink_fades_as_one_layer`.
+#[cfg(feature = "render")]
+mod ink_fade {
+    use iced::Vector;
+
+    use super::*;
+
+    /// A drawer as the layer draws it: the block at `alpha`, then its inside (no pointer, no press).
+    struct OneDrawer {
+        which: Which,
+        rect: Rectangle,
+        alpha: f32,
+    }
+
+    impl canvas::Program<()> for OneDrawer {
+        type State = ();
+
+        fn draw(
+            &self,
+            _state: &(),
+            renderer: &Renderer,
+            _theme: &Theme,
+            bounds: Rectangle,
+            _cursor: mouse::Cursor,
+        ) -> Vec<Geometry> {
+            use crate::hoverpanel::{analyzer, output};
+            let mut frame = canvas::Frame::new(renderer, bounds.size());
+            Block::at(self.rect, self.alpha).draw(&mut frame);
+            match self.which {
+                Which::Analyzer => {
+                    analyzer::draw(
+                        &mut frame,
+                        self.rect,
+                        &analyzer_look(),
+                        self.alpha,
+                        None,
+                        None,
+                    );
+                }
+                Which::Output => {
+                    output::draw(
+                        &mut frame,
+                        self.rect,
+                        &output_look(),
+                        self.alpha,
+                        None,
+                        None,
+                    );
+                }
+            }
+            vec![frame.into_geometry()]
+        }
+    }
+
+    /// The analyzer drawer's defaults: Pre and Post on.
+    fn analyzer_look() -> crate::hoverpanel::analyzer::AnalyzerLook {
+        crate::hoverpanel::analyzer::AnalyzerLook {
+            pre: true,
+            post: true,
+            ..Default::default()
+        }
+    }
+
+    /// The output drawer at +36 dB with Phase invert, Auto gain and Meter on, Depth 150 % (the
+    /// slider's head on its brand fill).
+    fn output_look() -> crate::hoverpanel::output::OutputLook {
+        crate::hoverpanel::output::OutputLook {
+            gain_db: crate::backend::params::OUTPUT_GAIN_MAX_DB,
+            gain_scale: 1.5,
+            phase_invert: true,
+            auto_gain: true,
+            metering: true,
+        }
+    }
+
+    /// The RGBA frame of `which`'s drawer at `alpha` over the flat `ground` at 1187 × 712.
+    fn render_drawer(which: Which, alpha: f32, ground: Color) -> Vec<u8> {
+        use iced::advanced::renderer::Style;
+        theme::load_fonts();
+        let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
+            theme::FONT,
+            Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let rect = drawer(which, DEFAULT);
+        let program = OneDrawer { which, rect, alpha };
+        let element: Element<'_, (), Theme, Renderer> = Canvas::new(program)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        let mut ui = UserInterface::build(element, DEFAULT, Cache::default(), &mut renderer);
+        let style = Style {
+            text_color: Color::WHITE,
+        };
+        ui.draw(
+            &mut renderer,
+            &Theme::Dark,
+            &style,
+            mouse::Cursor::Unavailable,
+        );
+        renderer.screenshot(Size::new(1187, 712), 1.0, ground)
+    }
+
+    /// The solid inks of `which`'s drawer (in the palette in effect), their pads read off `shown`.
+    fn drawer_inks(
+        which: Which,
+        shown: &[u8],
+        mode: Mode,
+    ) -> Vec<crate::panel::fade_ink_tests::Ink> {
+        use crate::hoverpanel::controls::Control;
+        use crate::hoverpanel::{analyzer, output};
+        use crate::panel::fade_ink_tests::{Ink, R_PAD, rgb8};
+        let palette = theme::palette();
+        let rect = drawer(which, DEFAULT);
+        let o = rect.position();
+        let read = |x: f32, y: f32| px(shown, DEFAULT.width, x.floor(), y.floor());
+        let mut out = Vec::new();
+        let mut add = |what: String, r: Rectangle, inset: f32, ink: Color, pad: [u8; 3], floor| {
+            let (x0, y0) = ((r.x + inset) as i32, (r.y + inset) as i32);
+            let (x1, y1) = (
+                (r.x + r.width - inset) as i32,
+                (r.y + r.height - inset) as i32,
+            );
+            out.push(Ink {
+                what: format!("{mode:?} {which:?} {what}"),
+                rect: (x0, y0, x1, y1),
+                ink: rgb8(ink),
+                pad,
+                residue: R_PAD,
+                floor,
+            });
+        };
+        let probe = |r: Rectangle| read(r.x + 3.0, r.y + r.height / 2.0);
+        match which {
+            Which::Analyzer => {
+                let look = analyzer_look();
+                for control in [Control::Pre, Control::Post] {
+                    let area = control.area();
+                    let well = Rectangle::new(o + Vector::new(area.x, area.y), area.size());
+                    let ink = analyzer::well_colours(&look, control, None, None).glyph;
+                    add(
+                        format!("{control:?}"),
+                        well,
+                        3.0,
+                        ink,
+                        probe(well),
+                        Some(30.0),
+                    );
+                }
+                for row in analyzer::rows::rows(o, &look, None, None) {
+                    let (well, pad) = (row.well, probe(row.well));
+                    // The value left of the chevron's box, the chevron in its box (+ 2).
+                    let value = Rectangle::new(
+                        well.position(),
+                        Size::new(row.chevron.x - well.x, well.height),
+                    );
+                    let what = format!("{:?} value", row.setting);
+                    add(what, value, 3.0, row.value_ink, pad, None);
+                    let c = row.chevron;
+                    let chevron = Rectangle::new(
+                        c.position() - Vector::new(2.0, 2.0),
+                        Size::new(c.width + 4.0, c.height + 4.0),
+                    );
+                    let what = format!("{:?} chevron", row.setting);
+                    add(what, chevron, 0.0, row.chevron_ink, pad, None);
+                }
+            }
+            Which::Output => {
+                let look = output_look();
+                let d = output::knob::dial(o, look.gain_db, None);
+                let disc =
+                    Rectangle::new(d.centre - Vector::new(25.0, 25.0), Size::new(51.0, 51.0));
+                add(
+                    "head".into(),
+                    disc,
+                    0.0,
+                    palette.ink,
+                    rgb8(d.arc_colour),
+                    Some(30.0),
+                );
+                let s = output::slider(o, &look, None, None);
+                let head = Rectangle::new(s.head - Vector::new(8.0, 8.0), Size::new(17.0, 17.0));
+                let fill = (mode == Mode::Dark).then_some(30.0);
+                add(
+                    "slider head".into(),
+                    head,
+                    0.0,
+                    palette.ink,
+                    rgb8(palette.brand),
+                    fill,
+                );
+                for t in output::toggles(o, &look, None, None) {
+                    let r = t.well.rect;
+                    add(
+                        format!("{:?}", t.control),
+                        r,
+                        3.0,
+                        t.ink,
+                        probe(r),
+                        Some(30.0),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// The drawers' ink fades as one layer (#85, part 1; the band controls' tests 2 – 4 in
+    /// `panel::fade_ink_tests`): the analyzer drawer (defaults, Pre and Post on) and the output drawer
+    /// (+36 dB, Phase invert on, Depth 150 %) at α 1 and α ½ over the plot ground, both modes — inside each solid
+    /// ink one layer ± 1 (today's per-part value misses, by ≥ 30 on the engaged wells and the arcs);
+    /// its edges its ink mixed with its pad as drawn ± 2; a well's pixel clear of ink the per-part
+    /// composite of the block and the well ± 2; and at α 0 every pixel the ground (`--c-ink` here,
+    /// not the plot's: nothing may be drawn in the plot's colour either).
+    #[test]
+    fn drawer_ink_fades_as_one_layer() {
+        use crate::panel::fade_ink_tests::{Check, Frames, T, check};
+        for mode in [Mode::Dark, Mode::Light] {
+            theme::in_mode(mode, || {
+                let p = theme::palette();
+                let ground = rgb8(p.display_bg_mid);
+                for which in [Which::Analyzer, Which::Output] {
+                    // At α 0 nothing, over a ground other than the plot's too (an ink drawn
+                    // opaque in the plot's colour would show there).
+                    let other = p.ink;
+                    let gone = render_drawer(which, 0.0, other);
+                    assert!(
+                        gone.chunks(4).all(|q| q[..3] == rgb8(other)),
+                        "{mode:?} {which:?}: α 0 draws nothing"
+                    );
+                    let plot = p.display_bg_mid;
+                    let (shown, mid) = (
+                        render_drawer(which, 1.0, plot),
+                        render_drawer(which, T, plot),
+                    );
+                    let f = Frames {
+                        shown: &shown,
+                        mid: &mid,
+                        width: DEFAULT.width as i32,
+                        ground,
+                    };
+                    for ink in drawer_inks(which, &shown, mode) {
+                        let inside = check(&f, &ink, Check::Inside);
+                        let edges = check(&f, &ink, Check::Edges);
+                        println!("{}: {inside:?} {edges:?}", ink.what);
+                    }
+                    // A well's pixel clear of ink: the block at α ½ then the engaged well at α ½.
+                    let o = drawer(which, DEFAULT).position();
+                    let well = match which {
+                        Which::Analyzer => {
+                            let a = crate::hoverpanel::controls::Control::Pre.area();
+                            Rectangle::new(o + Vector::new(a.x, a.y), a.size())
+                        }
+                        Which::Output => {
+                            let look = output_look();
+                            let toggles = crate::hoverpanel::output::toggles(o, &look, None, None);
+                            toggles.first().expect("a toggle").well.rect
+                        }
+                    };
+                    let at = (well.x + 3.0, (well.y + well.height / 2.0).floor());
+                    let got = px(&mid, DEFAULT.width, at.0, at.1).map(f32::from);
+                    let per_part = [p.hoverpanel_fill, p.bar_chip_on].iter().fold(
+                        ground.map(f32::from),
+                        |b, c| {
+                            let a = c.a * T;
+                            let c = rgb8(*c).map(f32::from);
+                            [0, 1, 2].map(|i| (a * c[i] + (1.0 - a) * b[i]).round())
+                        },
+                    );
+                    for i in 0..3 {
+                        assert!(
+                            (got[i] - per_part[i]).abs() <= 2.0,
+                            "{mode:?} {which:?} the well per part: {got:?} vs {per_part:?}"
+                        );
+                    }
+                }
+            });
+        }
+    }
+}

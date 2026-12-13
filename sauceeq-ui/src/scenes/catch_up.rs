@@ -332,7 +332,7 @@ pub fn scenes() -> Vec<Scene> {
 }
 
 /// The scenes the light renders are written for: existing scenes and this file's, by id.
-pub const LIGHT_IDS: [&str; 8] = [
+pub const LIGHT_IDS: [&str; 15] = [
     "preset-list-open",
     "preset-save-failed",
     "preset-delete-confirm",
@@ -341,6 +341,13 @@ pub const LIGHT_IDS: [&str; 8] = [
     "output-panel-open",
     "about-view",
     "panel-slope-fractional",
+    "fade-block-mid",
+    "fade-block-dyn-mid",
+    "fade-block-multi-mid",
+    "fade-block-curve-mid",
+    "fade-block-curve-quarter",
+    "fade-analyzer-panel-mid",
+    "fade-output-panel-mid",
 ];
 
 /// Writes `sauceeq-ui/scenes/<id>/light-sauceeq.png` for each of [`LIGHT_IDS`]: the scene drawn in

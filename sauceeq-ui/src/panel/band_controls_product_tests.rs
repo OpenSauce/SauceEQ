@@ -5586,8 +5586,8 @@ mod c8 {
     }
 }
 
-/// The band controls' fade drawn part by part (`panel::fade`), through the product app, both
-/// modes, 615 ms after the deselecting click's first frame (k 0.5): (a) a pixel of the block's
+/// The band controls' fade, the pads drawn part by part (`panel::fade`), through the product
+/// app, both modes, 615 ms after the deselecting click's first frame (k 0.5): (a) a pixel of the block's
 /// ground with no part over it (the bare point, block-local (436, 63)) reads 0.5 · the ground +
 /// 0.5 · the display's pixel (± 2 levels); (b) the FREQ label's pixel of most contrast and (c)
 /// the FREQ knob's ring pixel nearest the band's accent (its value arc) differ from the full block

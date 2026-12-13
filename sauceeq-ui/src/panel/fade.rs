@@ -16,8 +16,11 @@
 //! - **Every other way** a selection comes or goes, and a new selection during a hold or a fade:
 //!   at once. A right press off any band during the hold or the fade-out ends the block at once.
 //!
-//! Every fade is linear. The block is drawn part by part at each part's own alpha × the value
-//! ([`drawn_at`], [`ink`]): there is no group-opacity layer.
+//! Every fade is linear. The block's pads (its ground and edge, wells, tiles, chips, discs and
+//! arcs) are drawn part by part at each part's own alpha × the value ([`drawn_at`], [`ink`]): there
+//! is no group-opacity layer. The ink on a pad (numbers, glyphs, words, knob marks) is drawn solid
+//! ([`solid`], [`solid_ink`]): inside it the pixel is what one layer fading over the plot ground
+//! shows; over a line or curve crossing it the ink shows that ground until the fade ends.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -25,6 +28,7 @@ use std::time::{Duration, Instant};
 use iced::Color;
 use sauceeq_dsp::band::{BandId, MAX_BANDS};
 
+use crate::chrome::draw::{alpha, mix};
 use crate::graph::fades::{Input, Timed, rise};
 use crate::model::EqState;
 
@@ -294,6 +298,39 @@ pub fn drawn() -> f32 {
 #[must_use]
 pub fn ink(c: Color) -> Color {
     faded(c, drawn())
+}
+
+/// The solid colour ink `ink` is drawn in, at α 1, so that inside it the pixel is what one layer
+/// fading at `t` over the flat `ground` shows: `t` × `ink` over `under` over `ground` + (1 − `t`) ×
+/// `ground` (source-over in sRGB values, as the renderers blend). `under`: the at-rest colours
+/// under it inside the element, bottom first; they count only for an ink below α 1. `t` ≥ 1:
+/// `ink` unchanged; `t` ≤ 0: transparent (nothing drawn, as the pads at α 0).
+#[must_use]
+pub fn solid(ink: Color, under: &[Color], ground: Color, t: f32) -> Color {
+    if t >= 1.0 {
+        return ink;
+    }
+    if t <= 0.0 {
+        return alpha(ink, 0.0);
+    }
+    let over = |b: Color, c: Color| mix(b, alpha(c, 1.0), c.a);
+    let base = alpha(ground, 1.0);
+    let flat = under.iter().chain([&ink]).fold(base, |b, &c| over(b, c));
+    mix(base, flat, t)
+}
+
+/// [`solid`] at the fade value in effect ([`drawn`]) over the plot ground: the band controls'
+/// form of [`ink`] for ink on a pad.
+#[must_use]
+pub fn solid_ink(ink: Color, under: &[Color]) -> Color {
+    solid_at(ink, under, drawn())
+}
+
+/// [`solid`] at `t` over the plot ground (`display_bg_mid`, flat in both modes: the ground the
+/// block and the drawers fade over): the knobs' and the drawers' form.
+#[must_use]
+pub fn solid_at(ink: Color, under: &[Color], t: f32) -> Color {
+    solid(ink, under, crate::theme::palette().display_bg_mid, t)
 }
 
 /// `c` at its own alpha × `k`; unchanged at `k` ≥ 1.

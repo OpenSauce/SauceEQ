@@ -22,6 +22,7 @@ use crate::glyphs::{self, StrokeRule};
 use crate::graph::draw::scales::CAP_HEIGHT_EM;
 use crate::hoverpanel::controls::{Control, Setting};
 use crate::panel::constants::{VALUE_TEXT_FACE, VALUE_TEXT_PX};
+use crate::panel::fade::solid_at;
 use crate::theme;
 
 /// The four rows, top to bottom (the design: "in the order Range, Resolution, Speed, Tilt").
@@ -245,7 +246,7 @@ pub fn draw(
         frame.fill_text(Text {
             content: row.value.into_owned(),
             position: row.value_at,
-            color: fade(row.value_ink, alpha),
+            color: solid_at(row.value_ink, &[row.fill], alpha),
             size: Pixels(VALUE_TEXT_PX),
             line_height: LineHeight::Absolute(Pixels(cap)),
             font: VALUE_TEXT_FACE,
@@ -259,8 +260,8 @@ pub fn draw(
             row.chevron.position(),
             row.chevron.size(),
             stroke,
-            fade(row.chevron_ink, alpha),
-            fade(row.fill, alpha),
+            solid_at(row.chevron_ink, &[row.fill], alpha),
+            solid_at(row.fill, &[], alpha),
         );
     }
 }

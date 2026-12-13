@@ -24,6 +24,8 @@ pub mod widget;
 
 #[cfg(test)]
 pub(crate) mod band_controls_product_tests;
+#[cfg(all(test, feature = "render"))]
+pub(crate) mod fade_ink_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

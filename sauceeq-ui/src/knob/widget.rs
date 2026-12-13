@@ -436,9 +436,11 @@ impl<'a, Message> Knob<'a, Message> {
         self
     }
 
-    /// The knob drawn at the band controls' fade value `fade` (`crate::panel::fade`): every
-    /// colour it paints — the disc and track pre-composited over the ground included — at its own
-    /// alpha × `fade`; at 1 (the default) exactly as unfaded. Drawing only.
+    /// The knob drawn at the band controls' fade value `fade` (`crate::panel::fade`): the disc,
+    /// track, arc and label — the disc and track pre-composited over the ground included — at
+    /// their own alpha × `fade`; the marks (default dot, head) solid, in the colour one layer
+    /// fading over the plot ground gives them (`crate::panel::fade::solid`); at 1 (the default)
+    /// exactly as unfaded. Drawing only.
     #[must_use]
     pub fn faded(mut self, fade: f32) -> Self {
         self.fade = fade;
@@ -806,8 +808,10 @@ fn draw_knob(frame: &mut Frame, g: &KnobGeometry, look: &Look<'_>, value: f64) {
     let c = g.centre;
     let palette = theme::palette();
     let dim = look.dimmed;
-    // Every colour painted, at its own alpha × the band controls' fade value.
+    // Every colour painted, at its own alpha × the band controls' fade value; the marks solid
+    // over the plot ground (`solid`).
     let ink = |colour: Color| crate::panel::fade::faded(colour, look.fade);
+    let solid = |c: Color, under: &[Color]| crate::panel::fade::solid_at(c, under, look.fade);
     // The faded ground: each part at `--op-dim` over the flat block (the layer is
     // opaque inside, so each part's own colour over the block is exact).
     let ground = |colour: Color| {
@@ -869,10 +873,12 @@ fn draw_knob(frame: &mut Frame, g: &KnobGeometry, look: &Look<'_>, value: f64) {
     // dimmed rule names it; in the bypassed group over the disc, and over the track where its
     // outline mapped onto the track's band lies; else in its own colour.
     let mark = |frame: &mut Frame, at: Point, r: f32, colour: Color, dimmed: bool| {
+        let on_disc = [look.ground, ground(disc)];
         if dimmed {
-            frame.fill(&Path::circle(at, r), ink(palette.panel_ink_dim));
+            frame.fill(&Path::circle(at, r), solid(palette.panel_ink_dim, &on_disc));
         } else if group {
-            frame.fill(&Path::circle(at, r), ink(over(disc, colour, theme::DIM)));
+            let on = over(disc, colour, theme::DIM);
+            frame.fill(&Path::circle(at, r), solid(on, &on_disc));
             let on_track = Path::new(|b| {
                 for i in 0..GROUP_OUTLINE_POINTS {
                     let t = i as f32 / GROUP_OUTLINE_POINTS as f32 * std::f32::consts::TAU;
@@ -886,9 +892,10 @@ fn draw_knob(frame: &mut Frame, g: &KnobGeometry, look: &Look<'_>, value: f64) {
                 }
                 b.close();
             });
-            frame.fill(&on_track, ink(over(track, colour, theme::DIM)));
+            let on = over(track, colour, theme::DIM);
+            frame.fill(&on_track, solid(on, &[look.ground, disc, track]));
         } else {
-            frame.fill(&Path::circle(at, r), ink(colour));
+            frame.fill(&Path::circle(at, r), solid(colour, &on_disc));
         }
     };
     let polar = |deg: f64, radius: f32| {

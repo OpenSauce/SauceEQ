@@ -30,6 +30,7 @@ use super::controls::{Control, Setting};
 use crate::backend::{AnalyzerRange, AnalyzerResolution, AnalyzerSpeed};
 use crate::bar::draw::{TEXT_FACE, TEXT_PX};
 use crate::bar::layout::TEXT_ROWS;
+use crate::panel::fade::solid_at;
 use crate::panel::widget::{Tint, WellLook, WellState, well_look};
 use crate::theme;
 
@@ -157,7 +158,7 @@ pub fn draw(
         frame.fill_text(Text {
             content: text.to_owned(),
             position: Point::new(at.x + area.width / 2.0, top),
-            color: fade(colours.glyph),
+            color: solid_at(colours.glyph, &[colours.fill], alpha),
             size: Pixels(TEXT_PX),
             line_height: LineHeight::Absolute(Pixels(TEXT_ROWS)),
             font: TEXT_FACE,

@@ -337,3 +337,65 @@ fn a_right_press_during_the_hold_or_the_fade_ends_the_block() {
         assert!(!f.animating(), "{ms:?}: no frames");
     }
 }
+
+/// `rgb` in 0 … 255 at alpha `a`.
+fn c8(rgb: [f32; 3], a: f32) -> Color {
+    Color::from_rgba(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0, a)
+}
+
+/// `got` is the opaque `want` (0 … 255 per channel) within 0.01 of a level.
+fn is_rgb(got: Color, want: [f32; 3], what: &str) {
+    let got8 = [got.r, got.g, got.b].map(|v| v * 255.0);
+    let off = (0..3)
+        .map(|i| (got8[i] - want[i]).abs())
+        .fold(0.0, f32::max);
+    assert!(
+        off < 0.01 && got.a == 1.0,
+        "{what}: {got8:?} a {} want {want:?}",
+        got.a
+    );
+}
+
+/// The solid ink (85a, the spec's test 1) is the one-layer colour, by hand from the numbers:
+/// an opaque ink (200, 100, 50) over the ground (10, 10, 10) at t 0.5 is (105, 55, 30) and at
+/// t 0.25 (57.5, 32.5, 20), α 1; at t 1 and above the ink itself, at t 0 and below transparent;
+/// an ink at α 0.6 over the pad (40, 60, 80) is (136, 84, 62) at rest, so at t 0.5 (73, 47, 36);
+/// `solid_ink` inside a draw at 0.5 is over the plot ground, dark #0B0B0B.
+#[test]
+fn solid_is_the_one_layer_colour() {
+    let (ink, ground) = (c8([200.0, 100.0, 50.0], 1.0), c8([10.0, 10.0, 10.0], 1.0));
+    is_rgb(solid(ink, &[], ground, 0.5), [105.0, 55.0, 30.0], "t 0.5");
+    is_rgb(solid(ink, &[], ground, 0.25), [57.5, 32.5, 20.0], "t 0.25");
+    let pad = c8([40.0, 60.0, 80.0], 1.0);
+    is_rgb(
+        solid(ink, &[pad], ground, 0.5),
+        [105.0, 55.0, 30.0],
+        "opaque: no pad",
+    );
+    for t in [1.0, 1.5] {
+        assert_eq!(solid(ink, &[pad], ground, t), ink, "t {t}: the ink itself");
+    }
+    for t in [0.0, -1.0] {
+        assert_eq!(solid(ink, &[pad], ground, t).a, 0.0, "t {t}: nothing drawn");
+    }
+    let thin = c8([200.0, 100.0, 50.0], 0.6);
+    is_rgb(
+        solid(thin, &[pad], ground, 0.5),
+        [73.0, 47.0, 36.0],
+        "α 0.6 on its pad",
+    );
+    // Two pads, the lower one covered by the opaque upper one: only the upper counts.
+    let lower = c8([250.0, 0.0, 0.0], 1.0);
+    is_rgb(
+        solid(thin, &[lower, pad], ground, 0.5),
+        [73.0, 47.0, 36.0],
+        "bottom first",
+    );
+    // Over the plot ground: dark #0B0B0B (the default palette; light: `fade_ink_tests`).
+    drawn_at(0.5, || {
+        let want = [0, 1, 2].map(|i| 0.5 * [200.0, 100.0, 50.0][i] + 0.5 * 11.0);
+        is_rgb(solid_ink(ink, &[pad]), want, "solid_ink");
+        is_rgb(solid_at(ink, &[pad], 0.5), want, "solid_at");
+    });
+    assert_eq!(solid_ink(ink, &[pad]), ink, "outside a draw, unchanged");
+}
