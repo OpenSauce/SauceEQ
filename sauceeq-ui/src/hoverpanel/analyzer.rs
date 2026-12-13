@@ -18,6 +18,8 @@ pub mod freeze;
 pub mod rows;
 #[cfg(test)]
 mod rows_tests;
+#[cfg(test)]
+mod scale_tests;
 
 use iced::alignment::Vertical;
 use iced::widget::canvas::{Frame, Path, Text};
@@ -147,16 +149,20 @@ pub fn draw(
         if let Some(tint) = colours.tint {
             frame.fill(&shape, fade(tint));
         }
-        let centre = Point::new(at.x + area.width / 2.0, at.y + area.height / 2.0);
+        // The line box centred on the well, its top on the whole row it starts in: the renderer
+        // truncates a glyph's device y, so a top on a fraction of a row (46 − 8.46 / 2 = 41.77)
+        // would land `fraction × scale` rows higher at each scale; from row 41 it is 41 × the
+        // scale at every scale, and at 100 % the same row as before.
+        let top = (at.y + area.height / 2.0 - TEXT_ROWS / 2.0).floor();
         frame.fill_text(Text {
             content: text.to_owned(),
-            position: centre,
+            position: Point::new(at.x + area.width / 2.0, top),
             color: fade(colours.glyph),
             size: Pixels(TEXT_PX),
             line_height: LineHeight::Absolute(Pixels(TEXT_ROWS)),
             font: TEXT_FACE,
             align_x: Alignment::Center,
-            align_y: Vertical::Center,
+            align_y: Vertical::Top,
             ..Text::default()
         });
     }
