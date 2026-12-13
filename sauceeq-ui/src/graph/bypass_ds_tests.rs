@@ -469,8 +469,8 @@ fn painted(size: Size, draw: impl Fn(&mut Frame)) -> Rendered {
 /// curve — and the flat line over the group, on `bypassed-set5`, item by item through the band
 /// canvas's own draw functions:
 /// - the shaped summed curve: `top_at` at the band canvas's bypassed factor
-///   (`bypass_factor(true)`) against the same shaped curve at full α (`curves::draw_composite` at
-///   k = 1) over what lies beneath it (the display's ground and the 0 dB line at its α × 0.38) —
+///   (`bypass_factor(true)`) against the same shaped curve at full α (`curves::draw_composite`'s
+///   look at k = 1, stroked uncut as below α 1) over what lies beneath it (the display's ground and the 0 dB line at its α × 0.38) —
 ///   every pixel the curve covers = 0.38 · full + 0.62 · bare ± 1 per channel, bare the frame
 ///   without the curve; off the curve `top_at` draws nothing over `bare`;
 /// - the 0 dB line: where the shaped curve leaves it, it draws alone at its α × 0.38 =
@@ -492,9 +492,26 @@ fn bypassed_top_per_item() {
         let flat = |f: &mut Frame| draw::curves::draw_composite_flat(f, &layout, &curves, dim, k);
         f.with_clip(layout.plot(), flat);
     };
+    // The shaped curve at full α, drawn as `top_at` draws it below α 1: not cut at the meter
+    // tracks' rows (`curves::stroke_translucent`). `draw_composite` at k = 1 cuts the stroke there
+    // (two strokes meet on the seam rows and round their own coverage), so it is no reference for
+    // a seam pixel of the one stroke drawn at α × 0.38 (#74).
     let shaped = |f: &mut Frame, k: f32| {
-        let shaped = |f: &mut Frame| draw::curves::draw_composite(f, &layout, &curves, dim, k);
-        f.with_clip(layout.plot(), shaped);
+        let points = curves
+            .xs
+            .iter()
+            .copied()
+            .zip(curves.composite.iter().copied());
+        let look = draw::curves::composite_look(dim);
+        let look = draw::curves::CurveLook {
+            colour: draw::curves::faded(look.colour, f64::from(k)),
+            ..look
+        };
+        let mask = draw::curves::EdgeFade::new(&layout);
+        let line = draw::curves::canvas(&layout, points);
+        f.with_clip(layout.plot(), |f| {
+            draw::curves::stroke_translucent(f, &mask, &line, look);
+        });
     };
     let k = super::bypass_factor(true);
     let paint = |draw: &dyn Fn(&mut Frame)| painted(scene.size, draw);
@@ -529,17 +546,12 @@ fn bypassed_top_per_item() {
         (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)))
     };
 
-    // The curve's stroke is cut into one path above, one inside and one below the meter tracks'
-    // rows (`curves::stroke_masked`); the two pieces' round ends overlap on a seam row, where two
-    // strokes blend (not one at α × 0.38): those rows are left out.
+    // The seam rows (where the curve enters or leaves the meter tracks' rows) included: a partly
+    // transparent stroke blends there once (`curves::stroke_masked`, #74).
     let seams = draw::curves::EdgeFade::new(&layout).rows;
-    let off_seams = |(_, y): Px| {
-        let y = f64::from(y) + 0.5;
-        (y - seams.0).abs() > 3.0 && (y - seams.1).abs() > 3.0
-    };
     println!("the stroke's seam rows {seams:?}");
     let (mut covered, mut worst_seen, mut sum) = (0usize, (0.0f64, (0, 0)), 0.0f64);
-    for p in pixels().filter(|&p| !same(&full, &bare, p) && off_seams(p)) {
+    for p in pixels().filter(|&p| !same(&full, &bare, p)) {
         let want = group(px(&full, p), px(&bare, p));
         let got = px(&on, p);
         let apart = worst(got, want);

@@ -469,11 +469,21 @@ pub fn band_look(band: &BandCurve, dim: Dim) -> CurveLook {
     }
 }
 
-/// Strokes the polyline `line` (canvas points) in `look` under the meter tracks' `mask`: the
-/// line, or each of its dashes, cut into runs inside or outside the tracks' rows
-/// ([`row_runs`]) and those into [`EdgeFade::pieces`]; the parts of one piece are one path,
-/// stroked once with the piece's style.
+/// Strokes the polyline `line` (canvas points) in `look` under the meter tracks' `mask`.
+///
+/// At full strength (α 1): the line, or each of its dashes, cut into runs inside or outside the
+/// tracks' rows ([`row_runs`]) and those into [`EdgeFade::pieces`]; the parts of one piece are
+/// one path, stroked once with the piece's style. Two runs meet at a crossing, where both
+/// strokes cover the pixels on the cut — invisible for an opaque colour, kept so every
+/// full-strength render stays as it was.
+///
+/// Partly transparent, a pixel covered by two strokes would blend twice, so the line is not cut
+/// at the rows ([`stroke_translucent`]).
 pub fn stroke_masked(frame: &mut Frame, mask: &EdgeFade, line: &[(f64, f64)], look: CurveLook) {
+    if look.colour.a < 1.0 {
+        stroke_translucent(frame, mask, line, look);
+        return;
+    }
     // [outside the tracks' rows, inside them] × the pieces.
     let mut paths: [[Option<Builder>; 3]; 2] = Default::default();
     let mut add = |part: &[(f64, f64)]| {
@@ -502,6 +512,70 @@ pub fn stroke_masked(frame: &mut Frame, mask: &EdgeFade, line: &[(f64, f64)], lo
             if let (Some(b), Some(piece)) = (b, piece) {
                 frame.stroke(&b.build(), look.stroke(piece.style(look.colour)));
             }
+        }
+    }
+}
+
+/// [`stroke_masked`] below α 1, every pixel blended once: the whole line (or each whole dash)
+/// in the masked pieces (`pieces(false)`, 1 on the visible columns, 0 on the track columns) over
+/// every row, and its runs outside the tracks' rows ([`row_runs`]) once more over each track,
+/// in the complement — 1 on that track's columns, 0 beside them (the same stops). On a pixel
+/// centre one of the two is 0, so where the line enters or leaves the rows no pixel sees two
+/// strokes; the cut at a crossing lies only on the track columns, which the rows inside hide.
+/// No clip: iced's tiny-skia `Frame::with_clip` does not clip.
+///
+/// Known differences from the cut path, accepted (#74): outside the rows the line is now painted
+/// through the masked pieces' gradient, which tiny-skia rounds differently from a solid colour
+/// (≤ 5 levels), and a whole path rasterises differently from its pieces (a dash end, ≤ 13
+/// levels). At a fractional UI scale the two passes meet on a track's edge column outside the
+/// rows at complementary ramp values, two partial blends — never brighter than one, at most α²/4
+/// darker (≈ 9 levels at α 0.38).
+pub(crate) fn stroke_translucent(
+    frame: &mut Frame,
+    mask: &EdgeFade,
+    line: &[(f64, f64)],
+    look: CurveLook,
+) {
+    let shown = mask.pieces(false);
+    let tracks = mask.tracks.map(|(a, b)| {
+        // 3 px beside the track: a cut there (≤ half a stroke across) stays where it is 0.
+        let mut piece = Piece::new(a.ceil() - 3.0, b.ceil() + 3.0);
+        for (x, k) in [(-0.5, 0.0), (0.5, 1.0)].map(|(d, k)| (a.ceil() + d, k)) {
+            piece.push(x, k);
+        }
+        for (x, k) in [(-0.5, 1.0), (0.5, 0.0)].map(|(d, k)| (b.ceil() + d, k)) {
+            piece.push(x, k);
+        }
+        piece
+    });
+    let put = |b: &mut Option<Builder>, run: &[(f64, f64)], piece: &Piece| {
+        let mut pts = slice(run, piece.lo, piece.hi).map(point).peekable();
+        if let Some(first) = pts.next().filter(|_| pts.peek().is_some()) {
+            let b = b.get_or_insert_with(Builder::new);
+            b.move_to(first);
+            pts.for_each(|p| b.line_to(p));
+        }
+    };
+    // [the masked pieces, the tracks (outside the rows)].
+    let mut paths: [[Option<Builder>; 3]; 2] = Default::default();
+    let mut add = |part: &[(f64, f64)]| {
+        for (b, piece) in paths[0].iter_mut().zip(&shown) {
+            piece.iter().for_each(|piece| put(b, part, piece));
+        }
+        row_runs(part, mask.rows, |run, inside| {
+            for (b, piece) in paths[1].iter_mut().zip(&tracks).filter(|_| !inside) {
+                put(b, run, piece);
+            }
+        });
+    };
+    match look.dash {
+        Some(d) => dashes(line, d.map(f64::from), add),
+        None => add(line),
+    }
+    let pieces = shown.into_iter().chain(tracks.map(Some));
+    for (b, piece) in paths.into_iter().flatten().zip(pieces) {
+        if let (Some(b), Some(piece)) = (b, piece) {
+            frame.stroke(&b.build(), look.stroke(piece.style(look.colour)));
         }
     }
 }

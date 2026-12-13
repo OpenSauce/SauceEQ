@@ -683,3 +683,195 @@ fn within_2(got: Rgb, want: [f32; 3]) -> bool {
         .zip(want)
         .all(|(&g, w)| (f32::from(g) - w).abs() <= 2.0)
 }
+
+/// The meter tracks' rows on the product layout at the reference window, canvas px: plot top 25
+/// + track top 50, and 712 − 26 (#74's brief).
+const SEAM_ROWS: (f64, f64) = (75.0, 686.0);
+/// Rows within this many logical px of a seam edge are the seam's (as the carve-out measured).
+const SEAM_REACH: f64 = 3.0;
+/// One blend of white at `theme::DIM` 0.38 plus the render tolerance 2.5: 0.38 · 255 + 2.5.
+const ONE_BLEND_MAX: u8 = 99;
+/// The probe lines across the seams, canvas points: vertical, steep, and shallow (row 75 at ≈ 2°).
+const SEAM_LINES: [[(f64, f64); 2]; 3] = [
+    [(200.5, 40.5), (200.5, 700.5)],
+    [(100.5, 40.5), (400.5, 700.5)],
+    [(100.5, 60.5), (1000.5, 90.5)],
+];
+
+/// Polylines in `look` over black, each through [`stroke_masked`] with the product layout's mask,
+/// on a canvas the size of the reference window.
+struct Lines {
+    lines: Vec<Vec<(f64, f64)>>,
+    look: CurveLook,
+}
+
+impl canvas::Program<()> for Lines {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: iced::Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        frame.fill_rectangle(iced::Point::ORIGIN, bounds.size(), Color::BLACK);
+        let mask = EdgeFade::new(&layout());
+        for line in &self.lines {
+            stroke_masked(&mut frame, &mask, line, self.look);
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+fn render_lines(lines: Vec<Vec<(f64, f64)>>, look: CurveLook, scale: f32) -> Rendered {
+    let element: Element<'_, ()> = canvas::Canvas::new(Lines { lines, look })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+    render_element(element, REFERENCE_SIZE, scale, Backend::TinySkia).expect("render")
+}
+
+/// White at `theme::DIM`: solid at [`BAND_PX`], and dashed in a bypassed band's look.
+fn translucent_looks() -> [(&'static str, CurveLook); 2] {
+    let white = Color {
+        a: theme::DIM,
+        ..Color::WHITE
+    };
+    let bypassed = BandCurve {
+        index: 0,
+        params: BandParams {
+            enabled: false,
+            ..BandParams::default_for(Shape::Bell)
+        },
+        selected: false,
+        db: Vec::new(),
+        trace: None,
+    };
+    [
+        (
+            "solid",
+            CurveLook {
+                colour: white,
+                width: BAND_PX,
+                dash: None,
+            },
+        ),
+        (
+            "dashed",
+            CurveLook {
+                colour: white,
+                ..band_look(&bypassed, Dim::default())
+            },
+        ),
+    ]
+}
+
+/// Whether pixel row `y` at UI `scale` lies within [`SEAM_REACH`] of a seam edge.
+fn on_seam(y: u32, scale: f32) -> bool {
+    let y = (f64::from(y) + 0.5) / f64::from(scale);
+    (y - SEAM_ROWS.0).abs() <= SEAM_REACH || (y - SEAM_ROWS.1).abs() <= SEAM_REACH
+}
+
+#[test]
+fn seam_rows_are_the_briefs() {
+    assert_eq!(EdgeFade::new(&layout()).rows, SEAM_ROWS);
+}
+
+/// #74: a partly transparent curve entering or leaving the meter tracks' rows blends each pixel
+/// once — no pixel on the seam rows brighter than the stroke's brightest pixel off them + 1, nor
+/// than one blend (99). One doubled full pixel gives 157, one with 0.2 overlap 109.
+#[test]
+fn row_seam_no_doubled_pixel() {
+    for scale in [1.0, 1.5] {
+        for (name, look) in translucent_looks() {
+            for line in SEAM_LINES {
+                let r = render_lines(vec![line.to_vec()], look, scale);
+                let (mut off, mut on) = (0u8, (0u8, (0, 0)));
+                for y in 0..r.height {
+                    for x in 0..r.width {
+                        let v = px(&r, (x, y))[0];
+                        if on_seam(y, scale) {
+                            if v > on.0 {
+                                on = (v, (x, y));
+                            }
+                        } else {
+                            off = off.max(v);
+                        }
+                    }
+                }
+                println!("{name} {line:?} @ {scale}: seam {on:?}, off the seams {off}");
+                assert!(off > 0, "{name} {line:?} @ {scale}: not drawn");
+                assert!(
+                    on.0 <= off.saturating_add(1) && on.0 <= ONE_BLEND_MAX,
+                    "{name} {line:?} @ {scale}: seam pixel {on:?} over {off} + 1 / {ONE_BLEND_MAX}"
+                );
+            }
+        }
+    }
+}
+
+/// #74: no gap either — the vertical probe's ink summed over x 190 … 211 on each seam row is
+/// that of a row of the same region away from the edge (above 55, inside 95 and 666, below 696)
+/// ± 3 levels.
+#[test]
+fn row_seam_no_gap() {
+    let (_, look) = translucent_looks()[0];
+    let (top, bottom) = SEAM_ROWS;
+    for scale in [1.0f32, 1.5] {
+        let s = f64::from(scale);
+        let r = render_lines(vec![SEAM_LINES[0].to_vec()], look, scale);
+        let row = |logical: f64| ((logical + 0.5) * s) as u32;
+        let (x0, x1) = (row(190.0), row(211.0));
+        let sum = |y: u32| (x0..=x1).map(|x| i32::from(px(&r, (x, y))[0])).sum::<i32>();
+        for y in (0..r.height).filter(|&y| on_seam(y, scale)) {
+            let at = (f64::from(y) + 0.5) / s;
+            let away = if at < top {
+                55.0
+            } else if at < (top + bottom) / 2.0 {
+                95.0
+            } else if at < bottom {
+                666.0
+            } else {
+                696.0
+            };
+            let (got, want) = (sum(y), sum(row(away)));
+            assert!(
+                want > 0 && (got - want).abs() <= 3,
+                "@ {scale}: row {y} sums {got}, row {} (canvas {away}) {want}",
+                row(away)
+            );
+        }
+    }
+}
+
+/// #74: the mask still masks a partly transparent curve — a line across x 0 … 40 is 0 on the
+/// track columns inside the tracks' rows (canvas y 300.5) and lit on every column outside them
+/// (y 50.5, as [`PROBE_Y`]), one blend each.
+#[test]
+fn row_seam_mask_still_masks() {
+    let (_, look) = translucent_looks()[0];
+    let mask = EdgeFade::new(&layout());
+    let hidden: Vec<u32> = (0..40u32)
+        .filter(|&x| mask.at(f64::from(x) + 0.5) == 0.0)
+        .collect();
+    assert!(!hidden.is_empty(), "no track column in x 0 … 40");
+    let lines = [300.5, PROBE_Y].map(|y| vec![(0.0, y), (40.0, y)]);
+    let r = render_lines(lines.to_vec(), look, 1.0);
+    for x in 0..40u32 {
+        let inside = px(&r, (x, cell(300.5)))[0];
+        let outside = px(&r, (x, cell(PROBE_Y)))[0];
+        if hidden.contains(&x) {
+            assert_eq!(inside, 0, "x {x}: drawn on a track column inside the rows");
+        } else {
+            assert!(inside >= 94, "x {x}: {inside} inside the rows");
+        }
+        assert!(
+            (94..=ONE_BLEND_MAX).contains(&outside),
+            "x {x}: {outside} outside the rows (hidden {})",
+            hidden.contains(&x)
+        );
+    }
+}
