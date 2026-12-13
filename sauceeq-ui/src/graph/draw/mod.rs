@@ -329,7 +329,7 @@ pub fn warm(bands: &Bands, look: &FillLook) -> bool {
 /// line and the stems between them. The product draws each in its own cache (`graph::Layers`).
 /// `hover_fill`: the band whose hover fill shows ([`hover_fill_band`]).
 pub fn bands(frame: &mut Frame, layout: &Layout, bands: &Bands, hover_fill: Option<usize>) {
-    let curves = curves::Curves::new(layout, bands);
+    let curves = curves::Curves::new(layout, bands, 1.0);
     fills(
         frame,
         layout,

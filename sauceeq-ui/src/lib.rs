@@ -68,6 +68,8 @@ mod meter_product_tests;
 #[cfg(test)]
 pub(crate) mod mode_cache_product_tests;
 #[cfg(test)]
+mod scale_layout_product_tests;
+#[cfg(test)]
 mod smoke_tests;
 #[cfg(test)]
 mod tooltip_product_tests;

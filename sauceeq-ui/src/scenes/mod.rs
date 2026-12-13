@@ -28,6 +28,7 @@ mod panel_dyn_tests;
 mod preset_tag_tests;
 #[cfg(feature = "render")]
 pub mod render;
+pub mod scale;
 #[cfg(all(test, feature = "render"))]
 mod solo_tests;
 
@@ -2475,6 +2476,7 @@ pub fn all() -> Vec<Scene> {
     .chain(dyn_scenes())
     .chain(fade_scenes())
     .chain(catch_up::scenes())
+    .chain(scale::scenes())
     .collect()
 }
 

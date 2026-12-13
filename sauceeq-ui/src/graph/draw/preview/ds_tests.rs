@@ -594,7 +594,7 @@ impl canvas::Program<()> for Alone {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         frame.fill_rectangle(iced::Point::ORIGIN, bounds.size(), Color::BLACK);
         let draw = if self.fill { draw_fill } else { draw_curve };
-        draw(&mut frame, &layout(), Some(self.look), &self.bands);
+        draw(&mut frame, &layout(), Some(self.look), &self.bands, 1.0);
         vec![frame.into_geometry()]
     }
 }

@@ -1285,20 +1285,23 @@ fn runs(pixels: impl Iterator<Item = Rgb>, ground: Rgb) -> Vec<(usize, usize, Rg
 }
 
 /// The scale rule at the fractional scales: the rule puts a line on whole device
-/// pixels — logical column 16 (the 10 Hz line) from device 20, 24, 28, 40 and column 73 (15 Hz)
-/// from 91, 110, 128, 183 at 125, 150, 175, 250 %, 1, 2, 2, 3 device px wide; the 0 dB line's
-/// rows 300 – 301 from 375, 450, 525, 750, 3, 3, 4, 5 px. The grid drawn at those scales has no
+/// pixels — logical column 16 (the 10 Hz line) from device 20, 24, 28, 32, 40, 48 and column 73
+/// (15 Hz) from 91, 110, 128, 146, 183, 219 at 125, 150, 175, 200, 250, 300 %, 1, 2, 2, 2, 3, 3
+/// device px wide; the 0 dB line's rows 300 – 301 from 375, 450, 525, 600, 750, 900, 3, 3, 4, 4,
+/// 5, 6 px. The grid drawn at those scales has no
 /// blended pixel: across a device row between the −6 and −9 dB lines every pixel is the plot or a
 /// line's colour, 31 runs of 1, 2, 2, 3 device columns; down a device column between the 300 and
 /// 400 Hz lines 11 runs — the 0 dB line 3, 3, 4, 5 rows of `--c-grid-zero`, the 10 others
 /// 1, 2, 2, 3; down the 1 kHz line every row a line's colour.
 #[test]
 fn whole_device_pixels_at_fractional_scales() {
-    let cases: [(f32, [f32; 2], f32, f32, f32); 4] = [
+    let cases: [(f32, [f32; 2], f32, f32, f32); 6] = [
         (1.25, [20.0, 91.0], 1.0, 375.0, 3.0),
         (1.5, [24.0, 110.0], 2.0, 450.0, 3.0),
         (1.75, [28.0, 128.0], 2.0, 525.0, 4.0),
+        (2.0, [32.0, 146.0], 2.0, 600.0, 4.0),
         (2.5, [40.0, 183.0], 3.0, 750.0, 5.0),
+        (3.0, [48.0, 219.0], 3.0, 900.0, 6.0),
     ];
     let close = |got: f32, want: f32| (got - want).abs() < 1e-3;
     let l = layout(DisplayRange::Db12);

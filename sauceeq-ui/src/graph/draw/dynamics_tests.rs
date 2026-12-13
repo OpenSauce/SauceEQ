@@ -56,7 +56,7 @@ fn row(l: &Layout, db: f64) -> f32 {
 #[test]
 fn a_move_of_minus_6_draws_a_plus_3_bell_at_minus_3_and_the_sum_too() {
     let l = layout(DisplayRange::Db12);
-    let moved = Curves::new(&l, &bell(3.0, -6.0, 1.0, Some(-6.0)));
+    let moved = Curves::new(&l, &bell(3.0, -6.0, 1.0, Some(-6.0)), 1.0);
     // The sample nearest 1 kHz (within half a column, < 0.4 %).
     let off = |x: f64| (l.freq_of_x(x) / 1000.0).ln().abs();
     let i = (0..moved.xs.len())
@@ -66,7 +66,7 @@ fn a_move_of_minus_6_draws_a_plus_3_bell_at_minus_3_and_the_sum_too() {
     let near = |v: f64, want: f64| (v - want).abs() < 0.05;
     assert!(near(moved.bands[0].db[i], -3.0), "{}", moved.bands[0].db[i]);
     assert!(near(moved.composite[i], -3.0), "{}", moved.composite[i]);
-    let still = Curves::new(&l, &bell(3.0, -6.0, 1.0, None));
+    let still = Curves::new(&l, &bell(3.0, -6.0, 1.0, None), 1.0);
     assert!(near(still.bands[0].db[i], 3.0) && near(still.composite[i], 3.0));
 }
 

@@ -804,7 +804,7 @@ fn post_line_at(scale: f32, layout: &Layout, s: &Spectra<'_>) -> Vec<Point> {
 
 /// At scale 2 a line gets one vertex per device column (twice as many). On the product window
 /// the post line (48 kHz, Medium bins, flat at −60 dB) has `round(nyquist column × s) + 1`
-/// distinct vertex x at scale 1, 1.5 and 2 (± 1), the first on x 0, and its interior
+/// distinct vertex x at scale 1, 1.25, 1.5, 2 and 3 (± 1), the first on x 0, and its interior
 /// vertices lie `1 / s` apart (one device pixel).
 #[test]
 fn one_vertex_per_device_column() {
@@ -813,7 +813,7 @@ fn one_vertex_per_device_column() {
     let low = flat(-60.0);
     let s = spectra(None, Some(&low), RATE);
     let mut counts = Vec::new();
-    for scale in [1.0_f32, 1.5, 2.0] {
+    for scale in [1.0_f32, 1.25, 1.5, 2.0, 3.0] {
         let line = post_line_at(scale, &layout, &s);
         assert_eq!(line[0].x, 0.0, "scale {scale}: the first vertex on x 0");
         let mut xs: Vec<f32> = line.iter().map(|p| p.x).collect();
@@ -836,9 +836,17 @@ fn one_vertex_per_device_column() {
         }
         counts.push(xs.len());
     }
-    // Measured on the product window: 48 kHz's Nyquist lies on logical column 1233.
+    // Measured on the product window: 48 kHz's Nyquist lies on logical column 1233, at x
+    // 1233.25 … 1233.5, so its device column round(x × s) is 1233, 1542, 1850, 2467, 3700 and
+    // the vertex count one more.
     assert_eq!(nyquist, 1233.0, "Nyquist's column");
-    assert_eq!(counts, [1234, 1851, 2468], "vertices at scale 1, 1.5, 2");
+    let exact = layout.x_of_freq(f64::from(RATE) / 2.0);
+    assert!((1233.25..1233.5).contains(&exact), "Nyquist's x {exact}");
+    assert_eq!(
+        counts,
+        [1234, 1543, 1851, 2468, 3701],
+        "vertices at scale 1, 1.25, 1.5, 2, 3"
+    );
 }
 
 /// The areas are built from the same device columns as the lines: at scale 2 the post area's

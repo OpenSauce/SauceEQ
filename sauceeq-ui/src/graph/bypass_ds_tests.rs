@@ -483,7 +483,7 @@ fn bypassed_top_per_item() {
     let scene = set5(true, &[]);
     let layout = layout_of(&scene);
     let bands = draw::Bands::new(&scene.state.snapshot, &crate::model::Selection::default());
-    let curves = draw::curves::Curves::new(&layout, &bands);
+    let curves = draw::curves::Curves::new(&layout, &bands, 1.0);
     let dim = draw::solo::Dim::of(draw::solo::Solo::of(&bands).as_ref());
     let op_dim = OP_DIM as f32;
     let ground = |f: &mut Frame| draw::display(f, &layout);

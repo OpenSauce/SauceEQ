@@ -29,7 +29,7 @@ use iced::{Color, Point, Rectangle, Size, Vector};
 use sauceeq_dsp::band::{BandId, BandParams, Shape};
 
 use super::Bands;
-use super::curves::{CurveLook, EdgeFade, canvas, faded, row, stroke_masked};
+use super::curves::{CurveLook, EdgeFade, canvas, columns, faded, row, stroke_masked};
 use super::fills::{SelectedFill, selected_fill};
 use crate::chrome::geometry::snap_edge;
 use crate::graph::geometry::{self, BandResponse};
@@ -128,27 +128,34 @@ pub fn fill_colour(index: usize) -> Color {
 /// The preview curve of `band` as it is stroked: its line over the whole plot ([`points`],
 /// x 0 … W) and its look — band `index`'s tone ([`line`]), [`CURVE_PX`] wide, and, `dashed`
 /// (bands selected), [`theme::PREVIEW_DASH`] along the path from the line's start (
-/// `curves::CurveLook` gives a dashed look round caps; the plot's edges cut it square).
+/// `curves::CurveLook` gives a dashed look round caps; the plot's edges cut it square), sampled
+/// at UI `scale`.
 #[must_use]
 pub fn stroke(
     layout: &Layout,
     band: &BandParams,
-    dashed: bool,
-    index: usize,
+    (dashed, index): (bool, usize),
+    scale: f64,
 ) -> (Vec<(f64, f64)>, CurveLook) {
     let look = CurveLook {
         colour: line(index),
         width: CURVE_PX,
         dash: dashed.then_some(theme::PREVIEW_DASH),
     };
-    (points(layout, band), look)
+    (points(layout, band, scale), look)
 }
 
 /// The preview's curve (`Look::Curve`, L6b) in the free band's tone, if `look` is one: its
 /// [`stroke`] through the band curves' stroker (`curves::stroke_masked`: the meter tracks hide
-/// it over their rows as they hide every curve).
-pub fn draw_curve(frame: &mut Frame, layout: &Layout, look: Option<Look>, bands: &Bands) {
-    draw_curve_faded(frame, layout, (look, 1.0), bands);
+/// it over their rows as they hide every curve), sampled at UI `scale`.
+pub fn draw_curve(
+    frame: &mut Frame,
+    layout: &Layout,
+    look: Option<Look>,
+    bands: &Bands,
+    scale: f64,
+) {
+    draw_curve_faded(frame, layout, (look, 1.0), bands, scale);
 }
 
 /// [`draw_curve`] with the curve's α × `k`, the global bypass's factor (1, or [`theme::DIM`] while
@@ -159,6 +166,7 @@ pub fn draw_curve_faded(
     layout: &Layout,
     (look, k): (Option<Look>, f32),
     bands: &Bands,
+    scale: f64,
 ) {
     let Some(Look::Curve { band, dashed, .. }) = look else {
         return;
@@ -167,7 +175,7 @@ pub fn draw_curve_faded(
         return;
     };
     // Drawn as heard: the band a click would make under Depth (`Bands::drawn`).
-    let (path, look) = stroke(layout, &bands.drawn(&band), dashed, index);
+    let (path, look) = stroke(layout, &bands.drawn(&band), (dashed, index), scale);
     let look = CurveLook {
         colour: faded(look.colour, f64::from(k)),
         ..look
@@ -178,9 +186,15 @@ pub fn draw_curve_faded(
 }
 
 /// The no-selection preview's fill (`Look::Curve` not dashed, L5c) in the free band's pop, if
-/// `look` is one.
-pub fn draw_fill(frame: &mut Frame, layout: &Layout, look: Option<Look>, bands: &Bands) {
-    draw_fill_faded(frame, layout, (look, 1.0), bands);
+/// `look` is one, sampled at UI `scale`.
+pub fn draw_fill(
+    frame: &mut Frame,
+    layout: &Layout,
+    look: Option<Look>,
+    bands: &Bands,
+    scale: f64,
+) {
+    draw_fill_faded(frame, layout, (look, 1.0), bands, scale);
 }
 
 /// [`draw_fill`] with the fill's α × `k` (the global bypass's factor, as
@@ -190,6 +204,7 @@ pub fn draw_fill_faded(
     layout: &Layout,
     (look, k): (Option<Look>, f32),
     bands: &Bands,
+    scale: f64,
 ) {
     let Some(Look::Curve {
         band,
@@ -204,7 +219,13 @@ pub fn draw_fill_faded(
     };
     frame.with_clip(layout.plot(), |f| {
         let band = bands.drawn(&band);
-        fill(f, layout, &band, faded(fill_colour(index), f64::from(k)));
+        fill(
+            f,
+            layout,
+            &band,
+            faded(fill_colour(index), f64::from(k)),
+            scale,
+        );
     });
 }
 
@@ -439,24 +460,21 @@ pub fn draw_drag_mark(frame: &mut Frame, mark: Option<DragMark>, block: &MarkBlo
 
 /// The preview curve of `band` in canvas points over the whole plot, x 0 … W:
 /// the first column's left edge, each column's centre, the last
-/// column's right edge (the band curves' points, `curves::Curves`).
-fn points(layout: &Layout, band: &BandParams) -> Vec<(f64, f64)> {
+/// column's right edge: the band curves' columns at UI `scale` ([`columns`]).
+fn points(layout: &Layout, band: &BandParams, scale: f64) -> Vec<(f64, f64)> {
     let response = BandResponse::new(band);
-    let width = f64::from(layout.plot().width);
-    let xs = std::iter::once(-PIXEL_CENTRE)
-        .chain((0..width as u32).map(f64::from))
-        .chain(std::iter::once(width - PIXEL_CENTRE));
+    let xs = columns(layout, scale).into_iter();
     canvas(layout, xs.map(|x| (x, response.db(layout.freq_of_x(x)))))
 }
 
 /// The fill under the preview curve of `band`: the area the band's own fill takes (
 /// [`selected_fill`]'s kind: between the curve and 0 dB on its side or sides, a cut's down to
-/// the plot bottom) under the curve's own [`points`], flat in `colour` (A-05).
-fn fill(frame: &mut Frame, layout: &Layout, band: &BandParams, colour: Color) {
+/// the plot bottom) under the curve's own [`points`] at UI `scale`, flat in `colour` (A-05).
+fn fill(frame: &mut Frame, layout: &Layout, band: &BandParams, colour: Color, scale: f64) {
     let Some(kind) = selected_fill(band, layout) else {
         return;
     };
-    let line: Vec<Point> = (points(layout, band).into_iter())
+    let line: Vec<Point> = (points(layout, band, scale).into_iter())
         .map(|(x, y)| Point::new(x as f32, y as f32))
         .collect();
     let (Some(&a), Some(&b)) = (line.first(), line.last()) else {

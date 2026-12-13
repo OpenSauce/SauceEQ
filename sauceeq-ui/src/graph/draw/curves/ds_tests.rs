@@ -409,7 +409,7 @@ fn slice_keeps_a_dash_through_a_vertical_segment() {
     let mut snapshot = EqSnapshot::default();
     snapshot.bands[0] = all_pass();
     let bands = Bands::new(&snapshot, &crate::model::Selection::default());
-    let mut curves = Curves::new(&l, &bands);
+    let mut curves = Curves::new(&l, &bands, 1.0);
     curves.bands[0].params.enabled = false;
     let band = &curves.bands[0];
     let line = stroked_line(&l, &curves, band);
@@ -501,6 +501,8 @@ fn curve_sizes() {
         (920.0, 384.0, 1.0, 3),
         (1000.5, 712.0, 1.0, 3),
         (1187.0, 712.0, 1.5, 4),
+        (1187.0, 712.0, 2.0, 6),
+        (1187.0, 712.0, 3.0, 9),
     ] {
         let size = Size::new(w, h);
         let l = Layout::new(
@@ -525,6 +527,133 @@ fn curve_sizes() {
                 .count();
             assert_eq!(n, rows, "{w} × {h} at {scale}: column {xd}");
         }
+    }
+}
+
+/// The product window's layout (1312 × 668, the 12 dB range, full view).
+fn product_layout() -> Layout {
+    Layout::new(
+        crate::scenes::PRODUCT_SIZE,
+        &Regions::PRODUCT,
+        DisplayRange::Db12,
+        FreqView::full(),
+    )
+}
+
+/// The curves' sample columns at UI scale s: the plot's left edge −0.5, every device column's
+/// centre, the right edge W − 0.5 — round(W × s) + 2 columns, the interior 1 / s apart. On the
+/// product window (W 1312) 1314, 1642, 1970, 2626, 3938 at 1, 1.25, 1.5, 2, 3; at 1 the
+/// logical columns −0.5, 0, 1, … 1311, 1311.5. The creation preview takes as many; a scale
+/// that is not finite and positive samples as 1.
+#[test]
+fn curve_columns_one_per_device_column() {
+    let l = product_layout();
+    assert_eq!(l.plot().width, 1312.0, "the plot spans the product window");
+    let bell = slot(Shape::Bell, 1000.0, 6.0, false);
+    let mut bands = Bands::default();
+    bands.slots[0] = bell;
+    for (scale, count) in [
+        (1.0, 1314),
+        (1.25, 1642),
+        (1.5, 1970),
+        (2.0, 2626),
+        (3.0, 3938),
+    ] {
+        let xs = Curves::new(&l, &bands, scale).xs;
+        assert_eq!(xs.len(), count, "scale {scale}: columns");
+        assert_eq!(xs[0], -0.5, "scale {scale}: the left edge");
+        assert_eq!(xs[count - 1], 1311.5, "scale {scale}: the right edge");
+        assert!(
+            (xs[1] - (0.5 / scale - 0.5)).abs() < 1e-9,
+            "scale {scale}: the first device column's centre {}",
+            xs[1]
+        );
+        for w in xs[1..count - 1].windows(2) {
+            assert!(
+                (w[1] - w[0] - 1.0 / scale).abs() < 1e-9,
+                "scale {scale}: columns {} and {} not one device pixel apart",
+                w[0],
+                w[1]
+            );
+        }
+        let (preview, _) = preview::stroke(&l, &bell.params, (false, 1), scale);
+        assert_eq!(preview.len(), count, "scale {scale}: the preview's points");
+    }
+    let logical: Vec<f64> = std::iter::once(-0.5)
+        .chain((0..1312).map(f64::from))
+        .chain(std::iter::once(1311.5))
+        .collect();
+    assert_eq!(
+        Curves::new(&l, &bands, 1.0).xs,
+        logical,
+        "scale 1: the logical columns"
+    );
+    for bad in [f64::NAN, 0.0, -2.0, f64::INFINITY] {
+        assert_eq!(
+            Curves::new(&l, &bands, bad).xs,
+            logical,
+            "scale {bad} samples as 1"
+        );
+        let (preview, _) = preview::stroke(&l, &bell.params, (false, 1), bad);
+        assert_eq!(preview.len(), 1314, "scale {bad}: the preview samples as 1");
+    }
+}
+
+/// A change of UI scale clears the six band-canvas caches built from the sample columns
+/// (`fills`, `preview_fill`, `curves`, `preview_curve`, `top`, `stems`); the same scale again
+/// clears none.
+#[test]
+fn a_scale_change_clears_the_curve_caches() {
+    let layers = crate::graph::Layers::default();
+    let r = crate::smoke_tests::headless();
+    let size = crate::scenes::PRODUCT_SIZE;
+    let draws = std::cell::Cell::new(0_u32);
+    // `Cache::draw` by its path (the layout guard resolves a `.draw(` call by name).
+    let draw_all = || {
+        for cache in [
+            &layers.fills,
+            &layers.preview_fill,
+            &layers.curves,
+            &layers.preview_curve,
+            &layers.top,
+            &layers.stems,
+        ] {
+            let _ = canvas::Cache::draw(cache, &r, size, |_| draws.set(draws.get() + 1));
+        }
+    };
+    let at = |scale: f32| {
+        layers.scale.given.set(Some(scale));
+        assert_eq!(layers.sync_scale(), scale);
+        draw_all();
+        draws.get()
+    };
+    assert_eq!(at(1.0), 6, "first draw: all six built");
+    assert_eq!(at(1.0), 6, "the same scale: none rebuilt");
+    assert_eq!(at(2.0), 12, "scale 2: all six rebuilt");
+    assert_eq!(at(2.0), 12, "scale 2 again: none rebuilt");
+    assert_eq!(at(3.0), 18, "scale 3: all six rebuilt");
+}
+
+/// Times `Curves::new` for 24 Bells across the product window at scale 1 and 3 (a report's
+/// numbers; no budget asserted). `cargo test -p sauceeq-ui --lib curves_time -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "a timing for the report, not a check"]
+fn curves_time_24_bands() {
+    let l = product_layout();
+    let mut bands = Bands::default();
+    for (i, slot_) in bands.slots.iter_mut().enumerate().take(24) {
+        let hz = 20.0 * 1000.0_f64.powf(i as f64 / 23.0);
+        *slot_ = slot(Shape::Bell, hz, if i % 2 == 0 { 6.0 } else { -6.0 }, false);
+    }
+    for scale in [1.0, 2.0, 3.0] {
+        let runs = 20;
+        let t = std::time::Instant::now();
+        for _ in 0..runs {
+            std::hint::black_box(Curves::new(&l, &bands, scale));
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
+        println!("Curves::new, 24 bands, 1312 x 668, scale {scale}: {ms:.2} ms");
     }
 }
 
@@ -605,7 +734,7 @@ fn fix_allpass_bypassed_draws_its_trace() {
     let mut snapshot = EqSnapshot::default();
     snapshot.bands[0] = on;
     let bands = Bands::new(&snapshot, &crate::model::Selection::default());
-    let curves = Curves::new(&l, &bands);
+    let curves = Curves::new(&l, &bands, 1.0);
     let line = stroked_line(&l, &curves, &curves.bands[0]);
     let y0 = row(&l, 0.0);
     let diff = |r: &Rendered, at: (u32, u32)| {

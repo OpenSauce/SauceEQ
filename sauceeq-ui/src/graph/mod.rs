@@ -260,16 +260,16 @@ pub struct BackdropLayers {
 pub struct Layers {
     /// The warm fill, then the selected and hovered bands' fills in band order ([`draw::fills`],
     /// L5a, L5b): cleared under [`Cleared::bands`] and [`Cleared::hover_fill`] (the hovered fill
-    /// changes).
+    /// changes), and on a change of UI scale ([`Self::sync_scale`]).
     fills: canvas::Cache,
     /// The band curves in band order ([`draw::band_curves`], L6a): cleared under
-    /// [`Cleared::bands`].
+    /// [`Cleared::bands`] and on a change of UI scale ([`Self::sync_scale`]).
     curves: canvas::Cache,
     /// The no-selection creation preview's fill ([`draw::preview::draw_fill`], L5c):
-    /// cleared under [`Cleared::preview`].
+    /// cleared under [`Cleared::preview`] and on a change of UI scale ([`Self::sync_scale`]).
     preview_fill: canvas::Cache,
     /// The creation preview's curve ([`draw::preview::draw_curve`], L6b): cleared under
-    /// [`Cleared::preview`].
+    /// [`Cleared::preview`] and on a change of UI scale ([`Self::sync_scale`]).
     preview_curve: canvas::Cache,
     /// The 0 dB line and the composite ([`draw::top_at`], L7, L8): cleared under
     /// [`Cleared::bands`] and on a change of UI scale ([`Self::sync_scale`]).
@@ -277,7 +277,8 @@ pub struct Layers {
     /// The stems, while bypassed the flat line, and while a band is soloed the solo picture
     /// ([`draw::stems`], [`draw::curves::draw_bypass_flat`], [`draw::solo_picture`]; L9, the flat
     /// line, L10a, L10b): cleared under [`Cleared::overlay`] (the bands, range and view, so the
-    /// solo factor too) and on a flip of the flag ([`Self::sync_dimmed`]). While bypassed the
+    /// solo factor too), on a flip of the flag ([`Self::sync_dimmed`]) and on a change of UI scale
+    /// ([`Self::sync_scale`]). While bypassed the
     /// stems take the global bypass's factor (L9 is in the bypass group's L5 – L9); the flat line
     /// (full strength, over the group) and the solo picture (L10 is outside them) do not.
     stems: canvas::Cache,
@@ -610,12 +611,23 @@ impl Layers {
         changed
     }
 
-    /// The UI scale to draw at ([`Scaled`]); a change since the last draw clears the cache
-    /// snapped for the old one: the 0 dB line's, [`Self::top`].
+    /// The UI scale to draw at ([`Scaled`]); a change since the last draw clears the six caches
+    /// built for the old one: the curves, fills and creation preview sampled on its device
+    /// columns (`draw::curves::columns`) — `fills`, `preview_fill`, `curves`, `preview_curve`,
+    /// `top` (also the 0 dB line's snap), `stems` (the bypassed flat line).
     fn sync_scale(&self) -> f32 {
         let (scale, changed) = self.scale.sync();
         if changed {
-            self.top.clear();
+            for cache in [
+                &self.fills,
+                &self.preview_fill,
+                &self.curves,
+                &self.preview_curve,
+                &self.top,
+                &self.stems,
+            ] {
+                cache.clear();
+            }
         }
         scale
     }
@@ -984,7 +996,11 @@ impl canvas::Program<Message> for Graph<'_> {
         let k = bypass_factor(display.bypassed);
         // The fills, band curves and composite share one sampling of the bands per redraw.
         let sampled = OnceCell::new();
-        let curves = || sampled.get_or_init(|| draw::curves::Curves::new(&layout, &display.bands));
+        let curves = || {
+            sampled.get_or_init(|| {
+                draw::curves::Curves::new(&layout, &display.bands, f64::from(scale))
+            })
+        };
         let bands = &display.bands;
         let ground = [
             layers.fills.draw(renderer, size, |f| {
@@ -993,7 +1009,7 @@ impl canvas::Program<Message> for Graph<'_> {
             }),
             layers.preview_fill.draw(renderer, size, |f| {
                 let look = preview_look(display, &layout, false);
-                draw::preview::draw_fill_faded(f, &layout, (look, k), bands);
+                draw::preview::draw_fill_faded(f, &layout, (look, k), bands, f64::from(scale));
             }),
             layers.curves.draw(renderer, size, |f| {
                 draw::dynamics::span(f, &layout, (curves(), bands), k);
@@ -1001,7 +1017,7 @@ impl canvas::Program<Message> for Graph<'_> {
             }),
             layers.preview_curve.draw(renderer, size, |f| {
                 let look = preview_look(display, &layout, false);
-                draw::preview::draw_curve_faded(f, &layout, (look, k), bands);
+                draw::preview::draw_curve_faded(f, &layout, (look, k), bands, f64::from(scale));
             }),
             layers.top.draw(renderer, size, |f| {
                 draw::top_at(f, &layout, (curves(), bands), scale, k);
@@ -2570,7 +2586,7 @@ pub(crate) mod layer_tests {
         use draw::curves::{Curves, canvas, row, y_at};
         use draw::fills::{SelectedFill, selected_fill};
         assert_eq!(layout.plot().width, 1187.0, "px() reads 1187-wide frames");
-        let curves = Curves::new(layout, &d.bands);
+        let curves = Curves::new(layout, &d.bands, 1.0);
         let band = &curves.bands[0];
         let line = band.line(layout, &curves.xs);
         let points = curves

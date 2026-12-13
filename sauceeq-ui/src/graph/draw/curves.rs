@@ -1,5 +1,5 @@
 //! Composite and band curves. Every used band's response is sampled once per
-//! pixel column through `geometry::BandResponse`, the one the hit test uses: the band's analog
+//! device pixel column ([`columns`]; at UI scale 1 the logical columns) through `geometry::BandResponse`, the one the hit test uses: the band's analog
 //! prototype at every frequency (near fs/2 it is not the digital
 //! response the processor runs). The composite is their sum in band
 //! order, as `geometry::composite_db_at`. Curves sit at their true dB, also past ±range;
@@ -25,6 +25,7 @@ use sauceeq_dsp::band::{BandParams, Shape};
 
 use super::Bands;
 use super::allpass::{self, Trace};
+use super::analyzer::device_columns;
 use super::solo::Dim;
 use crate::graph::geometry::BandResponse;
 use crate::graph::layout::{Layout, PIXEL_CENTRE};
@@ -283,7 +284,8 @@ pub(crate) fn row_runs(
 /// Every used band's dB at the sample columns, and the composite.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Curves {
-    /// Sample columns (pixel indices): every column centre plus both window edges.
+    /// Sample columns (pixel indices, [`columns`]): every device column's centre plus both
+    /// edges of the plot.
     pub xs: Vec<f64>,
     /// Used bands, ascending.
     pub bands: Vec<BandCurve>,
@@ -294,14 +296,11 @@ pub struct Curves {
 impl Curves {
     /// Samples `bands` across `layout`'s width, each band under the bands' Depth
     /// with its reported move ([`Bands::moving`]: as heard now; [`BandCurve::params`] holds the
-    /// band so drawn), the composite their sum.
+    /// band so drawn), the composite their sum. Sampled on the device columns of UI `scale`
+    /// ([`columns`]).
     #[must_use]
-    pub fn new(layout: &Layout, bands: &Bands) -> Self {
-        let width = f64::from(layout.plot().width);
-        let xs: Vec<f64> = once(-PIXEL_CENTRE)
-            .chain((0..width as u32).map(f64::from))
-            .chain(once(width - PIXEL_CENTRE))
-            .collect();
+    pub fn new(layout: &Layout, bands: &Bands, scale: f64) -> Self {
+        let xs = columns(layout, scale);
         let freqs: Vec<f64> = xs.iter().map(|&x| layout.freq_of_x(x)).collect();
         let mut composite = vec![0.0; xs.len()];
         let bands = bands
@@ -330,6 +329,28 @@ impl Curves {
             composite,
         }
     }
+}
+
+/// The sample columns at UI `scale`, in the pixel-index frame [`at`] reads: the plot's first
+/// column's left edge, every device column's centre — `(d + 0.5) / scale − 0.5` for the
+/// [`device_columns`] `d` — and the last column's right edge: one point per device
+/// pixel column. At scale 1 the logical columns `0 … W − 1`; a scale that is not finite and
+/// positive samples as 1.
+#[must_use]
+pub fn columns(layout: &Layout, scale: f64) -> Vec<f64> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let width = f64::from(layout.plot().width);
+    once(-PIXEL_CENTRE)
+        .chain(
+            (0..device_columns(layout, scale))
+                .map(|d| (d as f64 + PIXEL_CENTRE) / scale - PIXEL_CENTRE),
+        )
+        .chain(once(width - PIXEL_CENTRE))
+        .collect()
 }
 
 /// Canvas y of `db`, clamped [`ROW_MARGIN`] outside the plot.
