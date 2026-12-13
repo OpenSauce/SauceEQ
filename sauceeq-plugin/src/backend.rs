@@ -646,6 +646,8 @@ const fn switch_key(s: DisplaySwitch) -> &'static str {
         DisplaySwitch::AutoRange => "switch_auto_range",
         DisplaySwitch::Previews => "switch_previews",
         DisplaySwitch::ParamBox => "switch_param_box",
+        DisplaySwitch::Hints => "switch_hints",
+        DisplaySwitch::Readout => "switch_readout",
     }
 }
 
@@ -2047,8 +2049,22 @@ mod tests {
     fn the_display_switches_survive_state_save_and_restore() {
         let (be, rec) = backend(SauceEqParams::default());
         let on = DisplaySwitches::default();
-        assert!(on.auto_range && on.previews && on.param_box);
+        assert!(on.auto_range && on.previews && on.param_box && on.hints && on.readout);
         assert_eq!(be.display_switches(), on, "a new instance: all on");
+        // `Hints` and `Frequency readout`: each off survives a save and restore under its key.
+        for (w, key) in [
+            (DisplaySwitch::Hints, "switch_hints"),
+            (DisplaySwitch::Readout, "switch_readout"),
+        ] {
+            let (one, _) = backend(SauceEqParams::default());
+            one.set_display_switches(on.with(w, false));
+            let fields = one.params.serialize_fields();
+            let (restored, _) = backend(SauceEqParams::default());
+            restored.params.deserialize_fields(&fields);
+            assert_eq!(restored.display_switches(), on.with(w, false), "{w:?}");
+            let saved = lock(&restored.params.ui_state).get(key).copied();
+            assert_eq!(saved, Some(0.0), "{key}");
+        }
         let off = on.with(DisplaySwitch::ParamBox, false);
         be.set_display_switches(off);
         assert!(!be.poll_host(), "own write");

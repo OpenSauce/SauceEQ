@@ -31,6 +31,7 @@ use crate::knob::widget::LABEL_PX;
 use crate::model::EqState;
 use crate::panel::Model;
 use crate::panel::constants::{VALUE_TEXT_FACE, VALUE_TEXT_PX, WELL_RADIUS};
+use crate::panel::fade;
 use crate::panel::widget::{Tint, WellState, well_look};
 use crate::theme;
 use crate::widgets::drag_value::{self, Delta, DragInput, DragLogic, DragOutput};
@@ -486,9 +487,9 @@ pub fn draw(frame: &mut Frame, o: Point, m: &Model, lit: Option<(Well, Tint)>, p
         let [x, y, w, h] = well.rect();
         let at = Point::new(o.x + x, o.y + y);
         let shape = Path::rounded_rectangle(at, Size::new(w, h), WELL_RADIUS.into());
-        frame.fill(&shape, look.fill);
+        frame.fill(&shape, fade::ink(look.fill));
         if let Some(t) = look.tint {
-            frame.fill(&shape, t);
+            frame.fill(&shape, fade::ink(t));
         }
         let mid = at.y + h / 2.0;
         let value = well.text(well.get(&m.dynamics));
@@ -528,6 +529,7 @@ pub fn draw(frame: &mut Frame, o: Point, m: &Model, lit: Option<(Well, Tint)>, p
     let rule = StrokeRule::PerUnits(glyphs::GLYPH_STROKE, glyphs::GLYPH_UNITS);
     // Strokes only: no part knocks out, so the ground is never painted.
     let ground = palette.panel_bg;
+    let (colour, ground) = (fade::ink(colour), fade::ink(ground));
     glyphs::draw(frame, glyph, at, Size::new(g, g), rule, colour, ground);
 }
 
@@ -544,7 +546,7 @@ fn text(frame: &mut Frame, s: &str, at: Point, align: Alignment, face: (f32, Fon
     frame.fill_text(Text {
         content: s.to_owned(),
         position: at,
-        color: c,
+        color: fade::ink(c),
         size: Pixels(px),
         line_height: LineHeight::Absolute(Pixels(px * CAP_HEIGHT_EM)),
         font,

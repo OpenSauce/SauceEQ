@@ -272,6 +272,8 @@ fn selected_fill_at_once() {
     let b1 = rig.app.state().used_bands()[0];
     let c = rig.centre(&rig.b1());
     rig.move_to(c.0 as f32 + 0.5, c.1 as f32 + 0.5);
+    // The hover fill's arrival run out (`graph::fades`).
+    crate::graph::fades_product_tests::run_out(&mut rig.app);
     assert!(rig.app.state().selection.is_empty());
     let p = shelf_probe(&rig);
     let shown = rig.frame();
@@ -357,6 +359,8 @@ fn alt_click_bypass_at_once() {
     let b1 = rig.app.state().used_bands()[0];
     let c = rig.centre(&rig.b1());
     rig.move_to(c.0 as f32 + 0.5, c.1 as f32 + 0.5);
+    // The hover fill's arrival run out (`graph::fades`).
+    crate::graph::fades_product_tests::run_out(&mut rig.app);
     let pointed = rig.frame();
     assert_selected(&rig, &pointed, &ground, HOVER_SELECTED, "pointed at");
 

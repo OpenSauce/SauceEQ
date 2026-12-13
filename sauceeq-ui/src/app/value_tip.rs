@@ -339,7 +339,7 @@ impl SauceApp {
         match under {
             // A labelled value well that has its hint (the hints' layers and dimmed rule).
             None => {
-                let hint = self.hint_target(at, window)?.hint;
+                let hint = self.hint_control(at, window)?.hint;
                 super::hints::labelled_well(hint).map(TipOn::Well)
             }
             Some(Which::Output) => control_at(Which::Output, self.regions, window, at)

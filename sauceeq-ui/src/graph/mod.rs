@@ -20,6 +20,9 @@
 
 pub mod draw;
 pub mod dynamics;
+pub mod fades;
+#[cfg(test)]
+pub(crate) mod fades_product_tests;
 pub mod geometry;
 pub mod interaction;
 pub mod layout;
@@ -68,10 +71,19 @@ pub struct Display {
     /// machine's mode: every dot of a group drag, A-15): drawn in the
     /// held form; a change redraws the overlay (a drag starting or ending).
     pub held: u32,
-    /// The dots' fade values ([`draw::nodes::Fades`]): the default — none leaving,
-    /// none idle — until the function track's timers supply them (not
-    /// filed); a change redraws the overlay.
+    /// The dots' fade values ([`draw::nodes::Fades`]): the app's fade clock's
+    /// ([`fades::Clock::fades`], through [`view_held`]); the default — none leaving, none idle — in
+    /// [`display_of`]. A change redraws the overlay, and the fills while a band's fill leaves
+    /// with its mark ([`Display::fill_look`]).
     pub fades: draw::nodes::Fades,
+    /// The fills' fade values ([`fades::Fills`]): the app's fade clock's ([`fades::Clock::fills`],
+    /// through [`view_held`]); the default — the hover fill at once, the summed fill full — in
+    /// [`display_of`]. A change redraws the fills ([`Cleared::hover_fill`]).
+    pub fills: fades::Fills,
+    /// The band whose hover box the app draws now at any strength, its hold and fade-out
+    /// included (`SauceApp::param_display`, through [`view_held`]); `None` from [`display_of`],
+    /// where the marks canvas takes the hovered band ([`plot_layers::drawn_box`]).
+    pub shown_box: Option<sauceeq_dsp::band::BandId>,
     /// The output meter's rows, flags and readout; the default is the idle
     /// meter ("-INF", empty tracks).
     pub meter: crate::meter::MeterDraw,
@@ -121,6 +133,8 @@ impl Default for Display {
             bypassed: false,
             held: 0,
             fades: draw::nodes::Fades::default(),
+            fills: fades::Fills::default(),
+            shown_box: None,
             meter: crate::meter::MeterDraw::default(),
             range_open: false,
             drawn_out: None,
@@ -139,9 +153,30 @@ impl Display {
         draw::hover_fill_band(&self.bands, self.hover)
     }
 
+    /// The fills' strengths this display draws ([`draw::fills`]): the hover fill
+    /// [`fades::Fills::hover`] names (at once: [`Self::hovered`]'s at full strength), the
+    /// leaving bands' selected fills at the mark's strength ([`Self::fades`]), the summed fill at
+    /// [`fades::Fills::sum`].
+    pub(crate) fn fill_look(&self) -> draw::FillLook {
+        let hover = match self.fills.hover {
+            fades::HoverFill::AtOnce => self.hovered().map(|b| (b, 1.0)),
+            fades::HoverFill::Shown(shown) => shown,
+        };
+        let (leaving, mark) = match self.fades {
+            f if f.leaving != 0 && f.mark > 0.0 => (f.leaving, f.mark),
+            _ => (0, 0.0),
+        };
+        draw::FillLook {
+            hover,
+            leaving,
+            mark,
+            sum: self.fills.sum,
+        }
+    }
+
     /// Whether the bands layer draws the warm fill ([`draw::warm`]).
     pub(crate) fn warm(&self) -> bool {
-        draw::warm(&self.bands, self.hovered())
+        draw::warm(&self.bands, &self.fill_look())
     }
 }
 
@@ -209,7 +244,7 @@ pub struct BackdropLayers {
     ranges: Cell<Option<(DisplayRange, AnalyzerRange, FreqView)>>,
     /// The palette the layers were last filled in ([`mode_changed`]).
     drawn_in: DrawnIn,
-    /// The UI scale [`Self::grid`] and [`Self::near`] are snapped for ([`Scaled`]).
+    /// The UI scale [`Self::grid`], [`Self::near`] and the spectrum are drawn for ([`Scaled`]).
     scale: Scaled,
 }
 
@@ -217,7 +252,8 @@ pub struct BackdropLayers {
 /// to top, and what they last drew. A cache also redraws by itself when the bounds change size.
 /// The hovered band's fill lies among the band fills in band order (L5b), under
 /// the curves. While the plug-in is bypassed each member of L5 – L9 is drawn
-/// at its own α × [`theme::DIM`] (per item; [`bypass_factor`]). The dots, the ghost and the dots' numbers
+/// at its own α × [`theme::DIM`] (per item; [`bypass_factor`]), the summed curve with its shape,
+/// and the summed curve's flat form on 0 dB over them at full strength (in [`Self::stems`]). The dots, the ghost and the dots' numbers
 /// are the marks canvas's ([`plot_layers::Marks`]); the range button and the meter the edges canvas's
 /// under it ([`plot_layers::Edges`]), the hover readout the readouts canvas's ([`plot_layers::Readouts`]).
 #[derive(Debug, Default)]
@@ -238,10 +274,12 @@ pub struct Layers {
     /// The 0 dB line and the composite ([`draw::top_at`], L7, L8): cleared under
     /// [`Cleared::bands`] and on a change of UI scale ([`Self::sync_scale`]).
     top: canvas::Cache,
-    /// The stems and, while a band is soloed, the solo picture ([`draw::stems`],
-    /// [`draw::solo_picture`]; L9, L10a, L10b): cleared under [`Cleared::overlay`]. While bypassed
-    /// the stems take the global bypass's factor (L9 is in the bypass group's L5 – L9), the solo picture
-    /// does not (L10 is outside them).
+    /// The stems, while bypassed the flat line, and while a band is soloed the solo picture
+    /// ([`draw::stems`], [`draw::curves::draw_bypass_flat`], [`draw::solo_picture`]; L9, the flat
+    /// line, L10a, L10b): cleared under [`Cleared::overlay`] (the bands, range and view, so the
+    /// solo factor too) and on a flip of the flag ([`Self::sync_dimmed`]). While bypassed the
+    /// stems take the global bypass's factor (L9 is in the bypass group's L5 – L9); the flat line
+    /// (full strength, over the group) and the solo picture (L10 is outside them) do not.
     stems: canvas::Cache,
     /// The bypass flag the six L5 – L9 caches (`fills`, `preview_fill`, `curves`,
     /// `preview_curve`, `top`, `stems`) were last drawn with ([`Self::sync_dimmed`]): reported by
@@ -300,7 +338,8 @@ pub struct Cleared {
     pub background: bool,
     /// Analyzer layer.
     pub analyzer: bool,
-    /// The hovered fill changed (clears the fills layer, which draws it in band order).
+    /// A fill strength changed: the hover fill (its band or strength), a leaving selected fill,
+    /// the summed fill (clears the fills layer, which draws them in band order).
     pub hover_fill: bool,
     /// Bands layer.
     pub bands: bool,
@@ -418,12 +457,17 @@ impl BackdropLayers {
     }
 
     /// The UI scale to draw at ([`Scaled`]); a change since the last draw clears the caches
-    /// snapped for the old one: the grid and the near tint.
+    /// snapped for the old one: the grid, the near tint and the four spectrum layers.
     fn sync_scale(&self) -> f32 {
         let (scale, changed) = self.scale.sync();
         if changed {
             self.grid.clear();
             self.near.clear();
+            // The spectrum's vertices lie on the device columns of one scale.
+            self.analyzer.clear();
+            self.traces.clear();
+            self.analyzer_bypassed.clear();
+            self.traces_bypassed.clear();
         }
         scale
     }
@@ -453,7 +497,7 @@ pub(crate) fn conditions(last: &Display, now: &Display) -> Cleared {
         ..d.meter
     };
     Cleared {
-        hover_fill: bands || last.hovered() != now.hovered(),
+        hover_fill: bands || last.fill_look() != now.fill_look(),
         bands: bands || last.warm() != now.warm(),
         labels: range || meter_text(last) != meter_text(now),
         overlay: bands
@@ -934,7 +978,7 @@ impl canvas::Program<Message> for Graph<'_> {
         layers.sync_ramp(draw::readout::ramp_key(&layout, readout_x));
         layers.sync_dimmed(display.bypassed);
         let scale = layers.sync_scale();
-        let hovered = display.hovered();
+        let fill_look = display.fill_look();
         // L5 – L9 each at its own α × this; the solo picture, the
         // lasso and the scale texts never take it.
         let k = bypass_factor(display.bypassed);
@@ -945,7 +989,7 @@ impl canvas::Program<Message> for Graph<'_> {
         let ground = [
             layers.fills.draw(renderer, size, |f| {
                 draw::dynamics::region(f, &layout, bands, k);
-                draw::fills(f, &layout, (curves(), bands), hovered, k);
+                draw::fills(f, &layout, (curves(), bands), &fill_look, k);
             }),
             layers.preview_fill.draw(renderer, size, |f| {
                 let look = preview_look(display, &layout, false);
@@ -960,10 +1004,15 @@ impl canvas::Program<Message> for Graph<'_> {
                 draw::preview::draw_curve_faded(f, &layout, (look, k), bands);
             }),
             layers.top.draw(renderer, size, |f| {
-                draw::top_at(f, &layout, (curves(), bands), scale, (k, display.bypassed));
+                draw::top_at(f, &layout, (curves(), bands), scale, k);
             }),
             layers.stems.draw(renderer, size, |f| {
                 draw::stems(f, &layout, bands, k);
+                // Bypassed, the flat line over L5 – L9 at full strength. It depends on
+                // the layout, the flag and the solo factor: this cache clears on each.
+                if display.bypassed {
+                    draw::curves::draw_bypass_flat(f, &layout, curves(), bands);
+                }
                 draw::solo_picture(f, &layout, bands);
             }),
         ];
@@ -1059,7 +1108,8 @@ impl canvas::Program<Message> for Backdrop<'_> {
                     let mut paints = layers.paints.borrow_mut();
                     let style = display.analyzer_style;
                     let scratch = (&mut *columns, &mut *paints);
-                    draw::analyzer::draw(f, &layout, spectra, scratch, (part, style, bypassed));
+                    let how = (part, style, bypassed);
+                    draw::analyzer::draw(f, &layout, spectra, scratch, how, scale);
                 }
             })
         };
@@ -1198,8 +1248,8 @@ impl Plot<'_> {
     }
 
     /// Hands the app's UI scale to the layers snapped for it:
-    /// B): the backdrop's (the grid, the near tint) and the band canvas's (the 0 dB line) —
-    /// children 0 and 1 of the `Stack`'s tree, as [`Plot::copy_pointer`] reads them.
+    /// B): the backdrop's (the grid, the near tint, the spectrum) and the band canvas's (the 0 dB
+    /// line) — children 0 and 1 of the `Stack`'s tree, as [`Plot::copy_pointer`] reads them.
     fn copy_scale(&self, tree: &Tree) {
         let [backdrop, bands, ..] = tree.children.as_slice() else {
             return;
@@ -1345,6 +1395,13 @@ pub fn display_of(state: &EqState) -> Display {
         true => h,
         false => crate::model::Hover { preview: None, ..h },
     });
+    // `Frequency readout` off: the drawn hover has no readout (labels, plates as with none); the
+    // state's hover keeps it, so the hover itself is unchanged.
+    let readout = state.switches.readout;
+    let hover = hover.map(|h| crate::model::Hover {
+        readout_x: h.readout_x.filter(|_| readout),
+        ..h
+    });
     Display {
         range: state.drawn_range(),
         view: state.view,
@@ -1355,8 +1412,10 @@ pub fn display_of(state: &EqState) -> Display {
         bypassed: state.snapshot.output.bypass,
         // The app's drag, not the state's: [`view_held`] sets it.
         held: 0,
-        // No timer supplies a fade yet: every form at once.
+        // The app's fade clock, not the state's: [`view_held`] sets them; every form at once.
         fades: draw::nodes::Fades::default(),
+        fills: fades::Fills::default(),
+        shown_box: None,
         // The app's meter, not the state's: [`view`] sets it.
         meter: crate::meter::MeterDraw::default(),
         // The app's drop-down, not the state's: [`view_held`] sets it.
@@ -1394,6 +1453,7 @@ pub fn view<'a>(
             [None; sauceeq_dsp::band::MAX_BANDS],
             None,
         ),
+        (draw::nodes::Fades::default(), fades::Fills::default(), None),
     )
 }
 
@@ -1405,7 +1465,9 @@ pub fn view<'a>(
 /// the band a held curve drag is drawing out (`drawn_out`: the app's
 /// `Interaction::drawing_out`, [`Display::drawn_out`]), and whether the
 /// window size list is open (`size_list`, [`Display::size_list`]) with the spectrum's colour
-/// style (`analyzer_style`, [`Display::analyzer_style`]).
+/// style (`analyzer_style`, [`Display::analyzer_style`]), and the fade clock's values for the
+/// dots and the fills (`fades`, `fills`: the app's [`fades::Clock`]; [`Display::fades`],
+/// [`Display::fills`]).
 #[must_use]
 pub fn view_held<'a>(
     state: &'a EqState,
@@ -1425,6 +1487,11 @@ pub fn view_held<'a>(
         [Option<crate::backend::DynamicsLive>; sauceeq_dsp::band::MAX_BANDS],
         Option<interaction::dynamics::Pointer>,
     ),
+    (fades, fills, shown_box): (
+        draw::nodes::Fades,
+        fades::Fills,
+        Option<sauceeq_dsp::band::BandId>,
+    ),
 ) -> Element<'a, Message> {
     let base = display_of(state);
     let display = Display {
@@ -1436,6 +1503,9 @@ pub fn view_held<'a>(
         size_list,
         analyzer_style,
         dyn_pointer,
+        fades,
+        fills,
+        shown_box,
         ..base
     };
     let graph = Graph {
@@ -2347,8 +2417,12 @@ pub(crate) mod layer_tests {
     /// Through both canvases: B1 Bell 1 kHz +6 dB and B2 Bell 100 Hz +6 dB,
     /// the pointer at x 760 1 px and 3 px above the overall curve (outside B1's area, within 4 px
     /// of its own curve), the hover `interaction::hover::at` gives there. With B1 selected, and
-    /// with B2 selected, the frame equals main's (the same ghost, no band hovered), and B1's area
-    /// (x 620–700, y 200–260) equals the no-hover render; a hover fill there would differ.
+    /// with B2 selected, the frame equals main's (the same ghost, no band hovered) but for the
+    /// ghost's mark: B1's box shows under the near-curve hover, so the mark stands below the ghost
+    /// there and above it in main's frame. The frames differ only in the mark's two block places:
+    /// the frame's below block holds the mark main's above block holds, and each frame's other
+    /// place is the frame with no preview there. B1's area (x 620–700, y 200–260) equals the
+    /// no-hover render; a hover fill there would differ.
     #[test]
     fn rev1_near_curve_outside_the_area_draws_no_hover_fill() {
         use crate::model::state::BandPart;
@@ -2391,9 +2465,55 @@ pub(crate) mod layer_tests {
                     ..near
                 };
                 let mut shot = |hover| frame(&mut r, Cache::default(), display(hover)).0;
+                let bare = shot(Some(Hover {
+                    preview: None,
+                    ..main
+                }));
                 let (img, main, none) = (shot(Some(near)), shot(Some(main)), shot(None));
                 let curve_fill = shot(Some(as_curve));
-                assert!(img == main, "{at}: the frame equals main's");
+                // The same frame but for the ghost's mark: B1's box shows under the near-curve
+                // hover, so the mark sits below the ghost there and above it in main's frame.
+                let bands = draw::Bands::new(&eq.snapshot, &eq.selection);
+                let Some(draw::preview::Look::Ghost { centre, .. }) =
+                    interaction::hover::look(&bands, &layout, Some(near))
+                else {
+                    panic!("{at}: a ghost");
+                };
+                let g = draw::preview::ghost_centre(centre);
+                let size = layout.window();
+                let blocks = [false, true]
+                    .map(|below| draw::preview::ghost_mark_block(g.x, g.y, size, below));
+                let in_block = |(x, y): (usize, usize)| {
+                    let q = iced::Point::new(x as f32 + 0.5, y as f32 + 0.5);
+                    blocks.iter().any(|b| b.contains(q))
+                };
+                let (w, h) = (size.width as usize, size.height as usize);
+                for q in (0..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
+                    if !in_block(q) {
+                        assert_eq!(px(&img, q), px(&main, q), "{at}: {q:?} equals main's");
+                    }
+                }
+                // The mark moved below the ghost: each frame's place without the mark is the
+                // frame with no preview, and the frame's below block holds main's above block
+                // (its 4 × 4 corners aside, where the rounded block shows what lies under it),
+                // the mark's 20 × 12 box inked.
+                let [above, below] = blocks;
+                let at_px = |b: iced::Rectangle| (b.x as usize, b.y as usize);
+                let ((ax, ay), (bx, by)) = (at_px(above), at_px(below));
+                let rounded =
+                    |dx: usize, dy: usize| !(4..24).contains(&dx) && !(4..14).contains(&dy);
+                let mut inked = 0;
+                for (dx, dy) in (0..28).flat_map(|dx| (0..18).map(move |dy| (dx, dy))) {
+                    let (qa, qb) = ((ax + dx, ay + dy), (bx + dx, by + dy));
+                    assert_eq!(px(&img, qa), px(&bare, qa), "{at}: nothing above, {qa:?}");
+                    assert_eq!(px(&main, qb), px(&bare, qb), "{at}: nothing below, {qb:?}");
+                    if !rounded(dx, dy) {
+                        assert_eq!(px(&img, qb), px(&main, qa), "{at}: the mark below, {qb:?}");
+                    }
+                    let in_mark = (4..24).contains(&dx) && (3..15).contains(&dy);
+                    inked += usize::from(in_mark && px(&img, qb) != px(&img, (bx + 1, by + 9)));
+                }
+                assert!(inked > 20, "{at}: the mark drawn below ({inked} px)");
                 let (x0, y0) = corner;
                 let area = (x0..=x0 + 80).flat_map(|x| (y0..=y0 + 60).map(move |y| (x, y)));
                 for q in area.clone() {

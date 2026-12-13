@@ -16,6 +16,7 @@ pub mod box_picker;
 pub mod box_states;
 #[cfg(all(test, feature = "render"))]
 mod bypass_tests;
+pub mod catch_up;
 pub mod edge_dots;
 pub mod entry_states;
 pub mod knob_states;
@@ -112,6 +113,10 @@ pub struct SceneState {
     /// The scene's [`MockBackend`] plays a host that gives no sidechain input; `false` (every
     /// scene but the no-sidechain ones): a sidechain is present.
     pub no_sidechain: bool,
+    /// A fade caught mid-way (the `fade-*` scenes): played through the app last, after the
+    /// pointer's move to [`SceneState::cursor`], its frames on synthetic instants. `None` (every
+    /// other scene): the dots' and fills' fades drawn at rest (`graph::fades::Clock::settle`).
+    pub fade: Option<Fade>,
 }
 
 /// A user action a scene replays, as the widgets publish it.
@@ -206,6 +211,56 @@ pub enum Step {
     /// A click on the shape button of this band's box, the band hovered: its shape picker opens
     /// (`crate::param_display::picker`; `box-picker-open`).
     BoxPicker(BandId),
+}
+
+/// A fade a scene catches mid-way ([`SceneState::fade`]): the trigger through the app, then two
+/// frames, at `t0` and `t0` + `ms` (the clock counts from the first frame after the trigger).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fade {
+    /// A left click (press and release) on the display at `at`: a deselecting background click.
+    Click { at: Point, ms: u64 },
+    /// No trigger of its own: the pointer's move to [`SceneState::cursor`] (a dot: its hover
+    /// fill arrives).
+    Frames { ms: u64 },
+    /// The pointer leaves the display (the pointer-away wait, then the idle form).
+    Leave { ms: u64 },
+}
+
+/// Plays `fade` into `app` (a window of `size`): its trigger, then frames at `t0` and `t0` + its
+/// `ms`.
+fn play_fade(app: &mut SauceApp, fade: Fade, size: Size) {
+    use crate::app::Message;
+    use crate::graph::interaction::{Button, InputEvent, Modifiers};
+    let send = |app: &mut SauceApp, event| app.update(Message::Interaction { event, size });
+    let (button, mods) = (Button::Left, Modifiers::default());
+    let ms = match fade {
+        Fade::Click { at, ms } => {
+            let pos = crate::graph::geometry::Point::new(f64::from(at.x), f64::from(at.y));
+            let (clicks, t_ms) = (1, 0);
+            let press = InputEvent::Press {
+                button,
+                pos,
+                mods,
+                clicks,
+                t_ms,
+            };
+            send(app, press);
+            send(app, InputEvent::Release { button, pos, mods });
+            ms
+        }
+        Fade::Frames { ms } => ms,
+        Fade::Leave { ms } => {
+            // The pointer leaves the window: away (the band controls' layer), then the display's
+            // leave.
+            app.update(Message::PointerZone(crate::graph::fades::Zone::Away));
+            send(app, InputEvent::Leave);
+            ms
+        }
+    };
+    let t0 = Instant::now();
+    for now in [t0, t0 + Duration::from_millis(ms)] {
+        app.update(Message::Tick(now));
+    }
 }
 
 /// Moves a [`Step::HeldDrag`] makes: `scripts/pointer.sh moverel` over 600 ms at 8 ms per step
@@ -493,6 +548,15 @@ impl Scene {
             }
             (None, None) => {}
         }
+        match self.state.fade {
+            // The hover the pointer made (or the override) drawn at rest.
+            None => {
+                app.observe_fades(crate::graph::fades::Input::Other);
+                app.fades.settle();
+                app.block_fade.settle();
+            }
+            Some(fade) => play_fade(&mut app, fade, self.size),
+        }
         app
     }
 
@@ -504,6 +568,10 @@ impl Scene {
     /// builds the scene's interface fresh with the menu already open — drawn settled
     /// (`menus::Fade`), whatever instant its redraw carries.
     fn settle(&self, app: &mut SauceApp) {
+        // The dots' and fills' fades at rest, the pointer-away wait not run (`graph::fades`); the
+        // band controls' hold and fades ended (`panel::fade`).
+        app.fades.settle();
+        app.block_fade.settle();
         if self.state.analyzer == AnalyzerFeed::None && app.animating() {
             crate::param_display::run_out_fade(app);
         }
@@ -1007,6 +1075,93 @@ pub const BELL1_HOVER_AT: Point = Point::new(664.0, 165.0);
 pub fn bell1_hover() -> Scene {
     let at = on_default_plot(&Regions::PRODUCT, BELL1_HOVER_AT, fresh_range());
     hover_scene("bell-1k-hover", bell1_snapshot(), Vec::new(), at)
+}
+
+/// Where `fade-deselect-mid` clicks: the background well below `BELL1`'s curve and more than
+/// the hover disc's 100 px from its dot, at the reference window.
+pub const FADE_DESELECT_AT: Point = Point::new(250.0, 520.0);
+
+/// The ms after the deselecting click's first frame `fade-deselect-mid` is drawn at: the mark
+/// and the selected fill half way through their fade (`graph::fades`).
+pub const FADE_DESELECT_MS: u64 = 189;
+/// The ms after the pointer reached the dot `fade-hover-fill-mid` is drawn at: the hover fill
+/// half way in.
+pub const FADE_HOVER_FILL_MS: u64 = 250;
+/// The ms after the pointer left the display `fade-idle-mid` is drawn at: half way to the idle
+/// form.
+pub const FADE_IDLE_MS: u64 = 2800;
+/// The ms after the deselecting click's first frame `fade-block-hold` is drawn at: the band
+/// controls held, full (`panel::fade`).
+pub const FADE_BLOCK_HOLD_MS: u64 = 300;
+/// The ms after the deselecting click's first frame `fade-block-mid` is drawn at: the band
+/// controls half way through their fade out.
+pub const FADE_BLOCK_MID_MS: u64 = 615;
+
+/// `fade-deselect-mid`, `fade-hover-fill-mid`, `fade-idle-mid`: `BELL1` caught half way through
+/// its deselect (selected, then a background click at [`FADE_DESELECT_AT`]), its hover fill's
+/// arrival (the pointer on its dot, unselected) and its selected dot's pointer-away fade;
+/// `fade-block-hold`, `fade-block-mid`: the same click's band controls held
+/// ([`FADE_BLOCK_HOLD_MS`]) and half way out ([`FADE_BLOCK_MID_MS`]).
+#[must_use]
+pub fn fade_scenes() -> [Scene; 5] {
+    let range = bell1_snapshot().display_range;
+    let click = on_default_plot(&Regions::PRODUCT, FADE_DESELECT_AT, range);
+    let dot = on_default_plot(&Regions::PRODUCT, BELL1_HOVER_AT, fresh_range());
+    let scene = |id, selection: Vec<BandId>, cursor, fade| Scene {
+        id,
+        size: PRODUCT_SIZE,
+        scale: 1.0,
+        state: SceneState {
+            cursor,
+            snapshot: bell1_snapshot(),
+            selection,
+            fade: Some(fade),
+            ..SceneState::default()
+        },
+        demo: None,
+        regions: &Regions::PRODUCT,
+    };
+    let (ms, at) = (FADE_DESELECT_MS, click);
+    [
+        scene(
+            "fade-deselect-mid",
+            vec![band_id(0)],
+            Some(click),
+            Fade::Click { at, ms },
+        ),
+        scene(
+            "fade-hover-fill-mid",
+            Vec::new(),
+            Some(dot),
+            Fade::Frames {
+                ms: FADE_HOVER_FILL_MS,
+            },
+        ),
+        scene(
+            "fade-idle-mid",
+            vec![band_id(0)],
+            None,
+            Fade::Leave { ms: FADE_IDLE_MS },
+        ),
+        scene(
+            "fade-block-hold",
+            vec![band_id(0)],
+            Some(click),
+            Fade::Click {
+                at,
+                ms: FADE_BLOCK_HOLD_MS,
+            },
+        ),
+        scene(
+            "fade-block-mid",
+            vec![band_id(0)],
+            Some(click),
+            Fade::Click {
+                at,
+                ms: FADE_BLOCK_MID_MS,
+            },
+        ),
+    ]
 }
 
 /// A display fixture `p` (a point measured on a plot at the 1187 × 712 window) on
@@ -1527,6 +1682,18 @@ pub fn slope_menu_hover_12() -> Scene {
     scene
 }
 
+/// `slope-menu-open-fractional`: the slope menu of a Low Cut at 1 kHz at 21.7 dB/oct, a slope
+/// between two rows (as a drag's release, a wheel nudge or a typed `21.7` leaves it): no row
+/// current, every row its own text, the tab at rest between the 18 and the 24 rows, 3.7 / 6 of
+/// the pitch above the 18 row's centre; mouse outside.
+#[must_use]
+pub fn slope_menu_open_fractional() -> Scene {
+    use crate::panel::PanelButton::Slope as SlopeText;
+    let mut scene = menu_scene("slope-menu-open-fractional", Shape::LowCut, SlopeText);
+    scene.state.snapshot.bands[0] = band(Shape::LowCut, 21.7, 1000.0, 0.0, 1.0);
+    scene
+}
+
 /// The range button's centre the capture driver clicked (LM §2: `lib.sh` `range()`, (1119, 54)).
 pub const RANGE_BUTTON_AT: Point = Point::new(1119.0, 54.0);
 /// The "6 dB" row's point of capture session 3's Q1 (LM §12: (1125, 94)).
@@ -1706,8 +1873,9 @@ pub fn in_item(
 
 /// `help-menu-open`: a fresh instance, the
 /// creation previews switched off through the Help menu, then the menu opened again by a press on
-/// "Help", the pointer still there: its wells (the three switches with the previews' row
-/// unchecked; `Window size ▸` and `Analyzer colours ▸`; `About SauceEQ`), the item drawn pressed. The look is SauceEQ's own; it is
+/// "Help", the pointer still there: its four wells, eight rows (`Hints`; the four switches with the
+/// previews' row unchecked; `Window size ▸` and `Analyzer colours ▸`; `About SauceEQ`), the item
+/// drawn pressed. The look is SauceEQ's own; it is
 /// not compared.
 #[must_use]
 pub fn help_menu_open() -> Scene {
@@ -2013,7 +2181,7 @@ pub fn help_analyzer_colours_open() -> Scene {
 
 /// `output-panel-open`: a fresh instance with the output gain at −12 dB, the
 /// output drawer opened by a click on the bar's output value, mouse outside: the knob (its arc
-/// from 0 dB at the top to −12 dB, travel 1/3), `Output gain` and `-12.0 dB` beside it, the
+/// from 0 dB at the top to −12 dB, travel 1/3), `Output gain` and `-12 dB` beside it, the
 /// Depth slider at 100 %, Phase invert and Auto gain off, Meter on (the output drawer's design).
 #[must_use]
 pub fn output_panel_open() -> Scene {
@@ -2152,6 +2320,17 @@ pub fn default_empty_150() -> Scene {
     }
 }
 
+/// `analyzer-pre-post-200`: [`analyzer_form`]'s Pre + Post scene rasterised at 200 %: the
+/// spectrum's lines and area tops with one vertex per device column.
+#[must_use]
+pub fn analyzer_pre_post_200() -> Scene {
+    Scene {
+        id: "analyzer-pre-post-200",
+        scale: 2.0,
+        ..analyzer_form(true, true)
+    }
+}
+
 /// Every registered scene, in README order.
 #[must_use]
 pub fn all() -> Vec<Scene> {
@@ -2236,6 +2415,7 @@ pub fn all() -> Vec<Scene> {
         slope_menu_bell,
         slope_menu_lowcut,
         slope_menu_hover_12(),
+        slope_menu_open_fractional(),
         lasso_two_bands_held(),
         range_open,
         range_hover,
@@ -2258,6 +2438,7 @@ pub fn all() -> Vec<Scene> {
         help_analyzer_colours_open(),
         default_empty_smallest(),
         default_empty_150(),
+        analyzer_pre_post_200(),
         range_12db_smallest(),
         edge_dots::edge_dots(false),
         edge_dots::edge_dots(true),
@@ -2292,6 +2473,8 @@ pub fn all() -> Vec<Scene> {
     ]
     .into_iter()
     .chain(dyn_scenes())
+    .chain(fade_scenes())
+    .chain(catch_up::scenes())
     .collect()
 }
 
@@ -2988,7 +3171,7 @@ mod tests {
     }
 
     /// `help-menu-open` has the Help menu open, the previews off and the
-    /// other two switches on, saved through the scene's backend; the pointer's move went nowhere.
+    /// other four switches on, saved through the scene's backend; the pointer's move went nowhere.
     #[test]
     fn help_menu_open_has_the_menu_open_with_the_previews_off() {
         use crate::backend::{DisplaySwitch, DisplaySwitches};
@@ -3017,16 +3200,16 @@ mod tests {
     }
 
     /// Task WINDOW-SIZE-IN-HELP B2: the two `?` path scenes open `?` with the monitor's lists;
-    /// `help-size-list-open` rests on `Window size` (row 4 of `?`, y 104 … 124 at x W − 194 …
-    /// W − 4: centre (1213, 114.5) at the default window); `help-scaling-list-open` moves there
-    /// first, then onto the size list's `Scaling` (y 196 … 216 under the four sizes, at x W − 328 …
-    /// W − 196: centre (1050, 206.5)), and rests on the scaling list's first step (x W − 470 …
-    /// W − 330: centre (912, 206.5)). Slice A2P-02's places at 1312: `?` 1118 … 1308, the size
+    /// `help-size-list-open` rests on `Window size` (row 7 of `?`, y 154 … 174 at x W − 194 …
+    /// W − 4: centre (1213, 164.5) at the default window); `help-scaling-list-open` moves there
+    /// first, then onto the size list's `Scaling` (y 246 … 266 under the four sizes, at x W − 328 …
+    /// W − 196: centre (1050, 256.5)), and rests on the scaling list's first step (x W − 470 …
+    /// W − 330: centre (912, 256.5)). Slice A2P-02's places at 1312: `?` 1118 … 1308, the size
     /// list 984 … 1116, the scaling list 842 … 982.
     /// `help-analyzer-colours-open` at 1312 × 668: the `?` menu 1118 … 1308, its `Analyzer
-    /// colours` row y 125 … 146 (centre (1213, 135.5)), where the pointer moves first; the list
-    /// beside it to its left at x W − 328 … W − 196 = 984 … 1116, its rows level from y 125, the
-    /// pointer resting on `Prism` (y 167 … 188: centre (1050, 177.5)); the `?` menu open with its
+    /// colours` row y 175 … 195 (centre (1213, 185.5)), where the pointer moves first; the list
+    /// beside it to its left at x W − 328 … W − 196 = 984 … 1116, its rows level from y 175, the
+    /// pointer resting on `Prism` (y 217 … 237: centre (1050, 227.5)); the `?` menu open with its
     /// lists, the spectrum in Two-tone (the list's check).
     #[test]
     fn the_analyzer_colours_scene_is_registered_as_described() {
@@ -3034,8 +3217,8 @@ mod tests {
         use crate::menus::context::Target;
         let scene = help_analyzer_colours_open();
         let [row, prism] = help_colours_rows_at(PRODUCT_SIZE, AnalyzerStyle::Prism);
-        assert_eq!(row.center(), Point::new(1213.0, 135.5));
-        assert_eq!(prism.center(), Point::new(1050.0, 177.5));
+        assert_eq!(row.center(), Point::new(1213.0, 185.5));
+        assert_eq!(prism.center(), Point::new(1050.0, 227.5));
         assert_eq!(scene.state.moves, [row.center()]);
         assert_eq!(scene.state.cursor, Some(prism.center()));
         let app = scene.app();
@@ -3051,9 +3234,9 @@ mod tests {
         let size = help_size_list_open();
         let scaling = help_scaling_list_open();
         let [window_size, on_scaling, step] = help_path_centres();
-        assert_eq!(window_size, Point::new(1213.0, 114.5));
-        assert_eq!(on_scaling, Point::new(1050.0, 206.5));
-        assert_eq!(step, Point::new(912.0, 206.5));
+        assert_eq!(window_size, Point::new(1213.0, 164.5));
+        assert_eq!(on_scaling, Point::new(1050.0, 256.5));
+        assert_eq!(step, Point::new(912.0, 256.5));
         assert_eq!(
             (size.state.cursor, &size.state.moves[..]),
             (Some(window_size), &[][..])

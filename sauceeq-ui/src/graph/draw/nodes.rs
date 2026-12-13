@@ -397,8 +397,8 @@ pub fn centre(band: &BandParams, layout: &Layout) -> Point {
     Point::new(snap(p.x), snap(p.y))
 }
 
-/// The fade values the dots are drawn from: what the function track's
-/// timers will supply. [`Fades::default`] — no band
+/// The fade values the dots are drawn from: the app's fade clock's
+/// (`graph::fades::Clock::fades`). [`Fades::default`] — no band
 /// leaving, no idle — is the build's "at once": a deselected dot takes the rest form in the frame of
 /// its deselect, and a selected dot keeps the selected form with the pointer away.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

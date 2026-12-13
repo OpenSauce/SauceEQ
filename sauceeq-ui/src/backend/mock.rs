@@ -597,6 +597,8 @@ mod tests {
             auto_range: true,
             previews: true,
             param_box: true,
+            hints: true,
+            readout: true,
         };
         assert_eq!(m.display_switches(), on);
         let off = on.with(DisplaySwitch::Previews, false);
@@ -605,6 +607,10 @@ mod tests {
         assert!(m.calls().is_empty() && m.generation() == 0);
         m.host_set_display_switches(on);
         assert_eq!((m.display_switches(), m.generation()), (on, 1));
+        for w in [DisplaySwitch::Hints, DisplaySwitch::Readout] {
+            m.set_display_switches(on.with(w, false));
+            assert!(!m.clone().display_switches().get(w), "{w:?} kept off");
+        }
     }
 
     // A new mock holds A live and B at defaults; the UI's write is

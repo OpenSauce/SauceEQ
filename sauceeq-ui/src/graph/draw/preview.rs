@@ -19,12 +19,14 @@
 //!   the creation-shape mark — a block ([`theme::CMARK_SIZE`], [`theme::CMARK_RADIUS`]) in
 //!   `--c-plot` and in it the glyph module's mark of the band's shape at 20 × 12 in `--c-ink-2`
 //!   ([`DragMark`], [`drag_mark`]).
-//!
-//! TODO: the creation shape's mark beside the ghost (Question F3).
+//! - Beside the ghost (the ghost's mark, L11d): the same block and mark for the shape a press at
+//!   the ghost creates (`Look::Ghost`'s `shape`, the curve zone's at the pointer's column), at
+//!   (+9, −25) from the ghost's centre as drawn, flipped to x − 37, below (+7) while a hover box
+//!   shows and the ghost's row is below the box's middle row ([`ghost_mark`]).
 
 use iced::widget::canvas::{Fill, Frame, Path, Style, fill::Rule};
 use iced::{Color, Point, Rectangle, Size, Vector};
-use sauceeq_dsp::band::{BandId, BandParams};
+use sauceeq_dsp::band::{BandId, BandParams, Shape};
 
 use super::Bands;
 use super::curves::{CurveLook, EdgeFade, canvas, faded, row, stroke_masked};
@@ -44,8 +46,12 @@ pub enum Look {
         pointer: geometry::Point,
         dashed: bool,
     },
-    /// The ghost node, centred on the overall curve at the pointer's column.
-    Ghost { centre: geometry::Point },
+    /// The ghost node, centred on the overall curve at the pointer's column, and `shape`, the
+    /// shape a press there creates (`interaction::create::on_curve`'s zone at that column).
+    Ghost {
+        centre: geometry::Point,
+        shape: Shape,
+    },
 }
 
 /// Preview curve stroke width, px (`--sw-band` 1.5).
@@ -206,16 +212,25 @@ pub fn draw_fill_faded(
 /// `ink_2`, its centre on the pixel corner nearest the summed curve's point at the pointer's
 /// column, so the square's edges lie on pixel edges.
 pub fn draw_ghost(frame: &mut Frame, layout: &Layout, look: Option<Look>, ghost: &Ghost) {
-    let Some(Look::Ghost { centre: c }) = look else {
+    let Some(Look::Ghost { centre, .. }) = look else {
         return;
     };
-    let snap = |v: f64| snap_edge((v + PIXEL_CENTRE) as f32);
+    let c = ghost_centre(centre);
     frame.with_clip(layout.plot(), |f| {
         f.with_save(|f| {
-            f.translate(Vector::new(snap(c.x), snap(c.y)));
+            f.translate(Vector::new(c.x, c.y));
             f.fill(&ghost.square, theme::palette().ink_2);
         });
     });
+}
+
+/// The ghost's centre as drawn (window px) for its curve point `centre`: the pixel corner nearest
+/// it, so the square's edges lie on pixel edges. Whole numbers: the ghost's own pixel, from which
+/// its mark is placed.
+#[must_use]
+pub fn ghost_centre(centre: geometry::Point) -> Point {
+    let snap = |v: f64| snap_edge((v + PIXEL_CENTRE) as f32);
+    Point::new(snap(centre.x), snap(centre.y))
 }
 
 // ---- The creation-shape mark during a creation drag ----
@@ -224,7 +239,12 @@ pub fn draw_ghost(frame: &mut Frame, layout: &Layout, look: Option<Look>, ghost:
 pub const DRAG_MARK_AT: (f32, f32) = (18.0, -25.0);
 /// The block's left edge from the node when flipped: node x − 46.
 pub const DRAG_MARK_FLIPPED_DX: f32 = -46.0;
-/// The block's top from the node when below it: node y + 7.
+/// The block's top-left from the ghost's centre as drawn, px: (ghost x + 9, ghost y − 25) — 3 px
+/// clear of the 12 × 12 ghost.
+pub const GHOST_MARK_AT: (f32, f32) = (9.0, -25.0);
+/// The block's left edge from the ghost when flipped: ghost x − 37.
+pub const GHOST_MARK_FLIPPED_DX: f32 = -37.0;
+/// The block's top from the node (or the ghost) when below it: y + 7.
 pub const MARK_BELOW_DY: f32 = 7.0;
 /// The block flips to the node's left when its right edge would pass W − this.
 pub const MARK_FLIP_FROM_RIGHT: f32 = 92.0;
@@ -236,13 +256,17 @@ const _: () = assert!(
     DRAG_MARK_AT.0 == 18.0
         && DRAG_MARK_AT.1 == -25.0
         && DRAG_MARK_FLIPPED_DX == -46.0
+        && GHOST_MARK_AT.0 == 9.0
+        && GHOST_MARK_AT.1 == -25.0
+        && GHOST_MARK_FLIPPED_DX == -37.0
         && MARK_BELOW_DY == 7.0
         && MARK_FLIP_FROM_RIGHT == 92.0
         && MARK_ABOVE_LIMIT_Y == 29.0
         && MARK_BELOW_LIMIT_FROM_BOTTOM == 4.0
 );
 
-/// The creation-shape mark of a band being drawn out, as placed: its block and, centred in it,
+/// The creation-shape mark of a band being drawn out (or beside the ghost, [`ghost_mark`]), as
+/// placed: its block and, centred in it,
 /// the shape's mark (window px, top-left and size), and the shape's index in the shape order
 /// (`glyphs::shape_mark`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -262,20 +286,78 @@ pub struct DragMark {
 /// ([`crate::bar::hint::keep_inside`]).
 #[must_use]
 pub fn drag_mark_block(nx: f32, ny: f32, window: Size, box_above: bool) -> Rectangle {
+    let offsets = (DRAG_MARK_AT, DRAG_MARK_FLIPPED_DX);
+    mark_block((nx, ny), offsets, window, box_above)
+}
+
+/// The block's rectangle beside the ghost whose centre as drawn is (`gx`, `gy`) ([`ghost_centre`])
+/// in a `window`: at (+9, −25); flipped to x − 37 when its right edge would pass W − 92; below
+/// (top + 7) while a hover box shows and the ghost's row is below the box's middle row
+/// (`below_box`), or when above would pass y 29; above again when below would pass H − 4; then
+/// kept inside the window ([`crate::bar::hint::keep_inside`]).
+#[must_use]
+pub fn ghost_mark_block(gx: f32, gy: f32, window: Size, below_box: bool) -> Rectangle {
+    let offsets = (GHOST_MARK_AT, GHOST_MARK_FLIPPED_DX);
+    mark_block((gx, gy), offsets, window, below_box)
+}
+
+/// A creation-shape mark's block from its anchor `(x, y)` (the node's pixel or the ghost's
+/// centre): at `at`, or at x + `flipped_dx` when the block's right edge at `at` would pass
+/// W − 92; below (y + 7) when `below` asks for it or above would pass y 29, unless below would
+/// pass H − 4; then kept inside the window.
+fn mark_block(
+    (x, y): (f32, f32),
+    (at, flipped_dx): ((f32, f32), f32),
+    window: Size,
+    below: bool,
+) -> Rectangle {
     let (w, h) = theme::CMARK_SIZE;
-    let right = nx + DRAG_MARK_AT.0 + w;
-    let x = match right > window.width - MARK_FLIP_FROM_RIGHT {
-        true => nx + DRAG_MARK_FLIPPED_DX,
-        false => nx + DRAG_MARK_AT.0,
+    let left = match x + at.0 + w > window.width - MARK_FLIP_FROM_RIGHT {
+        true => x + flipped_dx,
+        false => x + at.0,
     };
-    let (above, below) = (ny + DRAG_MARK_AT.1, ny + MARK_BELOW_DY);
-    let below_fits = below + h <= window.height - MARK_BELOW_LIMIT_FROM_BOTTOM;
-    let y = match (box_above || above < MARK_ABOVE_LIMIT_Y) && below_fits {
-        true => below,
-        false => above,
+    let (above_y, below_y) = (y + at.1, y + MARK_BELOW_DY);
+    let below_fits = below_y + h <= window.height - MARK_BELOW_LIMIT_FROM_BOTTOM;
+    let top = match (below || above_y < MARK_ABOVE_LIMIT_Y) && below_fits {
+        true => below_y,
+        false => above_y,
     };
-    let block = Rectangle::new(Point::new(x, y), Size::new(w, h));
+    let block = Rectangle::new(Point::new(left, top), Size::new(w, h));
     crate::bar::hint::keep_inside(block, window)
+}
+
+/// The mark of the shape of index `shape` placed in `block`: the glyph module's box centred in it.
+fn placed(block: Rectangle, shape: u8) -> DragMark {
+    let glyph = crate::glyphs::shape_mark(shape);
+    let size = Size::new(glyph.box_w, glyph.box_h);
+    let inset = Vector::new(
+        (block.width - size.width) / 2.0,
+        (block.height - size.height) / 2.0,
+    );
+    DragMark {
+        block,
+        mark: Rectangle::new(block.position() + inset, size),
+        shape,
+    }
+}
+
+/// The creation-shape mark beside the ghost, if `look` is one (`None` otherwise), on `layout`:
+/// [`ghost_mark_block`] from the ghost's centre as drawn, the mark of `look`'s shape in it.
+/// `box_middle`: the middle row of the hover box while one shows; the mark goes below the ghost
+/// while the ghost's row is below it.
+#[must_use]
+pub fn ghost_mark(
+    layout: &Layout,
+    look: Option<Look>,
+    box_middle: Option<f32>,
+) -> Option<DragMark> {
+    let Some(Look::Ghost { centre, shape }) = look else {
+        return None;
+    };
+    let g = ghost_centre(centre);
+    let below_box = box_middle.is_some_and(|middle| g.y > middle);
+    let block = ghost_mark_block(g.x, g.y, layout.window(), below_box);
+    Some(placed(block, shape.index()))
 }
 
 /// The creation-shape mark beside `drawn_out`, the band a creation drag is drawing out of
@@ -294,18 +376,7 @@ pub fn drag_mark(
     let c = super::nodes::centre(&slot.params, layout);
     let (nx, ny) = (c.x.floor(), c.y.floor());
     let block = drag_mark_block(nx, ny, layout.window(), box_above);
-    let shape = slot.params.shape.index();
-    let glyph = crate::glyphs::shape_mark(shape);
-    let size = Size::new(glyph.box_w, glyph.box_h);
-    let inset = Vector::new(
-        (block.width - size.width) / 2.0,
-        (block.height - size.height) / 2.0,
-    );
-    Some(DragMark {
-        block,
-        mark: Rectangle::new(block.position() + inset, size),
-        shape,
-    })
+    Some(placed(block, slot.params.shape.index()))
 }
 
 /// The mark's block about the origin, built once per canvas state

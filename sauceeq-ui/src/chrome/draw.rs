@@ -31,22 +31,20 @@ pub fn alpha(c: Color, a: f32) -> Color {
 /// `rect` (`BLOCK_SIZE` on whole pixels) with corners of `BLOCK_RADIUS`, opaque and
 /// flat in `face` (the block's one colour: the palette's `panel_bg` — `--bc-bg`, dark
 /// `--c-surface`, light `--c-drawer` — with the accent's pop at the block's tint α over it, the
-/// caller's), and its edge — `--mn-edge` (the palette's `menu_border`), [`theme::MENU_EDGE_W`]
+/// caller's), and its edge in `edge` (the caller's: `--mn-edge`, the palette's `menu_border`, at
+/// the block's fade), [`theme::MENU_EDGE_W`]
 /// wide — inside the outline on its four sides (the outline inset by half that width, stroked),
 /// in every state. No shadow, gradient, border tint or second layer.
-pub fn draw_block(frame: &mut Frame, rect: Rectangle, face: Color) {
+pub fn draw_block(frame: &mut Frame, rect: Rectangle, face: Color, edge: Color) {
     let block = Path::rounded_rectangle(rect.position(), rect.size(), k::BLOCK_RADIUS.into());
     frame.fill(&block, face);
     let (w, half) = (theme::MENU_EDGE_W, theme::MENU_EDGE_W / 2.0);
-    let edge = Path::rounded_rectangle(
+    let outline = Path::rounded_rectangle(
         Point::new(rect.x + half, rect.y + half),
         Size::new(rect.width - w, rect.height - w),
         (k::BLOCK_RADIUS - half).into(),
     );
-    let stroke = Stroke::default()
-        .with_color(theme::palette().menu_border)
-        .with_width(w);
-    frame.stroke(&edge, stroke);
+    frame.stroke(&outline, Stroke::default().with_color(edge).with_width(w));
 }
 
 #[cfg(test)]

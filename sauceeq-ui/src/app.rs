@@ -561,6 +561,9 @@ pub enum Message {
     /// A click on the analyzer or the output value (`crate::hoverpanel`): it opens or closes that
     /// value's panel (a click only, never the hover).
     HoverPanel(crate::hoverpanel::Event),
+    /// The pointer moved into another zone of the window (the window's root saw it,
+    /// `graph::fades::watch`): the idle form's trigger (`graph::fades::Zone`).
+    PointerZone(graph::fades::Zone),
     /// A drawer control's input (`crate::hoverpanel::controls`): a press, its moves, its release
     /// or its cancel, a wheel turn — handled by the control's drawer
     /// (`analyzer_panel`, `output_panel`).
@@ -1469,6 +1472,16 @@ pub struct SauceApp {
     /// The bottom strip's hover panels: closed at construction, so a
     /// reopened editor keeps nothing sticky.
     pub(crate) hover: crate::hoverpanel::Hover,
+    /// The clock the dots' and the fills' fades run on (`graph::fades`): observed after every
+    /// update ([`Self::observe_fades`]), advanced by the frame ticks, drawn through
+    /// `graph::view_held`.
+    pub(crate) fades: graph::fades::Clock,
+    /// The band controls' hold and fades (`panel::fade`): observed after every update, advanced
+    /// by the frame ticks, drawn through [`Self::panel_fade`] and the panel's model in `view`.
+    pub(crate) block_fade: panel::fade::BlockFade,
+    /// The pointer's zone for the idle form, written by the window's root at every pointer event
+    /// (`graph::fades::watch`) and by [`Message::PointerZone`].
+    zone: graph::fades::watch::ZoneCell,
     /// The output drawer's held Depth press (`app::output_panel`).
     output_panel: output_panel::OutputPanel,
     /// The kept UI settings' holder, the colour mode its first field, the spectrum's colour style
@@ -1627,6 +1640,9 @@ impl SauceApp {
             failure: None,
             sent_switch: None,
             hover: crate::hoverpanel::Hover::default(),
+            fades: graph::fades::Clock::default(),
+            block_fade: panel::fade::BlockFade::default(),
+            zone: graph::fades::watch::ZoneCell::default(),
             output_panel: output_panel::OutputPanel::default(),
             kept: crate::settings::KeptHolder::private(crate::settings::Kept::DEFAULT),
             scale: 1.0,
@@ -2035,7 +2051,8 @@ impl SauceApp {
     }
 
     /// Whether a per-frame tick is needed: the spike's placeholder, the live analyzer, the
-    /// output meter, the parameter display's fade, or a preset save's write in flight (each
+    /// output meter, the parameter display's fade, the dots' and fills' fades
+    /// (`graph::fades`), or a preset save's write in flight (each
     /// tick looks for its result, [`Self::poll_saves`]).
     #[must_use]
     pub fn animating(&self) -> bool {
@@ -2045,6 +2062,8 @@ impl SauceApp {
             || self.meter_active
             || self.param_display.animating()
             || self.hover.animating()
+            || self.fades.animating()
+            || self.block_fade.animating()
             || self.menus.animating()
             || self.arrows.pending()
             || self.dynamics_can_move()
@@ -2102,7 +2121,22 @@ impl SauceApp {
     /// follows a `metering` flag the message changed ([`Self::follow_metering`]).
     pub fn update(&mut self, message: Message) {
         let block = self.block_now();
+        let input = self.fade_input(&message);
+        // A double-click's second press on the display (the band controls' arrival).
+        let double = matches!(
+            message,
+            Message::Interaction {
+                event: graph::interaction::InputEvent::Press {
+                    button: graph::interaction::Button::Left,
+                    clicks: 2..,
+                    ..
+                },
+                ..
+            }
+        );
         self.handle(message);
+        self.observe_fades(input);
+        self.block_fade.observe(&self.state, input, double);
         // The shown band's block widened or narrowed (its Dynamic switch by the switch, the band
         // menu, Undo or Redo): it settles before it takes a press.
         if let (Some((band, was)), Some((now_band, now))) = (block, self.block_now())
@@ -2112,6 +2146,53 @@ impl SauceApp {
             self.block_moved = Some(None);
         }
         self.follow_metering();
+    }
+
+    /// What `message` is to the fade clock (`graph::fades::Input`), read before it is handled:
+    /// the display's pointer events with the interaction machine's mode before them, the
+    /// pointer on a hover box (a pointer event in the window).
+    fn fade_input(&self, message: &Message) -> graph::fades::Input {
+        match message {
+            Message::Interaction { event, .. } => {
+                graph::fades::Input::of(*event, &self.interaction.mode)
+            }
+            Message::ParamDisplay(_) => graph::fades::Input::Pointer,
+            Message::PointerZone(zone) => graph::fades::Input::Zone(*zone),
+            _ => graph::fades::Input::Other,
+        }
+    }
+
+    /// After an update: the fade clock observes the selection, the band whose hover fill would
+    /// show, the bands that exist, the range list and what the update was (`input`).
+    pub(crate) fn observe_fades(&mut self, input: graph::fades::Input) {
+        let range_open = self.range_menu.is_open();
+        let observed = graph::fades::Observed {
+            covered: self.display_covered(),
+            zone: self.zone.get(),
+            ..graph::fades::Observed::of(&self.state, range_open, input)
+        };
+        self.fades.observe(observed);
+    }
+
+    /// Whether a menu, a list or a dialog is open over the display (a right-click menu, the
+    /// preset or Help list, the range list, the shape / slope menu, a drawer's list, the delete
+    /// confirm, About): the idle form counts the pointer as on the display while one is.
+    pub(crate) fn display_covered(&self) -> bool {
+        self.context.is_open()
+            || self.range_menu.is_open()
+            || self.menus.open().is_some()
+            || self.analyzer_list_shown()
+            || self.delete_confirm.is_some()
+            || self.about.is_some()
+    }
+
+    /// Whether the analyzer drawer's choice list shows: held open on a live drawer (appearing or
+    /// shown), as the drawer draws it.
+    fn analyzer_list_shown(&self) -> bool {
+        use crate::hoverpanel::{Phase, Which};
+        let phase = self.hover.panels().phase(Which::Analyzer);
+        let live = matches!(phase, Phase::Appearing | Phase::Shown);
+        self.analyzer_list.shown(live).is_some()
     }
 
     /// [`Self::update`] without the meter's follow-up.
@@ -2151,6 +2232,8 @@ impl SauceApp {
                 self.tick_meter(now);
                 self.param_display.tick(now);
                 self.hover.tick(now);
+                self.fades.tick(now);
+                self.block_fade.tick(now);
                 self.settle_block(now);
                 for (i, live) in self.dyn_live.iter_mut().enumerate() {
                     let band = BandId::try_from(i).ok();
@@ -2395,6 +2478,8 @@ impl SauceApp {
             Message::SwitchSlot => self.switch_slot(),
             Message::CopySlot => self.copy_slot(),
             Message::HoverPanel(event) => self.hover.update(event),
+            // The fade clock reads it (`Self::fade_input`); kept for a selection made later.
+            Message::PointerZone(zone) => self.zone.set(zone),
             // C2: a press whose release was lost is cancelled before the new one acts.
             Message::Drawer(input) => {
                 use crate::hoverpanel::{Input, Which};
@@ -3575,7 +3660,13 @@ impl SauceApp {
                     self.dyn_live,
                     self.interaction.dyn_pointer(),
                 );
-                graph::view_held(&self.state, regions, self.spectra(), meter, shown)
+                let hover_now = graph::fades::hover_now(&self.state);
+                let shown_box = self
+                    .param_display()
+                    .filter(|m| m.alpha > 0.0)
+                    .map(|m| m.band);
+                let faded = (self.fades.fades(), self.fades.fills(hover_now), shown_box);
+                graph::view_held(&self.state, regions, self.spectra(), meter, shown, faded)
             }
         };
         let name = Arc::clone(&self.preset_label);
@@ -3586,9 +3677,11 @@ impl SauceApp {
         // their rule itself (the menus' cells, below).
         let shown_box = self.param_display();
         // Its control shows open only for a menu it opened (not the box's slope menu). The block
-        // is one layer at the band controls' fade.
+        // is drawn at the band controls' fade value, a leaving one drawn only (`panel::fade`).
         let menu = self.menus.panel_kind();
-        let shown = panel::Model::of(&self.state).map(|m| panel::Model { menu, ..m });
+        let live_block = self.block_fade.live(&self.state);
+        let menu = menu.filter(|_| live_block);
+        let shown = (self.block_fade.model(&self.state)).map(|m| panel::Model { menu, ..m });
         let live = shown.map(|m| crate::panel::dynamics::live::Live {
             bars: self.dyn_live(m.band),
             numbers: self.dyn_numbers(m.band),
@@ -3596,6 +3689,7 @@ impl SauceApp {
         });
         let panel = panel::Panel::new(shown, regions)
             .faded(self.panel_fade())
+            .drawn_only(!live_block)
             .settling(self.block_moved.is_some())
             .live(live.unwrap_or_default())
             .into();
@@ -3694,11 +3788,18 @@ impl SauceApp {
         layers.insert(shields_end, about_shield);
         layers.insert(shields_end, analyzer_shield);
         // The root keeps the modifiers the shell last reported, for widgets created while a key
-        // is held (issue #38): it sees each event before any layer.
+        // is held (issue #38), and the pointer's zone for the idle form: both see each event
+        // before any layer.
         let layers = Stack::with_children(layers)
             .width(Length::Fill)
             .height(Length::Fill);
-        crate::keys::HeldWatch::new(layers).into()
+        // Published only while the idle form can change: a band selected, nothing open over the
+        // display (a menu closing takes the zone the cell holds then).
+        let wake = !self.state.selection.is_empty() && !self.display_covered();
+        let zone = self.zone.clone();
+        let watched =
+            graph::fades::watch::Watch::new(layers, regions, zone, wake, Message::PointerZone);
+        crate::keys::HeldWatch::new(watched).into()
     }
 
     /// The failure message's layer (`bar::message`, L19b): the save field's message while it is
@@ -3737,13 +3838,12 @@ impl SauceApp {
         self.failure
     }
 
-    /// The band controls' fade value, the opacity the whole block is drawn at: 1 while a band is
-    /// shown, 0 when none — at once, in the update that selects or deselects
-    /// (`panel::widget::fade_at_once`). A later hold and fades will set this value through the
-    /// frames between.
+    /// The band controls' fade value the block is drawn at (`panel::fade::BlockFade::value`): 1
+    /// while a band is shown but while a creating double-click's block arrives, a deselected
+    /// block's while it holds and fades out, 0 with no block.
     #[must_use]
     pub fn panel_fade(&self) -> f32 {
-        panel::widget::fade_at_once(panel::Model::of(&self.state).is_some())
+        self.block_fade.value(&self.state)
     }
 
     /// The open shape / slope menu.
@@ -3965,7 +4065,9 @@ impl SauceApp {
     /// (the bars leave it out of the grip; `None` elsewhere keeps the
     /// bars' cache through every other pointer move).
     fn readout_plate_over_grip(&self) -> Option<iced::Rectangle> {
-        let x = self.state.hover.and_then(|h| h.readout_x)?;
+        // `Frequency readout` off: no plate, no cut in the grip.
+        let on = self.state.switches.readout;
+        let x = self.state.hover.and_then(|h| h.readout_x).filter(|_| on)?;
         let (window, range) = (self.window, self.state.drawn_range());
         let layout = graph::layout::Layout::new(window, self.regions, range, self.state.view);
         let (_, _, plate) = graph::draw::readout::place(&layout, x)?;

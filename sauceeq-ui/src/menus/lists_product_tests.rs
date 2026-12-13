@@ -229,7 +229,7 @@ mod b {
     const MODES: [(Mode, &Palette); 2] = [(Mode::Dark, &DARK), (Mode::Light, &LIGHT)];
 
     /// One form — h = 8 + Σ (21 · rows + 4) + 4 · (wells − 1) at the token widths: the
-    /// band menu 150 × 225 (a Low Cut's 204), the background menu 155 × 183, the `?` menu 190 × 75,
+    /// band menu 150 × 225 (a Low Cut's 204), the background menu 155 × 183, the `?` menu 190 × 204,
     /// the shape submenu 150 × 222, the slope submenu 124 × 180 (eight slopes); the band menu's
     /// wells x 4 … 146 at y 4 … 71, 75 … 121, 125 … 192, 196 … 221.
     #[test]
@@ -251,7 +251,7 @@ mod b {
         let background = items::rows(eq, Target::Background);
         assert_eq!(size(&background), (155.0, 183.0), "the background menu");
         let help = items::rows(eq, Target::Help(Some(Lists::fresh())));
-        assert_eq!(size(&help), (190.0, 154.0), "the ? menu");
+        assert_eq!(size(&help), (190.0, 204.0), "the ? menu");
         let sub = |label: &str| band_rows[index(&band_rows, label)].submenu().expect("rows");
         assert_eq!(size(sub(items::SHAPE)), (150.0, 222.0), "the shape submenu");
         assert_eq!(size(sub(items::SLOPE)), (124.0, 180.0), "the slope submenu");
@@ -423,6 +423,37 @@ mod b {
                 nearest(&lit, check, p.menu_highlight_text) <= 8,
                 "{mode:?}: lit check"
             );
+        }
+    }
+
+    /// The open `?` menu in both modes: the `Hints` and `Frequency readout` rows (found by
+    /// `help::row_of`, their labels read) each draw their check in `--c-ink` while the switch is
+    /// on, and none while it is off; the other switch rows keep theirs either way.
+    #[test]
+    fn help_menu_hints_and_readout_checks_in_both_modes() {
+        use crate::backend::DisplaySwitch::{Hints, ParamBox, Readout};
+        use crate::menus::help;
+        crate::theme::load_fonts();
+        for (mode, p) in MODES {
+            for on in [true, false] {
+                let mut shell = Shell::with(bell(), mode);
+                let switches = shell.app.state().switches;
+                shell.app.state_mut().switches = switches.with(Hints, on).with(Readout, on);
+                shell.to(crate::bar::layout::help_rect(&Regions::PRODUCT, WINDOW).center());
+                shell.click(Button::Left);
+                let (rows, laid, place) = shell.menu(None);
+                shell.to(Point::new(place.outer.center_x(), place.outer.y + 2.0));
+                let img = shell.frame();
+                let rects = place.rows(&laid);
+                for switch in [Hints, Readout, ParamBox] {
+                    let i = help::row_of(switch);
+                    assert_eq!(rows[i].label(), Some(help::label(switch)), "{mode:?}");
+                    let check = row_parts(rects[i], false).check;
+                    let d = nearest(&img, check, p.menu_text);
+                    let want = on || switch == ParamBox;
+                    assert_eq!(d <= 8, want, "{mode:?}, {switch:?} on {on}: {d}");
+                }
+            }
         }
     }
 
@@ -1726,13 +1757,13 @@ mod b {
             }
         }
 
-        /// The `?` menu (the rows main has), its wells in the menu's order, each holding its rows
-        /// that exist: the `?` menu 190 × 154 at x 993 … 1183, y 27 … 181 — the three switches in
-        /// one well (rows 21 high from y 33) in the design's order (`Hover box`,
-        /// `New-band preview`, `Auto-expand range`), each checked while on; then the third well,
-        /// `Window size ▸` on y 104 and `Analyzer colours ▸` its last row on y 125; then the last
-        /// well, `About SauceEQ` on y 154. The order read twice: each row's text, and a press on
-        /// each switch row through the app turning off that row's switch (and only it).
+        /// The `?` menu in its full form, its four wells in the menu's order: the `?` menu 190 × 204 at
+        /// x 993 … 1183, y 27 … 231 — `Hints` on y 33; then the four switches (rows 21 high from
+        /// y 62) in the design's order (`Hover box`, `Frequency readout`, `New-band preview`,
+        /// `Auto-expand range`), each checked while on; then the third well, `Window size ▸` on
+        /// y 154 and `Analyzer colours ▸` its last row on y 175; then the last well,
+        /// `About SauceEQ` on y 204. The order read twice: each row's text, and a press on each
+        /// switch row through the app turning off that row's switch (and only it).
         #[test]
         fn help_menu_rows_and_switch_order() {
             crate::theme::load_fonts();
@@ -1744,13 +1775,18 @@ mod b {
             };
             let mut shell = Shell::with(bell(), Mode::Dark);
             let (rows, laid, place) = open(&mut shell);
-            assert_eq!(place.outer, r(993.0, 27.0, 190.0, 154.0));
+            assert_eq!(place.outer, r(993.0, 27.0, 190.0, 204.0));
             let ys: Vec<f32> = place.rows(&laid).iter().map(|r| r.y).collect();
-            let want_ys = [33.0, 54.0, 75.0, 96.0, 104.0, 125.0, 146.0, 154.0];
-            assert_eq!(ys, want_ys, "three wells");
+            let want_ys = [
+                33.0, 54.0, 62.0, 83.0, 104.0, 125.0, 146.0, 154.0, 175.0, 196.0, 204.0,
+            ];
+            assert_eq!(ys, want_ys, "four wells");
             let labels: Vec<_> = rows.iter().map(Row::label).collect();
             let want = [
+                Some("Hints"),
+                None,
                 Some("Hover box"),
+                Some("Frequency readout"),
                 Some("New-band preview"),
                 Some("Auto-expand range"),
                 None,
@@ -1760,19 +1796,22 @@ mod b {
                 Some("About SauceEQ"),
             ];
             assert_eq!(labels, want);
+            let switch_rows = [0, 2, 3, 4, 5];
             assert!(
-                rows[..3]
+                switch_rows
                     .iter()
-                    .all(|r| matches!(r, Row::Action { checked: true, .. }))
+                    .all(|&i| matches!(rows[i], Row::Action { checked: true, .. }))
             );
-            assert!(rows[4].submenu().is_some(), "`Window size ▸`");
-            assert!(rows[5].submenu().is_some(), "`Analyzer colours ▸`");
+            assert!(rows[7].submenu().is_some(), "`Window size ▸`");
+            assert!(rows[8].submenu().is_some(), "`Analyzer colours ▸`");
             let pressed = [
+                DisplaySwitch::Hints,
                 DisplaySwitch::ParamBox,
+                DisplaySwitch::Readout,
                 DisplaySwitch::Previews,
                 DisplaySwitch::AutoRange,
             ];
-            for (i, switch) in pressed.into_iter().enumerate() {
+            for (i, switch) in switch_rows.into_iter().zip(pressed) {
                 let mut shell = Shell::with(bell(), Mode::Dark);
                 let (_, laid, place) = open(&mut shell);
                 shell.to(place.rows(&laid)[i].center());
@@ -2480,8 +2519,8 @@ mod b {
 
         /// From `?`: the size
         /// list 132 × 125 beside `?` to its left, 2 px off — x W − 328 … W − 196 — its first row
-        /// level with `Window size` (y 104), so its top 98 (6 above); 859 … 991 × 98 … 223 at
-        /// 1187 × 712, 592 … 724 at 920 × 384. `?` (993 … 1183 × 27 … 181) stays open and drawn
+        /// level with `Window size` (y 154), so its top 148 (6 above); 859 … 991 × 148 … 273 at
+        /// 1187 × 712, 592 … 724 at 920 × 384. `?` (993 … 1183 × 27 … 231) stays open and drawn
         /// under it, `Window size` in the open look while the pointer is in the list;
         /// the list in the list form, `1312 × 668` (the default) checked.
         #[test]
@@ -2489,14 +2528,14 @@ mod b {
             crate::theme::load_fonts();
             for (mode, p) in [(Mode::Dark, &DARK), (Mode::Light, &LIGHT)] {
                 let (mut shell, (_, laid, place), w) = from_help(mode, WindowState::default());
-                assert_eq!(place.outer, r(993.0, 27.0, 190.0, 154.0), "{mode:?}: `?`");
+                assert_eq!(place.outer, r(993.0, 27.0, 190.0, 204.0), "{mode:?}: `?`");
                 let (_, list) = place.sub.expect("the size list open");
-                assert_eq!(list, r(859.0, 98.0, 132.0, 125.0), "{mode:?}");
+                assert_eq!(list, r(859.0, 148.0, 132.0, 125.0), "{mode:?}");
                 let parent = place.rows(&laid)[w];
                 let sizes = place.sub_rows(&laid);
                 assert_eq!(
                     (parent.y, sizes[0].y),
-                    (104.0, 104.0),
+                    (154.0, 154.0),
                     "level with `Window size`"
                 );
                 shell.to(Point::new(sizes[2].center_x() + 20.0, sizes[2].center_y()));
@@ -2518,25 +2557,25 @@ mod b {
                 assert!(nearest(&img, check, p.menu_text) <= 8, "{mode:?}: checked");
             }
             let (small, _) = help_placed(SMALL, WindowState::default(), false);
-            assert_eq!(small.outer, r(726.0, 27.0, 190.0, 154.0));
+            assert_eq!(small.outer, r(726.0, 27.0, 190.0, 204.0));
             assert_eq!(
                 small.sub.map(|(_, s)| s),
-                Some(r(592.0, 98.0, 132.0, 125.0))
+                Some(r(592.0, 148.0, 132.0, 125.0))
             );
         }
 
         /// From `?`: the
         /// scaling list is the third box, continuing left — x W − 470 … W − 330 — its first row
-        /// level with `Scaling` (y 196, the list's top 190), never upward: 717 … 857 × 190 … 370
-        /// at 1187 × 712 (190 … 391 with A-16's ninth row); at 920 × 384 kept inside:
-        /// x 450 … 590, y 190 … 370 (level with `Scaling` since the size list holds four rows,
-        /// A2P-02; 200 … 380 with five), 179 … 380 with the ninth row. `Window size` and `Scaling` both in the open
-        /// look with the pointer in the scaling list.
+        /// level with `Scaling` (y 246, the list's top 240), never upward: 717 … 857 × 240 … 420
+        /// at 1187 × 712 (240 … 441 with A-16's ninth row); at 920 × 384 kept inside:
+        /// x 450 … 590, y 200 … 380 (moved up from `Scaling`'s level since the `?` menu holds
+        /// eight rows), 179 … 380 with the ninth row. `Window size` and `Scaling` both in the
+        /// open look with the pointer in the scaling list.
         #[test]
         fn scaling_list_from_help() {
             crate::theme::load_fonts();
             let cases = [
-                (WindowState::default(), 180.0, 190.0),
+                (WindowState::default(), 180.0, 200.0),
                 (system_110(), 201.0, 179.0),
             ];
             for (state, h, small_top) in cases {
@@ -2547,10 +2586,10 @@ mod b {
                 };
                 let s = index(&window_size::rows(&lists), window_size::SCALING);
                 let scaling = place.sub_rows(&laid)[s];
-                assert_eq!((scaling.y, scaling.height), (196.0, 21.0));
+                assert_eq!((scaling.y, scaling.height), (246.0, 21.0));
                 shell.to(scaling.center());
                 let third = third_of(place, &laid, s, WINDOW).expect("the third box");
-                assert_eq!(third, r(717.0, 190.0, 140.0, h), "{h}");
+                assert_eq!(third, r(717.0, 240.0, 140.0, h), "{h}");
                 let steps = third_rows(place, &laid, s, WINDOW);
                 assert_eq!(steps[0].y, scaling.y, "level with `Scaling`");
                 shell.to(Point::new(steps[1].center_x() + 20.0, steps[1].center_y()));
@@ -2604,9 +2643,9 @@ mod b {
             let scene = crate::scenes::help_scaling_list_open();
             for (mode, p) in [(Mode::Dark, &DARK), (Mode::Light, &LIGHT)] {
                 let img = help_scene_at(&scene, WINDOW, mode);
-                // `Window size` (y 104 … 124 in `?` at x 993) and `Scaling` (196 … 217 in the
-                // size list at x 859, `scaling_list_from_help`; 217 … 237 before A2P-02's four
-                // sizes), each on its row's centre as the help path finds it.
+                // `Window size` (y 154 … 174 in `?` at x 993) and `Scaling` (246 … 266 in the
+                // size list at x 859, `scaling_list_from_help`; 50 rows higher before the eight-row
+                // `?` menu), each on its row's centre as the help path finds it.
                 let [window_size, scaling, _] = crate::scenes::help_path_centres_at(WINDOW);
                 for (x, y) in [(993.0, window_size.y), (859.0, scaling.y)] {
                     assert_eq!(
@@ -2615,9 +2654,9 @@ mod b {
                         "{mode:?} at {y}"
                     );
                 }
-                // Each box's top pad, 3 px under its top: `?` 27, the size list 98, the third box
-                // 190 (`scaling_list_from_help`; 211 before A2P-02's four sizes, read at 214).
-                for pad in [(1088.0, 30.0), (925.0, 101.0), (787.0, 193.0)] {
+                // Each box's top pad, 3 px under its top: `?` 27, the size list 148, the third box
+                // 240 (`scaling_list_from_help`; 98 and 190 before the eight-row `?` menu).
+                for pad in [(1088.0, 30.0), (925.0, 151.0), (787.0, 243.0)] {
                     assert_eq!(px(&img, pad), rgb(p.menu_bg), "{mode:?}: a box at {pad:?}");
                 }
             }

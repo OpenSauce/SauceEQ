@@ -54,7 +54,7 @@ fn placed(laid: &Laid, row: usize, window: Size) -> Place {
 /// its style, the style in force checked and only it. Hung from its row: its top 6 px above the
 /// row's top, 96 high, 132 wide, 2 px left of the menu (x W − 328 … W − 196), its first row level
 /// with the row: x 984 … 1116 at the product's default window 1312, 859 … 991 at 1187 and
-/// 592 … 724 at 920, y 119 … 215 under main's rows (the row at y 125). Every place read from the
+/// 592 … 724 at 920, y 169 … 265 under the full menu's rows (the row at y 175). Every place read from the
 /// layer's layout.
 #[test]
 fn analyzer_colours_list() {
@@ -93,7 +93,7 @@ fn analyzer_colours_list() {
         assert_eq!(parent, at);
         assert_eq!(
             list,
-            Rectangle::new(Point::new(left, 119.0), Size::new(132.0, 96.0)),
+            Rectangle::new(Point::new(left, 169.0), Size::new(132.0, 96.0)),
             "{window:?}"
         );
         assert_eq!(list.y, row.y - 6.0, "top = the row's top − 6");
@@ -104,7 +104,7 @@ fn analyzer_colours_list() {
             .iter()
             .map(|r| (r.y, r.height))
             .collect();
-        let want = [(125.0, 21.0), (146.0, 21.0), (167.0, 21.0), (188.0, 21.0)];
+        let want = [(175.0, 21.0), (196.0, 21.0), (217.0, 21.0), (238.0, 21.0)];
         assert_eq!(ys, want, "{window:?}: one well, level with the row");
     }
 }
@@ -214,7 +214,7 @@ fn analyzer_colours_click_sets_the_style() {
 
 /// The menu's pointed-at state: the `Analyzer colours` row pointed at — the `?` menu open, the
 /// pointer resting on the row, the list not entered — fills `--mn-hover` over the row's pill,
-/// x W − 188 … W − 11 × y 125 … 145 (999 … 1176 at the rig's 1187; the audit's 1124 … 1302 at
+/// x W − 188 … W − 11 × y 175 … 195 (999 … 1176 at the rig's 1187; the audit's 1124 … 1302 at
 /// 1312), and draws its text and its ▸ in `--mn-hover-text`. Both modes.
 #[test]
 fn analyzer_colours_row_pointed_at() {
@@ -274,7 +274,7 @@ fn analyzer_colours_row_pointed_at() {
         );
         let fill = rgb(p.menu_highlight);
         let (mid, cx) = (row.center_y(), row.center_x());
-        let ((left, right), (top, bottom)) = ((999.0, 1176.0), (125.0, 145.0));
+        let ((left, right), (top, bottom)) = ((999.0, 1176.0), (175.0, 195.0));
         for (x, y) in [(left, mid), (right, mid), (cx, top), (cx, bottom)] {
             assert_eq!(px(&frame, x, y), fill, "{mode:?}: the fill at ({x}, {y})");
         }

@@ -37,6 +37,7 @@ use sauceeq_dsp::units::{gain, q};
 use super::buttons::{self as b, PanelButton};
 use super::constants as k;
 use super::dynamics::wells;
+use super::fade::ink;
 use super::placement::{self, BASE_DIAMETER};
 use super::{Dims, KnobId, Model, dynamics, gesture};
 use crate::app::Message;
@@ -74,9 +75,10 @@ pub struct Panel {
     knobs: Vec<Element<'static, KnobMsg>>,
     /// The app's layout: the display the panel's centre is read on.
     regions: &'static Regions,
-    /// The one opacity the whole block is drawn at: 0 gone … 1
-    /// shown ([`Panel::faded`]).
+    /// The fade value the block is drawn at: 0 gone … 1 shown ([`Panel::faded`]).
     fade: f32,
+    /// The block is drawn only: it takes no input ([`Panel::drawn_only`]).
+    drawn_only: bool,
     /// The block widened or narrowed a moment ago ([`Panel::settling`]).
     settling: bool,
     /// The shown band's live dynamics values ([`Panel::live`]).
@@ -88,13 +90,14 @@ impl Panel {
     #[must_use]
     pub fn new(model: Option<Model>, regions: &'static Regions) -> Self {
         let knobs = model.map_or_else(Vec::new, |m| {
-            KnobId::ALL.map(|k| knob(k, &m, regions)).into()
+            KnobId::ALL.map(|k| knob(k, &m, regions, 1.0)).into()
         });
         Self {
             model,
             knobs,
             regions,
             fade: 1.0,
+            drawn_only: false,
             settling: false,
             live: dynamics::live::Live::default(),
         }
@@ -116,18 +119,29 @@ impl Panel {
         self
     }
 
-    /// The panel drawn as **one layer** at opacity `fade` ("each fade takes
-    /// the whole block as one layer, opacity 0 → 1 or 1 → 0 — no part fades on its own"):
-    /// the block, its labels, wells, number block, value lines and the three knobs all take
-    /// this one value. At 0 (or below) nothing of the block is drawn; at 1 (or above) all of it.
-    /// The build supplies 0 or 1 at once ([`fade_at_once`]); the hold and the fades between are
-    /// the function track's, and a value strictly between 0 and 1 is drawn
-    /// as 1 until a group-opacity layer exists in the renderer (iced 0.14 has none; reported).
-    /// Drawing only: what the block takes during a fade is the panel's rule, so presses are routed
-    /// as at 1.
+    /// The panel drawn at the fade value `fade` (`super::fade`): every part of the block — the
+    /// ground and its edge, the labels, wells, number block, value lines, the three knobs, the
+    /// dynamics section and its live bars, the text — at its own alpha × `fade`, one part at a
+    /// time (no group-opacity layer; parts pre-composited over the ground take it too). At 0 (or
+    /// below) nothing of the block is drawn; at 1 (or above) the block exactly as unfaded.
+    /// Drawing only: what the block takes is [`Panel::drawn_only`]'s.
     #[must_use]
     pub fn faded(mut self, fade: f32) -> Self {
         self.fade = fade;
+        if let Some(m) = self.model {
+            let regions = self.regions;
+            self.knobs = KnobId::ALL.map(|k| knob(k, &m, regions, fade)).into();
+        }
+        self
+    }
+
+    /// The panel drawn only (`drawn_only`: a leaving block, holding or fading out): it takes no
+    /// press, release, wheel or pointer tint, and every event passes to the display beneath; it
+    /// keeps track of the buttons held, so a press made meanwhile passes on through it as one
+    /// that began outside.
+    #[must_use]
+    pub fn drawn_only(mut self, drawn_only: bool) -> Self {
+        self.drawn_only = drawn_only;
         self
     }
 
@@ -177,15 +191,6 @@ impl Panel {
             .flatten()
             .filter(|l| !(slope && l.button() == PanelButton::Slope) && !dyn_dimmed(l.button()))
     }
-}
-
-/// The band controls' fade value as the build gives it:
-/// 1 while a panel is `shown`, 0 when not — the block appears and goes at once. The panel's
-/// hold and fades (≈ 0.5 s, ≈ 0.20 s) are not built yet; they will drive
-/// [`Panel::faded`] through the frames between.
-#[must_use]
-pub fn fade_at_once(shown: bool) -> f32 {
-    if shown { 1.0 } else { 0.0 }
 }
 
 /// Centre x of the panel showing `m` in a `size` window on `regions`, if it fits: the x its
@@ -244,7 +249,7 @@ fn origin_at(c: f32, h: f32, regions: &Regions) -> Point {
 /// One knob; its label is the panel's (SemiBold, measured rows, dimming). The hover readout
 ///  is not wired yet, so no value format is set. Its value area is where its typed field opens
 /// on `regions` (`entry::value_area`), from the knob's top-left.
-fn knob(id: KnobId, m: &Model, regions: &Regions) -> Element<'static, KnobMsg> {
+fn knob(id: KnobId, m: &Model, regions: &Regions, fade: f32) -> Element<'static, KnobMsg> {
     let value = gesture::normalised(id, &m.shown);
     let origin = match id {
         KnobId::Freq => ArcOrigin::Min,
@@ -258,6 +263,7 @@ fn knob(id: KnobId, m: &Model, regions: &Regions) -> Element<'static, KnobMsg> {
         .bypassed(m.dims.bypassed)
         .ground(ground(m))
         .arc_origin(origin)
+        .faded(fade)
         .value_area(crate::entry::value_area(regions, id) + (id.geometry().centre - Point::ORIGIN))
         .into()
 }
@@ -877,6 +883,8 @@ pub(crate) struct State {
     bars_cache: canvas::Cache,
     line_cache: canvas::Cache,
     lived: dynamics::live::Faces,
+    /// The fade value the caches were filled at (`None`: never filled): a change clears them.
+    faded: Cell<Option<f32>>,
 }
 
 /// What the value wells show besides geometry: the shown band's settings and dims, their
@@ -1030,6 +1038,21 @@ impl Widget<Message, Theme, Renderer> for Panel {
         let centre = self.centre(size);
         // A `ModifiersChanged` names the held modifiers, a focus change clears them.
         let held = crate::keys::held_after(event);
+        // A block drawn only takes nothing: the buttons held are tracked (a press made now passes
+        // through as one from outside), the modifiers too; no tint, nothing reaches a knob.
+        if self.drawn_only {
+            if let Event::Mouse(e) = event {
+                let _ = state.buttons.route_button(e, false, None);
+            }
+            if let Some(m) = held {
+                state.shift = m.shift();
+                state.command = m.command();
+            }
+            if state.lit.take().is_some() | state.well_lit.take().is_some() {
+                shell.request_redraw();
+            }
+            return;
+        }
         let route = match event {
             Event::Mouse(e) => {
                 let at = cursor.position_in(layout.bounds());
@@ -1170,6 +1193,9 @@ impl Widget<Message, Theme, Renderer> for Panel {
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<State>();
+        if self.drawn_only {
+            return mouse::Interaction::None;
+        }
         let size = layout.bounds().size();
         let at = cursor.position_in(layout.bounds());
         let (h, regions) = (size.height, self.regions);
@@ -1202,12 +1228,31 @@ impl Widget<Message, Theme, Renderer> for Panel {
         let (Some(m), Some(c)) = (self.model, self.centre(size)) else {
             return;
         };
-        // The one layer at its fade: at 0 no part of it, knobs and value lines
-        // included, is drawn.
+        // At fade 0 no part of it, knobs and value lines included, is drawn; between 0 and 1
+        // every part at its own alpha × the fade ([`super::fade::ink`]).
         if self.fade <= 0.0 {
             return;
         }
+        let _faded = super::fade::DrawnAt::set(self.fade);
         let state = tree.state.downcast_ref::<State>();
+        // Every cache was filled at one fade value.
+        if state.faded.replace(Some(self.fade)) != Some(self.fade) {
+            for cache in [
+                &state.under,
+                &state.values,
+                &state.wells_cache,
+                &state.bars_cache,
+                &state.line_cache,
+            ] {
+                cache.clear();
+            }
+        }
+        // A block drawn only shows no pointer tint.
+        let cursor = if self.drawn_only {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
         // The steps' and wells' tints from the pointer (so a scene's cursor shows them) and the
         // press.
         let (h, regions) = (size.height, self.regions);
@@ -1330,7 +1375,8 @@ fn draw_under(
     let o = origin_at(c, h, regions);
     let w = dynamics::block_width(m, regions);
     let block = Rectangle::new(o, Size::new(w, BLOCK_SIZE.1));
-    chrome::draw_block(frame, block, ground(m));
+    let edge = ink(theme::palette().menu_border);
+    chrome::draw_block(frame, block, ink(ground(m)), edge);
     // The knob labels: at rest in `--bc-text-2`; a dimmed knob's in the block's dim
     // ink at full strength; a bypassed band's in `--c-ink-2` at
     // `--op-dim-text`.
@@ -1367,7 +1413,7 @@ fn draw_number_block(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
     let rounded = |at: Point, size: Size, r: f32| Path::rounded_rectangle(at, size, r.into());
     frame.fill(
         &rounded(tile, Size::new(w, h), k::NUMBER_BLOCK_RADIUS),
-        colours.ground,
+        ink(colours.ground),
     );
     let stroke = StrokeRule::PerUnits(glyphs::GLYPH_STROKE, glyphs::GLYPH_UNITS);
     if m.multi {
@@ -1380,14 +1426,14 @@ fn draw_number_block(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
             at,
             size,
             stroke,
-            colours.text,
-            colours.ground,
+            ink(colours.text),
+            ink(colours.ground),
         );
     } else {
         frame.fill_text(Text {
             content: b::nav_text(m.band, false),
             position: Point::new(tile.x + w / 2.0, tile.y + k::NUMBER_TEXT_TOP),
-            color: colours.text,
+            color: ink(colours.text),
             size: Pixels(k::NUMBER_TEXT_PX),
             line_height: LineHeight::Absolute(Pixels(k::NUMBER_TEXT_PX)),
             font: k::NUMBER_FACE,
@@ -1405,14 +1451,14 @@ fn draw_number_block(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
         let left = tile.x + k::STEP_X + i as f32 * (sw + k::STEP_GAP);
         let at = Point::new(left, tile.y + k::STEP_Y);
         let shape = rounded(at, Size::new(sw, sh), k::STEP_RADIUS);
-        frame.fill(&shape, colours.step);
+        frame.fill(&shape, ink(colours.step));
         let tinted = match lit {
             Some(Lit::Pointed(b)) if b == button => Some(palette.well_hover),
             Some(Lit::Pressed(b)) if b == button => Some(palette.well_press),
             _ => None,
         };
         if let Some(a) = tinted {
-            frame.fill(&shape, alpha(pop, a));
+            frame.fill(&shape, ink(alpha(pop, a)));
         }
         let g = k::STEP_GLYPH_PX;
         let box_at = Point::new(at.x + (sw - g) / 2.0, at.y + (sh - g) / 2.0);
@@ -1423,8 +1469,8 @@ fn draw_number_block(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
             box_at,
             size,
             stroke,
-            colours.glyph,
-            colours.ground,
+            ink(colours.glyph),
+            ink(colours.ground),
         );
     }
 }
@@ -1451,9 +1497,9 @@ fn draw_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>, link_on:
         let (x, y) = well.at();
         let at = Point::new(o.x + x, o.y + y);
         let shape = Path::rounded_rectangle(at, Size::new(s, s), k::WELL_RADIUS.into());
-        frame.fill(&shape, look.fill);
+        frame.fill(&shape, ink(look.fill));
         if let Some(t) = look.tint {
-            frame.fill(&shape, t);
+            frame.fill(&shape, ink(t));
         }
         let box_at = Point::new(at.x + (s - g) / 2.0, at.y + (s - g) / 2.0);
         let size = Size::new(g, g);
@@ -1463,8 +1509,8 @@ fn draw_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>, link_on:
             box_at,
             size,
             stroke,
-            look.glyph,
-            look.fill,
+            ink(look.glyph),
+            ink(look.fill),
         );
     }
 }
@@ -1518,9 +1564,9 @@ fn draw_switch(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
     let (s, g) = (k::WELL_SIZE, k::WELL_GLYPH_PX);
     let at = Point::new(o.x + x, o.y + y);
     let shape = Path::rounded_rectangle(at, Size::new(s, s), k::WELL_RADIUS.into());
-    frame.fill(&shape, look.fill);
+    frame.fill(&shape, ink(look.fill));
     if let Some(t) = look.tint {
-        frame.fill(&shape, t);
+        frame.fill(&shape, ink(t));
     }
     let box_at = Point::new(at.x + (s - g) / 2.0, at.y + (s - g) / 2.0);
     let stroke = StrokeRule::PerUnits(glyphs::GLYPH_STROKE, glyphs::GLYPH_UNITS);
@@ -1531,8 +1577,8 @@ fn draw_switch(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
         box_at,
         Size::new(g, g),
         stroke,
-        look.glyph,
-        look.fill,
+        ink(look.glyph),
+        ink(look.fill),
     );
 }
 
@@ -1553,7 +1599,7 @@ fn draw_section(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
     frame.stroke(
         &rule,
         canvas::Stroke::default()
-            .with_color(roles.rule)
+            .with_color(ink(roles.rule))
             .with_width(width),
     );
     let dimmed = dynamics::inactive(m);
@@ -1561,9 +1607,9 @@ fn draw_section(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
         let [x, y, w, h] = part.rect();
         let at = Point::new(o.x + x, o.y + y);
         let shape = Path::rounded_rectangle(at, Size::new(w, h), k::WELL_RADIUS.into());
-        frame.fill(&shape, look.fill);
+        frame.fill(&shape, ink(look.fill));
         if let Some(t) = look.tint {
-            frame.fill(&shape, t);
+            frame.fill(&shape, ink(t));
         }
         (at, Size::new(w, h))
     };
@@ -1615,11 +1661,11 @@ fn draw_segmented(
             let fill = palette.bar_chip_on;
             frame.fill(
                 &chip,
-                if dimmed {
+                ink(if dimmed {
                     alpha(fill, theme::DIM)
                 } else {
                     fill
-                },
+                }),
             );
         }
         let ink = match (chosen, dimmed) {
@@ -1653,9 +1699,9 @@ fn draw_wide_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
         let [x, y, w, h] = well.rect();
         let at = Point::new(o.x + x, o.y + y);
         let shape = Path::rounded_rectangle(at, Size::new(w, h), k::WELL_RADIUS.into());
-        frame.fill(&shape, text.fill);
+        frame.fill(&shape, ink(text.fill));
         if let Some(t) = text.tint {
-            frame.fill(&shape, t);
+            frame.fill(&shape, ink(t));
         }
         let centre = o.y + k::WELL_CENTRE_Y;
         match well {
@@ -1663,22 +1709,22 @@ fn draw_wide_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
                 let (mw, mh) = k::SHAPE_MARK;
                 let mark_at = Point::new(at.x + k::SHAPE_MARK_DX, centre - mh / 2.0);
                 let mark = glyphs::shape_mark(m.shown.shape.index());
-                let ink = look(m.accent).glyph;
+                let mark_ink = look(m.accent).glyph;
                 glyphs::draw(
                     frame,
                     mark,
                     mark_at,
                     Size::new(mw, mh),
                     stroke,
-                    ink,
-                    text.fill,
+                    ink(mark_ink),
+                    ink(text.fill),
                 );
                 let name_at = Point::new(at.x + k::SHAPE_NAME_DX, centre);
                 let name = m.shown.shape.name();
                 well_text(frame, name, name_at, Alignment::Left, text.glyph);
                 let g = k::SHAPE_CHEVRON_PX;
                 let box_at = Point::new(at.x + w - k::SHAPE_CHEVRON_PAD_R - g, centre - g / 2.0);
-                let ink = look(palette.ink_2).glyph;
+                let chevron_ink = look(palette.ink_2).glyph;
                 let chevron = &glyphs::CHEVRON_DOWN;
                 glyphs::draw(
                     frame,
@@ -1686,8 +1732,8 @@ fn draw_wide_wells(frame: &mut Frame, o: Point, m: &Model, lit: Option<Lit>) {
                     box_at,
                     Size::new(g, g),
                     stroke,
-                    ink,
-                    text.fill,
+                    ink(chevron_ink),
+                    ink(text.fill),
                 );
             }
             WideWell::Slope => {
@@ -1708,7 +1754,7 @@ fn well_text(frame: &mut Frame, s: &str, at: Point, align: Alignment, colour: Co
     frame.fill_text(Text {
         content: s.to_owned(),
         position: at,
-        color: colour,
+        color: ink(colour),
         size: Pixels(k::VALUE_TEXT_PX),
         line_height: LineHeight::Absolute(Pixels(cap)),
         font: k::VALUE_TEXT_FACE,
@@ -1733,7 +1779,7 @@ fn draw_value_lines(frame: &mut Frame, o: Point, m: &Model, regions: &Regions) {
         frame.fill_text(Text {
             content,
             position: at,
-            color: colour,
+            color: ink(colour),
             size: Pixels(k::VALUE_TEXT_PX),
             line_height: LineHeight::Absolute(Pixels(k::VALUE_TEXT_PX)),
             font: k::VALUE_TEXT_FACE,
@@ -1789,7 +1835,7 @@ fn label(frame: &mut Frame, s: &str, at: Point, colour: Color) {
     frame.fill_text(Text {
         content: s.to_owned(),
         position: at,
-        color: colour,
+        color: ink(colour),
         size: Pixels(LABEL_PX),
         line_height: LineHeight::Absolute(Pixels(LABEL_PX)),
         font: theme::FONT_SEMIBOLD,

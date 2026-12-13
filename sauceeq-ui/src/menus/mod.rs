@@ -1026,8 +1026,8 @@ pub struct Model {
     pub panel: Option<panel::Model>,
     /// Top to bottom.
     pub rows: Vec<Row>,
-    /// The band's slope now: the slope menu's current row shows it ([`slope::draw`]), a list
-    /// value or one in between.
+    /// The band's slope now, a list value or one in between: the slope menu's tab sits on it and
+    /// the dragged tab reads it ([`slope::draw`]).
     pub slope: Slope,
     /// The layout the panel hangs on (the app's: `SauceApp::regions`).
     pub regions: &'static Regions,
@@ -1529,6 +1529,7 @@ fn on_slope_drag(
             false
         }
         mouse::Event::CursorMoved { .. } => {
+            state.quiet = false;
             let (Some(d), Some(m), Some(p)) = (state.drag.as_mut(), menu, at) else {
                 return false;
             };
@@ -1536,11 +1537,14 @@ fn on_slope_drag(
                 return false;
             };
             shell.publish(Message::Menu(Event::Drag(rows)));
+            // The dragged tab follows the pointer, a clamped slope or not.
+            shell.request_redraw();
             true
         }
         mouse::Event::ButtonReleased(mouse::Button::Left) => {
             if state.drag.take().is_some_and(slope::RowDrag::live) {
                 state.routing.pressed = None;
+                state.quiet = true;
                 shell.publish(Message::Menu(Event::DragEnd));
             }
             false
@@ -1610,6 +1614,9 @@ struct State {
     pressed: Option<usize>,
     /// A held left press on the slope menu's current row ([`slope::RowDrag`], #21).
     drag: Option<slope::RowDrag>,
+    /// A live slope drag was released and the pointer has not moved since: no row is drawn under
+    /// the pointer until it does.
+    quiet: bool,
     fade: Fade,
     /// The menu a click on a row closed, as it was drawn then: its model, origin and lit row,
     /// drawn while [`Fade::closing`] lasts.
@@ -1622,7 +1629,7 @@ struct State {
 }
 
 /// What a menu's cache drew ([`State::drawn`]): the menu, its origin, the lit row, the pressed
-/// row, the palette and the fade's opacity.
+/// row, the palette, the fade's opacity and the live slope drag's pointer y.
 type Drawn = (
     Model,
     Point,
@@ -1630,6 +1637,7 @@ type Drawn = (
     Option<usize>,
     &'static theme::Palette,
     f32,
+    Option<f32>,
 );
 
 impl Widget<Message, Theme, Renderer> for MenuLayer {
@@ -1782,6 +1790,15 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             shell.publish(Message::Menu(Event::Dismiss));
             return;
         }
+        // Between two rows (no row current) the slope menu's tab at rest is the drag's too: a left
+        // press on it is on the menu, chooses no row, and starts the drag (below). On a listed
+        // slope its press area stays the block's pad and the outside.
+        let on_tab = left
+            && (slope_menu.zip(state.place).zip(at)).is_some_and(|((m, pl), p)| {
+                !m.rows.iter().any(|r| r.current)
+                    && slope::rest_tab(m, pl.origin).is_some_and(|t| t.contains(p))
+            });
+        let spot = if on_tab { Spot::Frame } else { spot };
         let (out, capture) = state.routing.route(event, serial, spot, paired);
         // A row's click closes the menu with a fade-out of it as drawn; the second press of a
         // double-click on that row (rule 5: taken, the menu closed) ends the fade at once, and
@@ -1798,11 +1815,12 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             state.fade.cut();
         }
         // The picker draws its held cell pressed: a change of it is a new frame.
-        // A left press on the slope menu's current row may become its drag.
+        // A left press on the slope menu's row nearest the slope (its current row on a listed
+        // slope) or on its tab between two rows may become its drag.
+        let nearest = |m: &Model, row: usize| slope::nearest(&m.rows, m.slope) == Some(row);
         if let (mouse::Event::ButtonPressed(mouse::Button::Left), Some(m), None, Some(p)) =
             (event, slope_menu, out, at)
-            && let Spot::Row(row) = spot
-            && m.rows.get(row).is_some_and(|r| r.current)
+            && (on_tab || matches!(spot, Spot::Row(row) if nearest(m, row)))
         {
             state.drag = Some(slope::RowDrag::new(m.open.serial, p.y));
         }
@@ -1862,31 +1880,38 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         let state = tree.state.downcast_ref::<State>();
         // The open menu at its fade-in's opacity, else the menu a click closed while it fades
         // out ([`Fade`]).
-        let (m, o, lit, pressed, opacity) = match (&self.model, &state.left, state.fade.closing()) {
-            (Some(m), ..) => {
-                let Some(o) = m.origin(bounds.size()) else {
-                    return;
-                };
-                let lit = state.hover.row(m.open.serial);
-                let pressed = state.routing.pressed_row();
-                (m, o, lit, pressed, state.fade.opening())
-            }
-            (None, Some((m, o, lit, pressed)), Some(opacity)) => (m, *o, *lit, *pressed, opacity),
-            _ => return,
-        };
+        let (m, o, lit, pressed, opacity, dragged) =
+            match (&self.model, &state.left, state.fade.closing()) {
+                (Some(m), ..) => {
+                    let Some(o) = m.origin(bounds.size()) else {
+                        return;
+                    };
+                    let lit = state.hover.row(m.open.serial).filter(|_| !state.quiet);
+                    let pressed = state.routing.pressed_row();
+                    // A live drag in the slope menu: its tab follows the pointer's y.
+                    let dragged = (state.drag.filter(|d| d.serial == m.open.serial))
+                        .and_then(slope::RowDrag::tab_y);
+                    (m, o, lit, pressed, state.fade.opening(), dragged)
+                }
+                (None, Some((m, o, lit, pressed)), Some(opacity)) => {
+                    (m, *o, *lit, *pressed, opacity, None)
+                }
+                _ => return,
+            };
         if opacity <= 0.0 {
             return;
         }
         let palette = theme::palette();
         let same = matches!(
             &*state.drawn.borrow(),
-            Some((dm, dp, dl, dpr, dpal, da))
+            Some((dm, dp, dl, dpr, dpal, da, dd))
                 if dm == m && *dp == o && *dl == lit && *dpr == pressed && *dpal == palette
-                    && *da == opacity
+                    && *da == opacity && *dd == dragged
         );
         if !same {
             state.cache.clear();
-            *state.drawn.borrow_mut() = Some((m.clone(), o, lit, pressed, palette, opacity));
+            let drawn = (m.clone(), o, lit, pressed, palette, opacity, dragged);
+            *state.drawn.borrow_mut() = Some(drawn);
         }
         let geometry = state.cache.draw(renderer, bounds.size(), |f| {
             let o = o + iced::Vector::new(bounds.x, bounds.y);
@@ -1901,7 +1926,10 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             draw_block(f, o, m.frame(), ink);
             match m.open.kind {
                 MenuKind::Shape => shape::draw(f, o, m, lit, ink),
-                MenuKind::Slope => slope::draw(f, o, m, lit, ink),
+                MenuKind::Slope => {
+                    let dragged = dragged.map(|y| y + bounds.y);
+                    slope::draw(f, o, m, lit, ink, dragged);
+                }
             }
         });
         renderer.draw_geometry(geometry);

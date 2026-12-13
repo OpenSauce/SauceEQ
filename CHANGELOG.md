@@ -6,6 +6,39 @@ All notable changes to SauceEQ are written down here. The form follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-13
+
+The look, finished: fades, a clearer bypass, and the last pieces of the design.
+
+### Added
+
+- **Hints and Frequency readout in the `?` menu:** two switches, both on by default and saved with
+  the session. Hints turns the help hints off (the values shown while you rest on a knob stay);
+  Frequency readout hides the readout at the pointer. Sessions saved with earlier versions open with
+  both on.
+- **The grey new-band square shows its shape:** pointing at the curve where a click would create a
+  band shows a small mark of the shape that click would make, beside the square. It stays clear of a
+  band's value box and inside the window at both edges.
+- **The slope menu follows the slope:** a slope between two listed slopes places the tab between
+  their rows, in proportion. While you drag the slope in the menu, the tab follows the pointer and
+  shows the live value (BW at brickwall). A press on the tab or on the nearest row starts the drag.
+
+### Changed
+
+- **Dots and fills fade instead of switching at once:** selecting and deselecting a band, its fill
+  under the pointer, and the quiet look a selected dot takes when the pointer has been away for about
+  two seconds.
+- **The band controls hold, then fade out:** after a click that deselects, the band controls stay for
+  about half a second and then fade out; after a double-click that creates a band they fade in. While
+  they hold or fade out they take no clicks.
+- **Bypass keeps the EQ's shape on the display:** while the plug-in is bypassed the curve and the
+  bands stay, dimmed, with the flat line of what you hear drawn on top.
+
+### Fixed
+
+- **The spectrum line is as fine as the screen on HiDPI displays:** at 150 % and 200 % it now has a
+  point on every device pixel.
+
 ## [0.7.0] - 2026-12-08
 
 Sidechain: a dynamic band can follow another signal.

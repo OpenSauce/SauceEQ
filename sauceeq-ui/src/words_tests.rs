@@ -193,13 +193,20 @@ fn words_background_menu_texts() {
     assert_eq!(command_of(&rows[2]), Some(Command::BypassAll));
 }
 
-// The ? menu's three switch rows, found by command.
+// The ? menu's five switch rows, found by command: `Hints` and `Frequency readout` (the
+// menu's full form) beside the three before them.
 #[test]
 fn words_help_menu_texts() {
     let names: Vec<&str> = DisplaySwitch::ALL.iter().map(|&s| help::label(s)).collect();
     assert_eq!(
         names,
-        ["Auto-expand range", "New-band preview", "Hover box"]
+        [
+            "Auto-expand range",
+            "New-band preview",
+            "Hover box",
+            "Hints",
+            "Frequency readout"
+        ]
     );
     let rows = help::rows(DisplaySwitches::default(), None);
     for &s in DisplaySwitch::ALL {
@@ -417,6 +424,8 @@ fn words_new_texts_follow_the_voice() {
         help::label(DisplaySwitch::AutoRange),
         help::label(DisplaySwitch::Previews),
         help::label(DisplaySwitch::ParamBox),
+        help::label(DisplaySwitch::Hints),
+        help::label(DisplaySwitch::Readout),
     ];
     let groups = [
         ("label", &labels[..], 12),

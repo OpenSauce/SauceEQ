@@ -411,6 +411,8 @@ fn a_mode_change_clears_every_layer() {
         bypassed: _,
         held: _,
         fades: _,
+        fills: _,
+        shown_box: _,
         meter: _,
         range_open: _,
         drawn_out: _,

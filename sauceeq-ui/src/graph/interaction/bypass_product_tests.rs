@@ -38,7 +38,7 @@ fn ghost_on_the_flat_row_under_bypass_product() {
             "{hz} Hz unbypassed"
         );
         eq.snapshot.output.bypass = true;
-        let Some(Look::Ghost { centre }) = look_at(&mut eq) else {
+        let Some(Look::Ghost { centre, .. }) = look_at(&mut eq) else {
             panic!("{hz} Hz bypassed: a ghost node");
         };
         assert!(

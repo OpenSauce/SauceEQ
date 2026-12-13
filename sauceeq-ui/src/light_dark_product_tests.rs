@@ -1412,7 +1412,14 @@ mod part_a2b {
         assert!(elsewhere.check().is_err(), "a press away from the pointer");
         let held = scenes.iter().filter(|s| s.state.held_press.is_some());
         let ids: Vec<&str> = held.map(|s| s.id).collect();
-        assert_eq!(ids, ["ld-button-pressed"]);
+        assert_eq!(
+            ids,
+            [
+                "ld-button-pressed",
+                "analyzer-panel-pre-pressed",
+                "output-panel-phase-pressed"
+            ]
+        );
     }
 
     /// The texts the bars draw in a frame of a fresh product window in `mode`.

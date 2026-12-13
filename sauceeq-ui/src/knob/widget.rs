@@ -354,6 +354,8 @@ pub struct Knob<'a, Message> {
     dimmed: Dimmed,
     bypassed: bool,
     ground: Color,
+    /// The band controls' fade value the knob is drawn at ([`Knob::faded`]).
+    fade: f32,
     consts: KnobConstants,
     value_area: Option<Rectangle>,
 }
@@ -380,6 +382,7 @@ impl<'a, Message> Knob<'a, Message> {
             dimmed: Dimmed::No,
             bypassed: false,
             ground: theme::palette().panel_bg,
+            fade: 1.0,
             consts: KnobConstants::default(),
             value_area: None,
         }
@@ -430,6 +433,15 @@ impl<'a, Message> Knob<'a, Message> {
     #[must_use]
     pub fn ground(mut self, colour: Color) -> Self {
         self.ground = colour;
+        self
+    }
+
+    /// The knob drawn at the band controls' fade value `fade` (`crate::panel::fade`): every
+    /// colour it paints — the disc and track pre-composited over the ground included — at its own
+    /// alpha × `fade`; at 1 (the default) exactly as unfaded. Drawing only.
+    #[must_use]
+    pub fn faded(mut self, fade: f32) -> Self {
+        self.fade = fade;
         self
     }
 
@@ -738,6 +750,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Knob<'_, Message> {
                 dimmed: self.dimmed,
                 bypassed: self.bypassed,
                 ground: self.ground,
+                fade: self.fade,
                 lit,
             },
             value,
@@ -782,6 +795,7 @@ struct Look<'a> {
     dimmed: Dimmed,
     bypassed: bool,
     ground: Color,
+    fade: f32,
     lit: Lit,
 }
 
@@ -792,6 +806,8 @@ fn draw_knob(frame: &mut Frame, g: &KnobGeometry, look: &Look<'_>, value: f64) {
     let c = g.centre;
     let palette = theme::palette();
     let dim = look.dimmed;
+    // Every colour painted, at its own alpha × the band controls' fade value.
+    let ink = |colour: Color| crate::panel::fade::faded(colour, look.fade);
     // The faded ground: each part at `--op-dim` over the flat block (the layer is
     // opaque inside, so each part's own colour over the block is exact).
     let ground = |colour: Color| {
@@ -815,7 +831,7 @@ fn draw_knob(frame: &mut Frame, g: &KnobGeometry, look: &Look<'_>, value: f64) {
         Lit::Hover => over(well, pop, palette.well_hover),
         Lit::Press => over(well, pop, palette.well_press),
     };
-    frame.fill(&Path::circle(c, g.dial_radius), ground(disc));
+    frame.fill(&Path::circle(c, g.dial_radius), ink(ground(disc)));
 
     // The track over the whole sweep and the value arc over it: centre radius 19, 6 wide, round
     // caps; no arc shorter than 0.05° of sweep, none on a knob with no value.
@@ -833,7 +849,7 @@ fn draw_knob(frame: &mut Frame, g: &KnobGeometry, look: &Look<'_>, value: f64) {
     };
     let stroke = |colour: Color| {
         Stroke::default()
-            .with_color(colour)
+            .with_color(ink(colour))
             .with_width(2.0 * half_w)
             .with_line_cap(LineCap::Round)
     };
@@ -854,9 +870,9 @@ fn draw_knob(frame: &mut Frame, g: &KnobGeometry, look: &Look<'_>, value: f64) {
     // outline mapped onto the track's band lies; else in its own colour.
     let mark = |frame: &mut Frame, at: Point, r: f32, colour: Color, dimmed: bool| {
         if dimmed {
-            frame.fill(&Path::circle(at, r), palette.panel_ink_dim);
+            frame.fill(&Path::circle(at, r), ink(palette.panel_ink_dim));
         } else if group {
-            frame.fill(&Path::circle(at, r), over(disc, colour, theme::DIM));
+            frame.fill(&Path::circle(at, r), ink(over(disc, colour, theme::DIM)));
             let on_track = Path::new(|b| {
                 for i in 0..GROUP_OUTLINE_POINTS {
                     let t = i as f32 / GROUP_OUTLINE_POINTS as f32 * std::f32::consts::TAU;
@@ -870,9 +886,9 @@ fn draw_knob(frame: &mut Frame, g: &KnobGeometry, look: &Look<'_>, value: f64) {
                 }
                 b.close();
             });
-            frame.fill(&on_track, over(track, colour, theme::DIM));
+            frame.fill(&on_track, ink(over(track, colour, theme::DIM)));
         } else {
-            frame.fill(&Path::circle(at, r), colour);
+            frame.fill(&Path::circle(at, r), ink(colour));
         }
     };
     let polar = |deg: f64, radius: f32| {
@@ -898,7 +914,7 @@ fn draw_knob(frame: &mut Frame, g: &KnobGeometry, look: &Look<'_>, value: f64) {
     frame.fill_text(Text {
         content: look.label.to_owned(),
         position: g.label,
-        color: label_colour(dim, look.bypassed),
+        color: ink(label_colour(dim, look.bypassed)),
         size: Pixels(LABEL_PX),
         font: LABEL_FACE,
         align_x: Alignment::Center,
