@@ -9,3 +9,10 @@ license.workspace = true
 # Enforced by tests/boundaries.rs.
 [dependencies]
 realfft = "3"
+
+# The engine's CPU bench (#63): `cargo bench -p sauceeq-dsp --bench engine`, off CI.
+# `cargo test` runs it as a smoke check (a few blocks per row, no timing, no file written).
+[[bench]]
+name = "engine"
+harness = false
+test = true
