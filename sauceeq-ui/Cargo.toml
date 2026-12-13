@@ -59,3 +59,10 @@ png = { version = "0.18", optional = true }
 
 [dev-dependencies]
 iced_test = "0.14"
+
+# The editor's CPU bench (#63): `cargo bench -p sauceeq-ui --bench editor`, off CI, headless (no window).
+# `cargo test` runs it as a smoke check (tiny-skia only, a few frames per row, no file written).
+[[bench]]
+name = "editor"
+harness = false
+test = true
