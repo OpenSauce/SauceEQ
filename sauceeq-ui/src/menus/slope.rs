@@ -144,7 +144,9 @@ pub fn rest_centre(rows: &[Row], slope: Slope, centre: impl Fn(usize) -> f32) ->
 }
 
 /// The slope menu `m`'s tab at rest at the origin `o`: [`TAB`] at the menu's left − [`TAB_OUT`],
-/// centred on [`rest_centre`] (the current row's centre, or between two rows).
+/// centred on [`rest_centre`] (the current row's centre, or between two rows). It is also the
+/// tab's target (#81): every pointer event inside it goes to the tab, before the row beneath and
+/// before "a press outside closes the menu" (the menu layer reads it).
 #[must_use]
 pub fn rest_tab(m: &Model, o: Point) -> Option<Rectangle> {
     let b = m.frame();
@@ -219,10 +221,10 @@ pub fn dragged(shape: Shape, from: Slope, rows: f32) -> Slope {
     shape.clamp_slope(slope_from_index(index))
 }
 
-/// A held left press on the slope menu's current row, its nearest row or its tab between two rows
-/// (#21): dead until the pointer has travelled [`DRAG_DEAD_ZONE_PX`] up or down from the press,
-/// then live for good, each position read from the edge of the dead zone it left by (not added
-/// up move by move), so it starts at no travel.
+/// A held left press on the slope menu's current row, its nearest row or its tab at rest, on a
+/// step or between two rows (#21, #81): dead until the pointer has travelled
+/// [`DRAG_DEAD_ZONE_PX`] up or down from the press, then live for good, each position read from
+/// the edge of the dead zone it left by (not added up move by move), so it starts at no travel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowDrag {
     /// The opening of the menu it was pressed in.

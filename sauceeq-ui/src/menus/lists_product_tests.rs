@@ -3634,9 +3634,9 @@ mod d2 {
 
     /// The current row's tab at rest — 22 × 17, corner 5, `--b-line`, its left 11 px
     /// left of the menu's, centred on the current row; two grips 2 × 7, 2 apart, centred,
-    /// `--b-on` (`--c-plot`). Its press area stays today's (Questions F5): a press on its outer
-    /// 11 px is outside the block (it closes the menu, choosing nothing); one on its
-    /// inner 11 px lies on the block's pad (no row: the menu stays open, nothing chosen).
+    /// `--b-on` (`--c-plot`). Its press area is the whole tab (#81): a click on its outer 11 px,
+    /// outside the block, keeps the menu open, nothing chosen; one on its inner 11 px lies on the
+    /// block's pad (no row: the menu stays open, nothing chosen).
     #[test]
     fn slope_menu_tab_at_rest() {
         crate::theme::load_fonts();
@@ -3673,16 +3673,23 @@ mod d2 {
                 "{}",
                 what("its left edge")
             );
-            // Today's press area (F5).
+            // The tab's press area (#81): the outer part is the tab's, not the outside.
             let before = sh.app.state().snapshot.bands[0].params;
             sh.click_at(Point::new(tab.x + 2.0, rc.center_y()));
             assert_eq!(
                 sh.app.menus().kind(),
-                None,
+                Some(MenuKind::Slope),
                 "{}",
-                what("outer part: outside")
+                what("outer part: the tab's, the menu open")
             );
             assert_eq!(sh.app.state().snapshot.bands[0].params, before);
+            sh.escape();
+            assert_eq!(
+                sh.app.menus().kind(),
+                None,
+                "{}",
+                what("closed for the reopen")
+            );
             let _ = sh.open_settled(PanelButton::Slope, t0 + Duration::from_millis(1000));
             let (_, pl) = sh.menu();
             let inner = Point::new(block.x + 3.0, rc.center_y());

@@ -542,38 +542,73 @@ mod through_iced {
             (sh, mock, band)
         }
 
-        fn event(&mut self, event: IcedEvent) {
+        /// `event` through the interface, its messages to the app; whether a widget took it.
+        fn event(&mut self, event: IcedEvent) -> iced::event::Status {
             if let IcedEvent::Mouse(mouse::Event::CursorMoved { position }) = event {
                 self.cursor = mouse::Cursor::Available(position);
             }
             let (cache, cursor) = (std::mem::take(&mut self.cache), self.cursor);
             let mut messages = Vec::new();
-            theme::in_mode(self.mode, || {
+            let status = theme::in_mode(self.mode, || {
                 let r = &mut self.renderer;
                 let mut ui = UserInterface::build(self.app.view(), WINDOW, cache, r);
-                let _ = ui.update(&[event], cursor, r, &mut clipboard::Null, &mut messages);
+                let (_, statuses) =
+                    ui.update(&[event], cursor, r, &mut clipboard::Null, &mut messages);
                 self.cache = ui.into_cache();
+                statuses[0]
             });
             for m in messages {
                 self.app.update(m);
             }
+            status
+        }
+
+        /// The cursor after a redraw where the pointer is (the shell asks the interface after
+        /// every update), as `smoke_tests/dyn_display/gestures.rs`'s `cursor`.
+        fn cursor(&mut self) -> mouse::Interaction {
+            use iced_test::runtime::user_interface::State;
+            let (cache, cursor) = (std::mem::take(&mut self.cache), self.cursor);
+            let mut messages: Vec<Message> = Vec::new();
+            let state = theme::in_mode(self.mode, || {
+                let r = &mut self.renderer;
+                let mut ui = UserInterface::build(self.app.view(), WINDOW, cache, r);
+                let redraw = [IcedEvent::Window(window::Event::RedrawRequested(
+                    Instant::now(),
+                ))];
+                let (state, _) = ui.update(&redraw, cursor, r, &mut clipboard::Null, &mut messages);
+                self.cache = ui.into_cache();
+                state
+            });
+            assert!(messages.is_empty(), "a redraw publishes nothing");
+            match state {
+                State::Updated {
+                    mouse_interaction, ..
+                } => mouse_interaction,
+                State::Outdated => panic!("outdated"),
+            }
+        }
+
+        /// A press and a release of `button` where the pointer is.
+        fn click_with(&mut self, button: Button) {
+            let _ = self.event(IcedEvent::Mouse(mouse::Event::ButtonPressed(button)));
+            let _ = self.event(IcedEvent::Mouse(mouse::Event::ButtonReleased(button)));
         }
 
         fn to(&mut self, p: Point) {
-            self.event(IcedEvent::Mouse(mouse::Event::CursorMoved { position: p }));
+            let _ = self.event(IcedEvent::Mouse(mouse::Event::CursorMoved { position: p }));
         }
 
         fn press(&mut self) {
-            self.event(IcedEvent::Mouse(mouse::Event::ButtonPressed(Button::Left)));
+            let _ = self.event(IcedEvent::Mouse(mouse::Event::ButtonPressed(Button::Left)));
         }
 
         fn release(&mut self) {
-            self.event(IcedEvent::Mouse(mouse::Event::ButtonReleased(Button::Left)));
+            let _ = self.event(IcedEvent::Mouse(mouse::Event::ButtonReleased(Button::Left)));
         }
 
-        fn wheel(&mut self, y: f32) {
+        fn wheel(&mut self, y: f32) -> iced::event::Status {
             let delta = ScrollDelta::Lines { x: 0.0, y };
-            self.event(IcedEvent::Mouse(mouse::Event::WheelScrolled { delta }));
+            self.event(IcedEvent::Mouse(mouse::Event::WheelScrolled { delta }))
         }
 
         fn escape(&mut self) {
@@ -1323,5 +1358,314 @@ mod through_iced {
         sh.release();
         same(slope_of(&sh.app, band), DB(18.0), "the 18 row chosen");
         assert_eq!(sh.app.menus().kind(), None, "closed");
+    }
+
+    /// The open menu's row of the listed slope `db` (dB/oct) in the window.
+    fn row_of(sh: &Shell, db: f32) -> Rectangle {
+        let (m, _) = sh.menu();
+        let i = (m.rows.iter().position(|r| r.item == Item::Slope(DB(db)))).expect("listed");
+        sh.row(Some(i)).0
+    }
+
+    /// The tab's points (#81) on the open menu at `from` (`step`: on the 12 row; else between the
+    /// 18 and 24 rows), from the layout: its outer part, the block's pad beside it, and its part
+    /// over a row (block x + 8: on a step the 12 row's centre; between, the 18 row's top + 3 and
+    /// the 24 row's bottom − 3), each asserted on both the tab and that row, with the row's slope.
+    fn tab_points(sh: &Shell, from: f32, step: bool) -> Vec<(String, Point, Option<f32>)> {
+        let (tab, block) = (sh.tab(), sh.block());
+        let mut points = vec![
+            (
+                format!("{from}: outer"),
+                Point::new(tab.x + 2.0, tab.center_y()),
+                None,
+            ),
+            (
+                format!("{from}: pad"),
+                Point::new(block.x + 3.0, tab.center_y()),
+                None,
+            ),
+        ];
+        let over = if step {
+            vec![(12.0, row_of(sh, 12.0).center_y())]
+        } else {
+            let (r18, r24) = (row_of(sh, 18.0), row_of(sh, 24.0));
+            vec![(18.0, r18.y + 3.0), (24.0, r24.y + r24.height - 3.0)]
+        };
+        for (db, y) in over {
+            let q = Point::new(block.x + 8.0, y);
+            let r = row_of(sh, db);
+            assert!(
+                tab.contains(q) && r.contains(q),
+                "{q:?} on the tab {tab:?} and the {db} row {r:?}"
+            );
+            points.push((format!("{from}: over the {db} row"), q, Some(db)));
+        }
+        points
+    }
+
+    /// The two slopes the tab is tried at: on a step (12, the 12 row current) and between steps
+    /// (21.7, between the 18 and 24 rows).
+    const FROMS: [(f32, bool); 2] = [(12.0, true), (21.7, false)];
+
+    // #81: the tab at rest is one target wherever the slope sits. A left press anywhere on it
+    // (outer part, pad, over a row) starts the drag (a pitch up past the dead zone: 12 → 18,
+    // 21.7 → 27.7 by SauceEQ's map), one host gesture, the menu kept; a click with no move there
+    // chooses nothing and keeps the menu, on a step too; a right or middle click there keeps it.
+    #[test]
+    fn the_tab_is_one_target_on_a_step_and_between_steps() {
+        for ((from, step), want) in FROMS.into_iter().zip([18.0, 27.7]) {
+            same(
+                slope::dragged(LowCut, DB(from), 1.0),
+                DB(want),
+                "the map: a row up",
+            );
+            let n = tab_points(
+                &Shell::open_with(at_slope(LowCut, from), Mode::Dark).0,
+                from,
+                step,
+            )
+            .len();
+            assert_eq!(n, if step { 3 } else { 4 }, "{from}: the points");
+            for k in 0..n {
+                let (mut sh, mock, band) = Shell::open_with(at_slope(LowCut, from), Mode::Dark);
+                let (what, q, _) = tab_points(&sh, from, step).swap_remove(k);
+                let (_, pitch) = sh.row(None);
+                let (calls, states) = (mock.calls().len(), sh.app.state().undo.past.len());
+                sh.to(q);
+                sh.press();
+                assert_eq!(
+                    sh.app.menus().kind(),
+                    Some(MenuKind::Slope),
+                    "{what}: pressed"
+                );
+                sh.to(Point::new(q.x, q.y - 4.0 - pitch));
+                same(slope_of(&sh.app, band), DB(want), &what);
+                sh.release();
+                same(slope_of(&sh.app, band), DB(want), &format!("{what}: kept"));
+                assert_eq!(sh.app.menus().kind(), Some(MenuKind::Slope), "{what}: open");
+                assert_eq!(
+                    begins_ends(&mock, band, calls),
+                    (1, 1),
+                    "{what}: one gesture"
+                );
+                assert_eq!(
+                    sh.app.state().undo.past.len(),
+                    states + 1,
+                    "{what}: one undo step"
+                );
+                // A click there with no move chooses nothing; a right or middle click is taken.
+                // None of them sends the host anything or records an undo step.
+                let (mut sh, mock, band) = Shell::open_with(at_slope(LowCut, from), Mode::Dark);
+                let (what, q, _) = tab_points(&sh, from, step).swap_remove(k);
+                sh.to(q);
+                let (calls, states) = (mock.calls().len(), sh.app.state().undo.past.len());
+                let quiet = |sh: &Shell, after: &str| {
+                    let sent = mock.calls().into_iter().skip(calls).collect::<Vec<_>>();
+                    assert!(sent.is_empty(), "{what}: {after}: nothing sent, {sent:?}");
+                    let undo = sh.app.state().undo.past.len();
+                    assert_eq!(undo, states, "{what}: {after}: no undo step");
+                };
+                sh.press();
+                sh.release();
+                same(
+                    slope_of(&sh.app, band),
+                    DB(from),
+                    &format!("{what}: a click"),
+                );
+                assert_eq!(
+                    sh.app.menus().kind(),
+                    Some(MenuKind::Slope),
+                    "{what}: open after a click"
+                );
+                quiet(&sh, "a click");
+                for button in [Button::Right, Button::Middle] {
+                    sh.click_with(button);
+                    assert_eq!(
+                        sh.app.menus().kind(),
+                        Some(MenuKind::Slope),
+                        "{what}: open after a {button:?} click"
+                    );
+                    same(
+                        slope_of(&sh.app, band),
+                        DB(from),
+                        &format!("{what}: {button:?}"),
+                    );
+                    quiet(&sh, &format!("a {button:?} click"));
+                }
+            }
+            // The tab's edges: a left click 1 px left of its rectangle, and 1 px above and below it
+            // at the outer x (outside the block), is outside: it closes the menu, nothing chosen.
+            type Edge = fn(Rectangle) -> Point;
+            let edges: [(&str, Edge); 3] = [
+                ("1 px left", |t| Point::new(t.x - 1.0, t.center_y())),
+                ("1 px above", |t| Point::new(t.x + 2.0, t.y - 1.0)),
+                ("1 px below", |t| {
+                    Point::new(t.x + 2.0, t.y + t.height + 1.0)
+                }),
+            ];
+            for (edge, at) in edges {
+                let (mut sh, mock, band) = Shell::open_with(at_slope(LowCut, from), Mode::Dark);
+                let (tab, block) = (sh.tab(), sh.block());
+                let q = at(tab);
+                assert!(
+                    !tab.contains(q) && !block.contains(q),
+                    "{from}: {edge}: {q:?} off the tab {tab:?} and the block {block:?}"
+                );
+                let before = sh.app.state().snapshot.band(band).params;
+                sh.to(q);
+                let calls = mock.calls().len();
+                sh.press();
+                sh.release();
+                assert_eq!(
+                    sh.app.menus().kind(),
+                    None,
+                    "{from}: {edge}: closes the menu"
+                );
+                assert_eq!(
+                    sh.app.state().snapshot.band(band).params,
+                    before,
+                    "{from}: {edge}: nothing chosen"
+                );
+                assert_eq!(
+                    begins_ends(&mock, band, calls),
+                    (0, 0),
+                    "{from}: {edge}: no gesture"
+                );
+            }
+        }
+    }
+
+    // #81: the pointer on the tab shows the drag cursor wherever the slope sits (a row's right end
+    // the menu's plain one, 3 px left of the tab not the drag's); the cursor stays the drag's for a
+    // whole live drag from the tab, off it too, until the release. Between steps the rows under
+    // the tab stay at rest (marker and text) with the pointer there; the 18 row's right end marks
+    // it.
+    #[test]
+    fn pointing_at_the_tab_shows_the_drag_cursor_and_lights_no_row() {
+        let drag = mouse::Interaction::ResizingVertically;
+        for (from, step) in FROMS {
+            let (mut sh, _, _) = Shell::open_with(at_slope(LowCut, from), Mode::Dark);
+            for (what, q, _) in tab_points(&sh, from, step) {
+                sh.to(q);
+                assert_eq!(sh.cursor(), drag, "{what}");
+            }
+            let r = row_of(&sh, if step { 12.0 } else { 18.0 });
+            sh.to(Point::new(r.x + r.width - 4.0, r.center_y()));
+            assert_eq!(
+                sh.cursor(),
+                mouse::Interaction::Idle,
+                "{from}: a row's right end"
+            );
+            let tab = sh.tab();
+            sh.to(Point::new(tab.x - 3.0, tab.center_y()));
+            assert_ne!(sh.cursor(), drag, "{from}: 3 px left of the tab");
+            // A live drag from the tab's outer part: the drag cursor off the tab, until the release.
+            let (mut sh, _, band) = Shell::open_with(at_slope(LowCut, from), Mode::Dark);
+            let (tab, (_, pitch)) = (sh.tab(), sh.row(None));
+            let q = Point::new(tab.x + 2.0, tab.center_y());
+            sh.to(q);
+            sh.press();
+            let off = Point::new(tab.x - 40.0, q.y - 4.0 - pitch);
+            sh.to(off);
+            assert_ne!(slope_of(&sh.app, band), DB(from), "{from}: a live drag");
+            assert_eq!(sh.cursor(), drag, "{from}: during the drag, off the tab");
+            sh.release();
+            assert_ne!(sh.cursor(), drag, "{from}: after the release");
+        }
+        let (mut sh, _, _) = Shell::open_with(at_slope(LowCut, 21.7), Mode::Dark);
+        let (p, b) = (sh.palette(), sh.accent());
+        let t0 = Instant::now();
+        let over = tab_points(&sh, 21.7, false);
+        let over = over.into_iter().filter_map(|(w, q, db)| Some((w, q, db?)));
+        let mut t = t0;
+        for (what, q, db) in over {
+            sh.to(q);
+            let _ = sh.frame(t);
+            let img = sh.frame(t + Duration::from_millis(300));
+            t += Duration::from_millis(600);
+            let (_, marker, text) = sh.row_parts(row_of(&sh, db));
+            assert!(
+                nearest_to(&img, marker, b) > 24,
+                "{what}: its marker at rest"
+            );
+            assert!(
+                nearest_to(&img, text, p.menu_text) > 24,
+                "{what}: its text at rest"
+            );
+        }
+        let r18 = row_of(&sh, 18.0);
+        sh.to(Point::new(r18.x + r18.width - 4.0, r18.center_y()));
+        let _ = sh.frame(t);
+        let img = sh.frame(t + Duration::from_millis(300));
+        let (_, marker, text) = sh.row_parts(r18);
+        assert!(
+            nearest_to(&img, marker, b) <= 8,
+            "the 18 row's right end marks it"
+        );
+        assert!(nearest_to(&img, text, p.menu_text) <= 8, "its text too");
+    }
+
+    // #81: a wheel notch over the tab's outer part or the pad beside it steps the slope as a notch
+    // over the menu does (at 12: 12.3; at 21.7 the notch at a row's right end), one host gesture
+    // on the slope only, every other parameter kept, the event taken, the menu open.
+    #[test]
+    fn a_wheel_notch_over_the_tab_steps_the_slope_as_over_the_menu() {
+        for (from, step) in FROMS {
+            let (mut sh, _, band) = Shell::open_with(at_slope(LowCut, from), Mode::Dark);
+            let r = row_of(&sh, if step { 12.0 } else { 18.0 });
+            sh.to(Point::new(r.x + r.width - 4.0, r.center_y()));
+            let status = sh.wheel(1.0);
+            assert_eq!(status, iced::event::Status::Captured, "{from}: over a row");
+            let want = slope_of(&sh.app, band);
+            assert_ne!(want, DB(from), "{from}: a notch over the menu steps");
+            if step {
+                same(want, DB(12.3), "12 + a notch over the menu");
+            }
+            for k in 0..2 {
+                let (mut sh, mock, band) = Shell::open_with(at_slope(LowCut, from), Mode::Dark);
+                let (what, q, _) = tab_points(&sh, from, step).swap_remove(k);
+                sh.to(q);
+                let before = sh.app.state().snapshot.band(band).params;
+                let calls = mock.calls().len();
+                let status = sh.wheel(1.0);
+                assert_eq!(status, iced::event::Status::Captured, "{what}: taken");
+                same(slope_of(&sh.app, band), want, &what);
+                assert_eq!(sh.app.menus().kind(), Some(MenuKind::Slope), "{what}: open");
+                let got: Vec<Call> = mock.calls().into_iter().skip(calls).collect();
+                let id = ParamId::Band(band, BandParam::Slope);
+                assert_eq!(got.len(), 3, "{what}: {got:?}");
+                assert_eq!(got[0], Call::Begin(id), "{what}");
+                assert!(
+                    matches!(got[1], Call::Set(p, ParamValue::Slope(_)) if p == id),
+                    "{what}: {got:?}"
+                );
+                assert_eq!(got[2], Call::End(id), "{what}");
+                let after = sh.app.state().snapshot.band(band).params;
+                let kept = BandParams {
+                    slope: before.slope,
+                    ..after
+                };
+                assert_eq!(kept, before, "{what}: the other parameters kept");
+            }
+        }
+    }
+
+    // #81: the scenes' pointer: the open menu takes it on the tab's outer part (outside the
+    // block), on a step and between steps; 3 px left of the tab it does not.
+    #[test]
+    fn the_menu_takes_the_scene_pointer_on_its_tab() {
+        for (from, _) in FROMS {
+            let (mut app, _, _) = app_with(at_slope(LowCut, from));
+            open_slope_menu(&mut app);
+            let m = Model::of(app.state(), &Regions::PRODUCT, app.menus()).expect("open");
+            let pl = m.place(WINDOW).expect("placed");
+            let tab = slope::rest_tab(&m, pl.origin).expect("a tab");
+            let takes = |x: f32| {
+                let p = Point::new(x, tab.center_y());
+                (app.menus()).takes_cursor(app.state(), WINDOW, &Regions::PRODUCT, p)
+            };
+            assert!(takes(tab.x + 2.0), "{from}: the tab's outer part");
+            assert!(!takes(tab.x - 3.0), "{from}: 3 px left of the tab");
+        }
     }
 }

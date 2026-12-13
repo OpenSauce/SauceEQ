@@ -641,8 +641,11 @@ impl Menus {
         regions: &'static Regions,
         p: Point,
     ) -> bool {
-        let place = Model::of(eq, regions, self).and_then(|m| m.place(size));
-        place.is_some_and(|pl| pl.spot(p).on_menu())
+        let Some(m) = Model::of(eq, regions, self) else {
+            return false;
+        };
+        m.place(size)
+            .is_some_and(|pl| pl.spot(p).on_menu() || on_slope_tab(&m, pl, p))
     }
 
     /// Rule 4: closes the menu once the panel hides or shows another band (the box's menu: once
@@ -1509,6 +1512,15 @@ fn wheel_notches(delta: mouse::ScrollDelta) -> f32 {
     }
 }
 
+/// Whether `at` is on the slope menu `m`'s tab at rest placed at `pl` (#81): its rest
+/// rectangle ([`slope::rest_tab`]), on a step and between steps. Inside it the tab comes before
+/// the row beneath it and before "a press outside closes the menu": the layer reads the spot as
+/// the pad, a left press starts the drag, the pointer marks no row and shows the drag cursor.
+/// `false` for any other menu.
+fn on_slope_tab(m: &Model, pl: Place, at: Point) -> bool {
+    m.open.kind == MenuKind::Slope && slope::rest_tab(m, pl.origin).is_some_and(|t| t.contains(at))
+}
+
 /// The drag on the open slope menu's current row (`menu`, `None` with no slope menu open) for
 /// the pointer `event` at `at` (#21): a move of a held press past the dead zone publishes the
 /// travel ([`Event::Drag`]) and is taken (`true`); the left release of a live drag publishes
@@ -1612,7 +1624,8 @@ struct State {
     hover: Hover,
     /// The row of the held left press after the last event ([`Routing::pressed_row`]).
     pressed: Option<usize>,
-    /// A held left press on the slope menu's current row ([`slope::RowDrag`], #21).
+    /// A held left press on the slope menu's current row, its nearest row or its tab at rest
+    /// ([`slope::RowDrag`], #21, #81).
     drag: Option<slope::RowDrag>,
     /// A live slope drag was released and the pointer has not moved since: no row is drawn under
     /// the pointer until it does.
@@ -1708,6 +1721,7 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         }
         let under = open
             .zip(place.zip(at))
+            .filter(|(_, (pl, p))| !(self.model.as_ref()).is_some_and(|m| on_slope_tab(m, *pl, *p)))
             .and_then(|(s, (pl, p))| match pl.spot(p) {
                 Spot::Row(row) => Some((s, row)),
                 _ => None,
@@ -1755,13 +1769,18 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         if self.model.is_some() {
             state.place = place;
         }
-        let spot = state
-            .place
-            .zip(at)
-            .map_or(Spot::Outside, |(pl, p)| pl.spot(p));
-        let lit = serial.and_then(|s| state.hover.row(s));
         let slope_menu = (self.model.as_ref())
             .filter(|m| m.open.kind == MenuKind::Slope && open == Some(m.open.serial));
+        // The open slope menu's tab at rest is one target, on a step and between steps (#81): every
+        // mouse event inside it is on the pad, before the row beneath and the outside.
+        let on_tab = (slope_menu.zip(state.place).zip(at))
+            .is_some_and(|((m, pl), p)| on_slope_tab(m, pl, p));
+        let spot = match state.place.zip(at) {
+            _ if on_tab => Spot::Frame,
+            Some((pl, p)) => pl.spot(p),
+            None => Spot::Outside,
+        };
+        let lit = serial.and_then(|s| state.hover.row(s));
         if on_slope_drag(state, slope_menu, event, at, shell) {
             shell.capture_event();
         }
@@ -1790,15 +1809,6 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             shell.publish(Message::Menu(Event::Dismiss));
             return;
         }
-        // Between two rows (no row current) the slope menu's tab at rest is the drag's too: a left
-        // press on it is on the menu, chooses no row, and starts the drag (below). On a listed
-        // slope its press area stays the block's pad and the outside.
-        let on_tab = left
-            && (slope_menu.zip(state.place).zip(at)).is_some_and(|((m, pl), p)| {
-                !m.rows.iter().any(|r| r.current)
-                    && slope::rest_tab(m, pl.origin).is_some_and(|t| t.contains(p))
-            });
-        let spot = if on_tab { Spot::Frame } else { spot };
         let (out, capture) = state.routing.route(event, serial, spot, paired);
         // A row's click closes the menu with a fade-out of it as drawn; the second press of a
         // double-click on that row (rule 5: taken, the menu closed) ends the fade at once, and
@@ -1816,7 +1826,7 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         }
         // The picker draws its held cell pressed: a change of it is a new frame.
         // A left press on the slope menu's row nearest the slope (its current row on a listed
-        // slope) or on its tab between two rows may become its drag.
+        // slope) or on its tab at rest may become its drag.
         let nearest = |m: &Model, row: usize| slope::nearest(&m.rows, m.slope) == Some(row);
         if let (mouse::Event::ButtonPressed(mouse::Button::Left), Some(m), None, Some(p)) =
             (event, slope_menu, out, at)
@@ -1842,7 +1852,9 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
         }
     }
 
-    /// `Idle` over the open menu, so the layers beneath lose the cursor there; `None` elsewhere.
+    /// The drag cursor on the slope menu's tab at rest and wherever the pointer is during a live
+    /// drag from the menu (#81, as `drag_value`'s); `Idle` over the rest of the open menu, so the
+    /// layers beneath lose the cursor there; `None` elsewhere.
     fn mouse_interaction(
         &self,
         tree: &Tree,
@@ -1859,7 +1871,12 @@ impl Widget<Message, Theme, Renderer> for MenuLayer {
             .filter(|m| state.routing.is_open(m.open.serial));
         let place = open.and_then(|m| m.place(size));
         let at = cursor.position_in(layout.bounds());
-        if place.zip(at).is_some_and(|(pl, p)| pl.spot(p).on_menu()) {
+        let dragging =
+            (state.drag.zip(open)).is_some_and(|(d, m)| d.live() && d.serial == m.open.serial);
+        let tab = (open.zip(place).zip(at)).is_some_and(|((m, pl), p)| on_slope_tab(m, pl, p));
+        if dragging || tab {
+            mouse::Interaction::ResizingVertically
+        } else if place.zip(at).is_some_and(|(pl, p)| pl.spot(p).on_menu()) {
             mouse::Interaction::Idle
         } else {
             mouse::Interaction::None
