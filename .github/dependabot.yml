@@ -1,0 +1,35 @@
+# Dependabot looks at the dependencies once a week and opens at most two pull requests against
+# main: one for the Rust crates, one for the GitHub Actions.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+      time: "06:00"
+    groups:
+      all-dependencies:
+        patterns:
+          - "*"
+    ignore:
+      # The framework crates are bumped by hand, together (see Cargo.toml). nice-plug, baseview
+      # and iced_baseview are built from forks through `[patch.crates-io]`: a newer version from
+      # crates.io would replace a fork, and cargo would drop the fork's fixes with only a warning.
+      - dependency-name: "nice-plug"
+      - dependency-name: "nice-plug-iced"
+      - dependency-name: "nice-plug-xtask"
+      # iced stays on the version nice-plug-iced uses, and it draws the scene renders CI compares.
+      - dependency-name: "iced"
+      - dependency-name: "iced_test"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+      time: "06:00"
+    groups:
+      all-actions:
+        patterns:
+          - "*"
