@@ -519,20 +519,20 @@ const ENTRY_STEP_PINS: &[(Shape, f32, f32, f64, f64)] = &[
     (Shape::LowCut, 42.0, 1.0, 4.796e0, 6.046e-2),
     (Shape::LowCut, 48.0, -1.0, 1.003e-4, 1.003e-4),
     (Shape::LowCut, 48.0, 1.0, 1.001e-4, 1.001e-4),
-    (Shape::LowCut, 54.0, -1.0, 4.257e0, 1.002e-4),
-    (Shape::LowCut, 54.0, 1.0, 4.257e0, 6.046e-2),
+    (Shape::LowCut, 54.0, -1.0, 3.509e0, 1.002e-4),
+    (Shape::LowCut, 54.0, 1.0, 3.531e0, 5.126e-2),
     (Shape::LowCut, 60.0, -1.0, 1.002e-4, 1.002e-4),
     (Shape::LowCut, 60.0, 1.0, 1.001e-4, 1.001e-4),
-    (Shape::LowCut, 66.0, -1.0, 3.839e0, 1.002e-4),
-    (Shape::LowCut, 66.0, 1.0, 3.839e0, 6.046e-2),
+    (Shape::LowCut, 66.0, -1.0, 4.697e-1, 1.002e-4),
+    (Shape::LowCut, 66.0, 1.0, 4.598e-1, 9.856e-3),
     (Shape::LowCut, 72.0, -1.0, 1.002e-4, 1.001e-4),
     (Shape::LowCut, 72.0, 1.0, 1.001e-4, 1.001e-4),
-    (Shape::LowCut, 78.0, -1.0, 3.520e0, 1.001e-4),
-    (Shape::LowCut, 78.0, 1.0, 3.520e0, 6.046e-2),
+    (Shape::LowCut, 78.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::LowCut, 78.0, 1.0, 1.001e-4, 1.001e-4),
     (Shape::LowCut, 84.0, -1.0, 1.001e-4, 1.001e-4),
     (Shape::LowCut, 84.0, 1.0, 1.001e-4, 1.001e-4),
-    (Shape::LowCut, 90.0, -1.0, 3.355e0, 1.001e-4),
-    (Shape::LowCut, 90.0, 1.0, 3.355e0, 6.046e-2),
+    (Shape::LowCut, 90.0, -1.0, 1.001e-4, 1.001e-4),
+    (Shape::LowCut, 90.0, 1.0, 1.001e-4, 1.001e-4),
     (Shape::LowCut, 96.0, -1.0, 1.001e-4, 1.001e-4),
     (Shape::HighCut, 0.0, 1.0, 1.021e-4, 1.021e-4),
     (Shape::HighCut, 6.0, -1.0, 1.276e0, 1.280e0),
@@ -875,6 +875,12 @@ fn digital_error(shape: Shape, slope: f32) -> f64 {
 const BETWEEN_ERRORS: &[(Shape, f32, f64)] = &[
     (Shape::LowCut, 18.0, 0.3768),
     (Shape::LowCut, 30.0, 0.2050),
+    // The steep Low Cuts' shared-map fade (48 → 72 dB/oct): its reading at 54.25 dB/oct, 0.1904
+    // dB, sits at f0 3620 Hz, Q 4, 44.1 kHz, f ≈ 21.7 kHz (0.49·fs), the top of the range, where
+    // the fade lands between its two designs (today's design reads 0.2242 there). The steps it is
+    // compared with fall faster with the fade (54: 0.1648, 60: 0.1231); no fade start removes it
+    // without touching the slopes at and below 48 dB/oct.
+    (Shape::LowCut, 54.0, 0.2104),
     (Shape::HighCut, 0.0, 1.0009),
     (Shape::HighCut, 12.0, 1.9273),
     (Shape::HighCut, 18.0, 1.9987),

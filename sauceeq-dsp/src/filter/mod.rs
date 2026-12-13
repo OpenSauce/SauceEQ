@@ -17,7 +17,7 @@ pub mod prototype;
 pub(crate) mod reference;
 mod rule;
 
-use crate::band::{BandParams, Shape};
+use crate::band::{BandParams, Shape, Slope};
 pub(crate) use cache::Cache;
 use prototype::{Analog, Kind};
 
@@ -41,6 +41,8 @@ pub enum Design {
     /// where the zero solve is ill-conditioned (zeros nearer the circle than
     /// the analog's, or a missed dip), a coefficient blend into a warped
     /// fallback that is stable for every f0 (INFERRED; `digital::matched`).
+    /// A Low Cut from 72 dB/oct takes one frequency map shared by its whole cascade instead,
+    /// faded in from 48 dB/oct ([`map_rule`], issue #39).
     Matched,
 }
 
@@ -174,16 +176,159 @@ pub(crate) fn design_cached(
 ) -> Result<Sections, Unsupported> {
     let (built, invert) = boost_of(band);
     let proto = prototype::sections_cached(&built, cache)?;
-    let mut out = Sections::EMPTY;
     // What depends on f0 and fs alone, once per call (from the band's cache
-    // across calls); sines shared between sections.
+    // across calls).
     let rate = cache.rate(band.freq_hz, fs);
+    if design == Design::Matched
+        && let Some(rule) = map_rule(band.shape)
+    {
+        let t = map_weight(&rule, band, fs);
+        if t > 0.0 {
+            return Ok(through_shared_map(&proto, rule.map, t, invert, &rate));
+        }
+    }
+    Ok(per_section(&proto, design, invert, &rate))
+}
+
+/// A frequency map `Ω² = φ1/(c·φ1 + d)` (φ1 = sin²(π·f/fs), Ω normalised to f0) shared by every
+/// section of a cascade: the cascade is the analog's at `Ω(f)` exactly, so its only error is the
+/// map's (`digital::warp_map`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SharedMap {
+    /// Exact at the anchor `min(f0, 0.45·fs)`, `Ω ≤ f/f0` everywhere (`digital::tangent_map`).
+    Tangent,
+}
+
+/// Which bands of a shape take a [`SharedMap`]: the weight is the slope's smoothstep over
+/// `fade_db` (dB/oct: 0 at and below `.0`, 1 from `.1`) times the f0 window's smoothstep over
+/// `window` (f0/fs; 1 with no window). Weight 0 is the per-section design bit for bit, 1 the
+/// map; between, each section's |H|² blends ([`map_weight`], `digital::blend_power`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MapRule {
+    pub map: SharedMap,
+    pub fade_db: (f64, f64),
+    pub window: Option<(f64, f64)>,
+}
+
+/// Low Cut from 72 dB/oct, faded in over 48 → 72 dB/oct, at every f0 (issue #39: no rise above
+/// the design near the top of the range, the design's level at f0).
+pub(crate) const LOW_CUT_MAP: MapRule = MapRule {
+    map: SharedMap::Tangent,
+    fade_db: (48.0, 72.0),
+    window: None,
+};
+const _: () = assert!(LOW_CUT_MAP.fade_db.0 == 48.0 && LOW_CUT_MAP.fade_db.1 == 72.0);
+
+/// The shared-map rule of `shape`, if it has one (under `Design::Matched` only).
+pub(crate) fn map_rule(shape: Shape) -> Option<MapRule> {
+    match shape {
+        Shape::LowCut => Some(LOW_CUT_MAP),
+        _ => None,
+    }
+}
+
+/// `3x² − 2x³` on `x` clamped to `0..=1`.
+fn smoothstep(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// `rule`'s weight for `band` at `fs`, from the band's snapped order
+/// ([`prototype::slope_order`]: a step one ulp off weighs as the step): 0 for a slope that is no
+/// dB/oct value (Brickwall) or has no design.
+pub(crate) fn map_weight(rule: &MapRule, band: &BandParams, fs: f64) -> f64 {
+    let Slope::DbPerOct(raw) = band.slope else {
+        return 0.0;
+    };
+    let (from, to) = rule.fade_db;
+    // At and below the fade's start no weight, before the order or any easing: those slopes
+    // cost what the per-section design costs. A slope just above `from` that snaps onto it
+    // (one ulp off the step) is caught by the snapped order below.
+    if f64::from(raw) <= from {
+        return 0.0;
+    }
+    let Ok(n) = prototype::slope_order(band) else {
+        return 0.0;
+    };
+    if 6.0 * n <= from {
+        return 0.0;
+    }
+    // The eased order (flat at every 6 dB/oct step, `prototype::eased_order`): a step's
+    // neighbours weigh as the step to second order, so the fade adds no step at an entry.
+    let by_slope = smoothstep((6.0 * prototype::eased_order(n, 1.0) - from) / (to - from));
+    let by_f0 = rule.window.map_or(1.0, |(lo, hi)| {
+        smoothstep((band.freq_hz / fs - lo) / (hi - lo))
+    });
+    by_slope * by_f0
+}
+
+/// The cascade of `proto` through `map` at weight `t` (`0 < t ≤ 1`), inverted when `invert`:
+/// `Kind::Matched` / `Kind::Notch` sections through the map (`t = 1`) or blended into it from
+/// their own design in |H|² (`t < 1`, `digital::blend_power`); every other kind on its own
+/// ([`digitise`]). Closed form, at most `MAX_SECTIONS` sections, one `tan` per call.
+// Kept out of `design_cached` (one call site): inlined, it measured 2.5 % on the designs that
+// never take it (Low Cut 48 against the per-section design, `shared_map_timing_probe`).
+#[inline(never)]
+fn through_shared_map(
+    proto: &prototype::Prototype,
+    map: SharedMap,
+    t: f64,
+    invert: bool,
+    rate: &digital::Rate,
+) -> Sections {
+    let (c, d) = match map {
+        SharedMap::Tangent => digital::tangent_map(rate),
+    };
+    let mut out = Sections::EMPTY;
     let mut trig = digital::Trig::default();
     for a in proto.as_slice() {
-        let s = digitise(a, design, &rate, &mut trig);
+        let s = if matches!(a.kind, Kind::Matched | Kind::Notch) {
+            let w = digital::warp_map(a, c, d);
+            if t >= 1.0 {
+                w
+            } else {
+                let v = digitise(a, Design::Matched, rate, &mut trig);
+                digital::blend_power(t, &w, &v, a)
+            }
+        } else {
+            digitise(a, Design::Matched, rate, &mut trig)
+        };
         out.push(if invert { s.inverse() } else { s });
     }
-    Ok(out)
+    out
+}
+
+/// [`design_cached`] with every section on its own map ([`per_section`]): the design before the
+/// shared maps, for the tests and the timing probes ("today" beside the live design in one
+/// binary).
+#[cfg(test)]
+pub(crate) fn design_cached_without_map(
+    band: &BandParams,
+    design: Design,
+    fs: f64,
+    cache: &mut Cache,
+) -> Result<Sections, Unsupported> {
+    let (built, invert) = boost_of(band);
+    let proto = prototype::sections_cached(&built, cache)?;
+    let rate = cache.rate(band.freq_hz, fs);
+    Ok(per_section(&proto, design, invert, &rate))
+}
+
+/// The cascade of `proto` with each section digitised on its own ([`digitise`]), inverted when
+/// `invert`; sines shared between sections.
+fn per_section(
+    proto: &prototype::Prototype,
+    design: Design,
+    invert: bool,
+    rate: &digital::Rate,
+) -> Sections {
+    let mut out = Sections::EMPTY;
+    let mut trig = digital::Trig::default();
+    for a in proto.as_slice() {
+        let s = digitise(a, design, rate, &mut trig);
+        out.push(if invert { s.inverse() } else { s });
+    }
+    out
 }
 
 /// The band whose prototype is built, and whether the result is inverted: the cut-inversion rule
@@ -305,6 +450,8 @@ fn digitise(a: &Analog, design: Design, rate: &digital::Rate, trig: &mut digital
     }
 }
 
+#[cfg(test)]
+mod shared_map_tests;
 #[cfg(test)]
 mod sweep;
 

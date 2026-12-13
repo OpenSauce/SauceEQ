@@ -246,3 +246,89 @@ fn design_timing_probe() {
         eprintln!("R0 design {profile} {name:>26}: uncached {uncached:.0} ns | glide {glide} ns");
     }
 }
+
+/// Issue #39's cost gate (review C5, ruling 5): Low Cut 48 – 96 dB/oct at 48 kHz, Q 1, in three
+/// f0 regions (≤ 0.1·fs, 0.1 – 0.25·fs, 0.25 – 0.45·fs; 8 log-spaced f0 each). Per f0, one kept
+/// cache alternating f0 and f0·2^(1/1000) (the rate slot misses as in a glide): the live
+/// `design_cached` against `design_cached_without_map` (the per-section design, "today") and
+/// against Bell 96 (+6 dB) the same way, rounds interleaved, the fastest of [`MAP_ROUNDS`] (the
+/// least disturbed by other load: the same code reads up to 1.15 × itself with a median). Prints ns
+/// per call per f0 and the worst ratio per region (to today at the same slope; to Bell 96).
+///
+/// `cargo test -p sauceeq-dsp --lib --release -- --ignored --nocapture shared_map_timing_probe`
+#[test]
+#[ignore = "timing probe, run by hand"]
+fn shared_map_timing_probe() {
+    const MAP_CALLS: usize = 4_000;
+    const MAP_ROUNDS: usize = 15;
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let band = |shape: Shape, slope: f32, gain_db: f64, freq_hz: f64| BandParams {
+        shape,
+        slope: Slope::DbPerOct(slope),
+        freq_hz,
+        gain_db,
+        q: 1.0,
+        enabled: true,
+    };
+    // Mean ns per call over `MAP_CALLS` calls alternating the two bands, one kept cache.
+    let time = |pair: &[BandParams; 2], live: bool| {
+        let mut cache = Cache::new();
+        let started = Instant::now();
+        for i in 0..MAP_CALLS {
+            let b = black_box(&pair[i % 2]);
+            let s = if live {
+                filter::design_cached(b, Design::Matched, FS, &mut cache)
+            } else {
+                filter::design_cached_without_map(b, Design::Matched, FS, &mut cache)
+            };
+            black_box(s).ok();
+        }
+        started.elapsed().as_secs_f64() * 1e9 / MAP_CALLS as f64
+    };
+    let fastest = |v: Vec<f64>| v.into_iter().fold(f64::INFINITY, f64::min);
+    let regions = [
+        ("<= 0.1fs", 20.0, 0.1 * FS),
+        ("0.1-0.25fs", 0.1 * FS, 0.25 * FS),
+        ("0.25-0.45fs", 0.25 * FS, 0.45 * FS),
+    ];
+    for slope in [48.0f32, 54.0, 60.0, 66.0, 72.0, 96.0] {
+        for (region, lo, hi) in regions {
+            let (mut worst_today, mut worst_bell) = (0.0f64, 0.0f64);
+            for k in 0..8 {
+                let f0 = lo * (hi / lo).powf(f64::from(k) / 7.0);
+                let next = f0 * (1.0f64 / 1000.0).exp2();
+                let lc = [
+                    band(Shape::LowCut, slope, 0.0, f0),
+                    band(Shape::LowCut, slope, 0.0, next),
+                ];
+                let bell = [
+                    band(Shape::Bell, 96.0, 6.0, f0),
+                    band(Shape::Bell, 96.0, 6.0, next),
+                ];
+                let (mut live, mut today, mut bell96) = (Vec::new(), Vec::new(), Vec::new());
+                for _ in 0..MAP_ROUNDS {
+                    live.push(time(&lc, true));
+                    today.push(time(&lc, false));
+                    bell96.push(time(&bell, true));
+                }
+                let (l, t, b) = (fastest(live), fastest(today), fastest(bell96));
+                worst_today = worst_today.max(l / t);
+                worst_bell = worst_bell.max(l / b);
+                eprintln!(
+                    "MAPT {profile} LC {slope} {region} f0 {f0:.0}: live {l:.0} ns | today {t:.0} ns \
+                     | Bell 96 {b:.0} ns | live/today {:.3} live/Bell96 {:.3}",
+                    l / t,
+                    l / b
+                );
+            }
+            eprintln!(
+                "MAPW {profile} LC {slope} {region}: worst live/today {worst_today:.3} | worst \
+                 live/Bell96 {worst_bell:.3}"
+            );
+        }
+    }
+}

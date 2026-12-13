@@ -201,7 +201,6 @@ pub fn matched(a: &Analog, rate: &Rate, trig: &mut Trig) -> Biquad {
         Kind::Brickwall => return super::brickwall::digitise(a, trig.brickwall_k(rate)),
         Kind::Matched | Kind::Notch => {}
     }
-    let high_pass = a.num == [1.0, 0.0, 0.0];
     let w0 = rate.w0;
     let first = a.den[0] == 0.0;
     // The high-pass family `[n0, n1, 0]` (n0 > 0: the in-between Low Cut's pair `[1, a, 0]`)
@@ -262,9 +261,8 @@ pub fn matched(a: &Analog, rate: &Rate, trig: &mut Trig) -> Biquad {
     // b0 > 0, so the blend keeps both; `c·[1, −2, 1]` stays in that form.
     // A first-order high-pass (a two-pole biquad, `first_order`) keeps its
     // DC null `b0 + b1 + b2 = 0` the same way, and so does the rest of the
-    // high-pass family (`[n0, n1, 0]`, n1 > 0).
-    let dc_null = (first && a.num == [0.0, 1.0, 0.0]) || (hp_family && !high_pass);
-    blend(t, &w, &v, high_pass, dc_null)
+    // high-pass family (`[n0, n1, 0]`, n0 > 0): `blend_forms`.
+    blend_like_matched(t, &w, &v, a)
 }
 
 /// `t·w + (1 − t)·v`, coefficient by coefficient, keeping a high-pass's
@@ -1259,20 +1257,116 @@ pub fn warped(a: &Analog, f0: f64, fs: f64) -> Biquad {
     let sinc = if r > 0.0 { (PI * r).sin() / r } else { PI };
     let d = (sinc * sinc * (f0 / fs).powi(2) - sa * inv_xn2) / (1.0 - sa);
     let c = inv_xn2 - d;
+    through_map(a, c, d)
+}
+
+/// Section `a` through a frequency map shared by a whole cascade, `Ω² = φ1/(c·φ1 + d)`
+/// ([`warped`]'s tail with `(c, d)` given): every section of a cascade through one map multiplies
+/// out to the analog cascade at `Ω(f)` exactly, so the cascade's error is the map's alone. A
+/// section with an analog DC null keeps it exactly: `[1, 0, 0]` through `hp`, the first-order
+/// `[0, 1, 0]` through `factor`, and the rest of the high-pass family `[n0, n1, 0]` (n0 > 0, the
+/// in-between Low Cut's pair) by `b2 = −(b0 + b1)` (the factorisation's null is exact only
+/// algebraically). Factored by [`factor_poly`] (well conditioned near z = 1), so not `warped`'s
+/// bits. `c·φ1 + d > 0` on `0..=1` is the caller's (`tangent_map`'s tests).
+pub(super) fn warp_map(a: &Analog, c: f64, d: f64) -> Biquad {
     let first = a.den[0] == 0.0;
-    // |p(jΩ)|²·(c·φ1 + d)^order as a polynomial in φ1, in the φ basis.
+    let num = if a.num == [1.0, 0.0, 0.0] {
+        // `q = [0, 0, 1]`: B1 = 1.
+        hp(1.0)
+    } else {
+        factor_poly(phi_poly(a.num, c, d, first))
+    };
+    let mut s = normalise(num, factor_poly(phi_poly(a.den, c, d, first)));
+    let (high_pass, dc_null) = blend_forms(a);
+    if dc_null && !high_pass && !first {
+        s.b2 = -(s.b0 + s.b1);
+    }
+    s
+}
+
+/// The shared `Tangent` map's `(c, d)` for the call's `rate`: exact at the anchor
+/// `ua = π·min(f0/fs, MAX_REF_FRACTION)` with zero slope of `Ω/(f/f0)` there, `Ω` normalised to
+/// f0 (`K = (π·f0/fs)²`): `c = K/ua²·(1 − tan ua/ua)`, `d = sin²ua·K·tan ua/ua³`. `Ω ≤ f/f0`
+/// everywhere, `d > 0` and `c + d > 0` (checked by the tests, not proven). `sin²ua` is
+/// `rate.phi1` (the same expression); one `tan` per call.
+pub(super) fn tangent_map(rate: &Rate) -> (f64, f64) {
+    let k = (PI * rate.f0 / rate.fs).powi(2);
+    let ua = PI * rate.fm / rate.fs;
+    let ta = ua.tan();
+    let c = k / (ua * ua) * (1.0 - ta / ua);
+    (c, rate.phi1 * k * ta / ua.powi(3))
+}
+
+/// `t·w + (1 − t)·v` coefficient by coefficient with [`matched`]'s forms for section `a`: a
+/// `[1, 0, 0]` numerator keeps `c·[1, −2, 1]`, a first-order high-pass and the rest of the
+/// high-pass family keep an exact DC null (`blend`).
+fn blend_like_matched(t: f64, w: &Biquad, v: &Biquad, a: &Analog) -> Biquad {
+    let (high_pass, dc_null) = blend_forms(a);
+    blend(t, w, v, high_pass, dc_null)
+}
+
+/// Section `a`'s two digital designs `w` (weight `t`) and `v` blended in |H|²: the numerator's
+/// `t·|Nw|² + (1 − t)·|Nv|²` and the denominator's alike ([`biquad_poly`], linear in `t`),
+/// each factored min-phase ([`factor_poly`]). At every frequency the section's |H|² lies
+/// between the two designs' (a weighted mediant), which a coefficient blend does not keep. A
+/// `[1, 0, 0]` numerator keeps `c·[1, −2, 1]` (`hp`), a first-order high-pass and the rest of
+/// the high-pass family an exact DC null.
+pub(super) fn blend_power(t: f64, w: &Biquad, v: &Biquad, a: &Analog) -> Biquad {
+    let mix = |x: [f64; 3], y: [f64; 3]| {
+        [
+            t * x[0] + (1.0 - t) * y[0],
+            t * x[1] + (1.0 - t) * y[1],
+            t * x[2] + (1.0 - t) * y[2],
+        ]
+    };
+    let num = mix(biquad_poly(w.b0, w.b1, w.b2), biquad_poly(v.b0, v.b1, v.b2));
+    let den = mix(biquad_poly(1.0, w.a1, w.a2), biquad_poly(1.0, v.a1, v.a2));
+    let (high_pass, dc_null) = blend_forms(a);
+    // A `c·[1, −2, 1]` numerator's polynomial is `[0, 0, 16·c²]`.
+    let num = if high_pass {
+        hp(num[2])
+    } else {
+        factor_poly(num)
+    };
+    let mut s = normalise(num, factor_poly(den));
+    if dc_null {
+        s.b2 = -(s.b0 + s.b1);
+    }
+    s
+}
+
+/// `|c0 + c1·z⁻¹ + c2·z⁻²|²` as `q0 + q1·φ1 + q2·φ1²` ([`factor_poly`]'s input), from
+/// `s = c0 + c1 + c2` and `g = c0 − c2`: `q0 = s²`, `q1 = 4·g² − 4·s·(c0 + c2)`, `q2 = 16·c0·c2`.
+/// Near z = 1 both `s` and `g` are small and formed by one rounding each, so `q1` carries no
+/// cancellation of the coefficients' size.
+fn biquad_poly(c0: f64, c1: f64, c2: f64) -> [f64; 3] {
+    let (s, g) = (c0 + c1 + c2, c0 - c2);
+    [s * s, 4.0 * g * g - 4.0 * s * (c0 + c2), 16.0 * c0 * c2]
+}
+
+/// `matched`'s blend forms for section `a`: `(high_pass, dc_null)` — a `[1, 0, 0]` numerator,
+/// and a DC null kept by `b2 = −(b0 + b1)` (a first-order `[0, 1, 0]`, or a second-order
+/// `[n0, n1, 0]` with n0 > 0 other than `[1, 0, 0]`).
+fn blend_forms(a: &Analog) -> (bool, bool) {
+    let high_pass = a.num == [1.0, 0.0, 0.0];
+    let first = a.den[0] == 0.0;
+    let hp_family = !first && a.num[2] == 0.0 && a.num[0] > 0.0;
+    let dc_null = (first && a.num == [0.0, 1.0, 0.0]) || (hp_family && !high_pass);
+    (high_pass, dc_null)
+}
+
+/// Section `a` through the frequency map `Ω² = φ1/(c·φ1 + d)` ([`warped`]'s tail, bit for bit):
+/// `|H|²` is the analog's at `Ω(f)` exactly, factored min-phase (`factor`; `hp` for `[1, 0, 0]`).
+fn through_map(a: &Analog, c: f64, d: f64) -> Biquad {
+    let first = a.den[0] == 0.0;
+    // In the φ basis (`factor`'s `(B0, B1, B2)`).
     let poly = |p: [f64; 3]| {
+        let [q0, q1, q2] = phi_poly(p, c, d, first);
         if first {
-            let (q0, q1) = (p[2] * p[2] * d, p[1] * p[1] + p[2] * p[2] * c);
-            return [q0, q0 + q1, 0.0];
+            [q0, q0 + q1, 0.0]
+        } else {
+            [q0, q0 + q1 + q2, -0.25 * q2]
         }
-        let (k2, k1, k0) = (p[0] * p[0], p[1] * p[1] - 2.0 * p[0] * p[2], p[2] * p[2]);
-        let (q0, q1, q2) = (
-            k0 * d * d,
-            k1 * d + 2.0 * k0 * c * d,
-            k2 + k1 * c + k0 * c * c,
-        );
-        [q0, q0 + q1 + q2, -0.25 * q2]
     };
     let num_sq = poly(a.num);
     let num = if a.num == [1.0, 0.0, 0.0] {
@@ -1281,6 +1375,36 @@ pub fn warped(a: &Analog, f0: f64, fs: f64) -> Biquad {
         factor(num_sq)
     };
     normalise(num, factor(poly(a.den)))
+}
+
+/// `|p(jΩ)|²·(c·φ1 + d)^order` as a polynomial `q0 + q1·φ1 + q2·φ1²` (`q2 = 0` for a
+/// first-order section), Ω² = φ1/(c·φ1 + d).
+fn phi_poly(p: [f64; 3], c: f64, d: f64, first: bool) -> [f64; 3] {
+    if first {
+        let (q0, q1) = (p[2] * p[2] * d, p[1] * p[1] + p[2] * p[2] * c);
+        return [q0, q1, 0.0];
+    }
+    let (k2, k1, k0) = (p[0] * p[0], p[1] * p[1] - 2.0 * p[0] * p[2], p[2] * p[2]);
+    [
+        k0 * d * d,
+        k1 * d + 2.0 * k0 * c * d,
+        k2 + k1 * c + k0 * c * c,
+    ]
+}
+
+/// Min-phase `[c0, c1, c2]` with `|c0 + c1·z⁻¹ + c2·z⁻²|² = q0 + q1·φ1 + q2·φ1²` ([`factor`]'s
+/// solution, from the polynomial itself): `c0 + c1 + c2 = √q0`, `c0 − c1 + c2 = √(q0 + q1 + q2)`,
+/// `c0·c2 = q2/16`, and `(c0 − c2)² = (2·q0 + q1 + 2·√q0·√(q0 + q1 + q2))/4` summed from the
+/// polynomial's own terms. `factor` forms it as `w² + B2`, the difference of two numbers near ¼
+/// for a section near z = 1 (a resonant pair at a low f0: −3.5e-4 dB at the peak of Low Cut 96,
+/// Q 40, 10 Hz, 96 kHz); here only terms of the size of `q1` cancel. Clamped at 0 (zeros on the
+/// circle) as `factor` clamps.
+fn factor_poly([q0, q1, q2]: [f64; 3]) -> [f64; 3] {
+    let (s0, s1) = (q0.max(0.0).sqrt(), (q0 + q1 + q2).max(0.0).sqrt());
+    let w = 0.5 * (s0 + s1);
+    let gap = (0.25 * (2.0 * q0 + q1 + 2.0 * s0 * s1)).max(0.0).sqrt();
+    let c0 = 0.5 * (w + gap);
+    [c0, 0.5 * (s0 - s1), q2 / (16.0 * c0)]
 }
 
 /// Min-phase coefficients from `(B0, B1, B2)` (the paper's factorisation).

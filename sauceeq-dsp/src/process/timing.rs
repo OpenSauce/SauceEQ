@@ -466,3 +466,64 @@ fn notch_law_probe() {
         );
     }
 }
+
+// Issue #39's processor gate (ruling 5, ≤ 1.05 of Bell 96 on the average, p99 reported): 24
+// bands of Low Cut 96, 72 and 60 (the shared map at full weight and inside the 48 → 72 fade)
+// gliding f0 and Q every block ([`glide_run`]), and Low Cut 96 Q 1 with f0 over 0.25 – 0.45·fs
+// ([`span_run`]), each against 24 Bell 96 bands moving the same way, same commit, alternating
+// rounds, at 48 and 96 kHz.
+//
+// `cargo test -p sauceeq-dsp --lib --release -- --ignored --nocapture low_cut_map_probe`
+#[test]
+#[ignore = "timing probe, run by hand"]
+fn low_cut_map_probe() {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let band = |shape: Shape, slope: f32, gain_db: f64| BandParams {
+        shape,
+        slope: Slope::DbPerOct(slope),
+        freq_hz: 1000.0,
+        gain_db,
+        q: 1.0,
+        enabled: true,
+    };
+    let bell_96 = band(Shape::Bell, 96.0, 6.0);
+    for fs in [48_000.0, 96_000.0] {
+        for (name, proto, span) in [
+            ("Low Cut 96", band(Shape::LowCut, 96.0, 0.0), None),
+            ("Low Cut 72", band(Shape::LowCut, 72.0, 0.0), None),
+            ("Low Cut 60", band(Shape::LowCut, 60.0, 0.0), None),
+            (
+                "Low Cut 96 0.25-0.45fs",
+                band(Shape::LowCut, 96.0, 0.0),
+                Some((0.25, 0.45)),
+            ),
+        ] {
+            let run = |eq: &mut EqProcessor, b: BandParams| match span {
+                None => glide_run(eq, fs, b),
+                Some((lo, hi)) => span_run(eq, fs, b, lo, hi),
+            };
+            let (mut cut, mut bell) = (Vec::new(), Vec::new());
+            for _ in 0..ROUNDS {
+                cut.extend(run(&mut EqProcessor::new(fs, 2), proto));
+                bell.extend(run(&mut EqProcessor::new(fs, 2), bell_96));
+            }
+            let (c, b) = (stats(&cut), stats(&bell));
+            eprintln!(
+                "LCMAP {profile} {fs} Hz 24 moving {name:>22}: avg {:.1} p50 {:.1} p99 {:.1} us \
+                 | Bell 96 avg {:.1} p50 {:.1} p99 {:.1} us | ratio avg {:.3} p99 {:.3}",
+                c.0,
+                c.1,
+                c.2,
+                b.0,
+                b.1,
+                b.2,
+                c.0 / b.0,
+                c.2 / b.2
+            );
+        }
+    }
+}

@@ -34,6 +34,7 @@ use crate::filter::{self, Design, Sections, Unsupported, prototype};
 /// | shelf-12 | High Shelf 12, Tilt Shelf 12 |
 /// | odd-slopes | Notch 6, 18, 30; Band Pass 18, 30 (no design before); Band Pass 6 |
 /// | notch-law | Notch 12 – 96 in steps of 12 (`digital::notch`'s law; Notch 6, 18, 30 move too and are excluded for odd-slopes already) |
+/// | shared-map-low-cut | Low Cut 54 – 96 in steps of 6 under `Design::Matched` (the shared map from 72, faded in from 48; `Design::Bilinear` keeps its bits: `low_cut_bilinear_keeps_its_frozen_bits`) |
 ///
 /// A change that must change a pair not listed here adds it to this table in its own diff, where
 /// review sees it.
@@ -56,6 +57,11 @@ const CLAIMS: &[(&str, Shape, &[f32])] = &[
         "notch-law",
         Notch,
         &[12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0, 96.0],
+    ),
+    (
+        "shared-map-low-cut",
+        LowCut,
+        &[54.0, 60.0, 66.0, 72.0, 78.0, 84.0, 90.0, 96.0],
     ),
 ];
 
@@ -92,6 +98,11 @@ const EXCLUDED: &[(&str, Shape, f32)] = &[
     ("notch-law", Notch, 48.0),
     ("notch-law", Notch, 72.0),
     ("notch-law", Notch, 96.0),
+    // Low Cut from 72 dB/oct through one shared frequency map under `Design::Matched`
+    // (`filter::map_rule`; the grid's slopes, it has no 54 … 90). `Design::Bilinear` is pinned
+    // apart (`low_cut_bilinear_keeps_its_frozen_bits`); Low Cut 48 and below stay compared.
+    ("shared-map-low-cut", LowCut, 72.0),
+    ("shared-map-low-cut", LowCut, 96.0),
 ];
 
 /// The shapes whose `Slope::Brickwall` the frozen pins skip: 24c0fbd had no design for a
@@ -349,6 +360,27 @@ fn entries_are_bit_identical_to_24c0fbd() {
         }
     });
     assert!(count > 100_000, "{count} ({skipped} bands skipped)");
+}
+
+// The shared-map exclusion is `Design::Matched`'s only: Low Cut 72 / 96 on the grid under
+// `Design::Bilinear` (every f0, Q, gain and rate) is the frozen design bit for bit.
+#[test]
+fn low_cut_bilinear_keeps_its_frozen_bits() {
+    let mut count = 0usize;
+    grid(|b| {
+        if b.shape != LowCut || !matches!(b.slope, Slope::DbPerOct(s) if s == 72.0 || s == 96.0) {
+            return;
+        }
+        for fs in RATES {
+            let (live, frozen) = (
+                filter::design(&b, Design::Bilinear, fs),
+                super::design(&b, Design::Bilinear, fs),
+            );
+            assert!(same(&live, &frozen), "{b:?} @ {fs}: {live:?} vs {frozen:?}");
+            count += 1;
+        }
+    });
+    assert!(count > 1_000, "{count}");
 }
 
 // `prototype::sections` (the UI's analog curves) equals the frozen prototype on the grid.
