@@ -71,7 +71,7 @@ sauceeq-ui = { path = "../sauceeq-ui" }
 # elsewhere the module returns `None`. `resource_manager` is named for `window_editor::xft_scale`
 # (Xft.dpi); baseview already enables it, so it too adds no package.
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13.2", default-features = false, features = ["randr", "resource_manager"] }
+x11rb = { version = "0.14.0", default-features = false, features = ["randr", "resource_manager"] }
 
 [dev-dependencies]
 serde_json = "1.0.154"
