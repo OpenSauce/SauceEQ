@@ -178,7 +178,7 @@ fn assert_fresh(plugin: &SauceEq, case: &str) {
 
 /// The host's state save of `plugin` (nice-plug 0.4.2 `wrapper/state.rs:42-80`): every id with
 /// its plain value in the variant of its kind, then the persisted fields.
-fn save_state(plugin: &SauceEq) -> PluginState {
+pub(crate) fn save_state(plugin: &SauceEq) -> PluginState {
     let params = plugin
         .params
         .param_map()
@@ -206,7 +206,7 @@ fn save_state(plugin: &SauceEq) -> PluginState {
 /// The host's state restore into `plugin` (nice-plug 0.4.2 `wrapper/state.rs:132-200`):
 /// `filter_state`, then each id present set from a value of its kind (any other skipped), then
 /// the persisted fields present.
-fn restore(plugin: &SauceEq, mut state: PluginState) {
+pub(crate) fn restore(plugin: &SauceEq, mut state: PluginState) {
     <SauceEq as Plugin>::filter_state(&mut state);
     let ptrs: HashMap<String, ParamPtr> = plugin
         .params

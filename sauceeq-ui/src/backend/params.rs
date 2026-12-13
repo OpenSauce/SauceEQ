@@ -448,11 +448,11 @@ impl Default for AnalyzerSettings {
 pub const OUTPUT_GAIN_MAX_DB: f64 = 36.0;
 
 /// Depth minimum (0 %).
-// UNVERIFIED — range unknown; 0..=2 provisional
+// SauceEQ's value, frozen in the 1.0 state listing.
 pub const GAIN_SCALE_MIN: f64 = 0.0;
 
 /// Depth maximum (200 %).
-// UNVERIFIED — range unknown; 0..=2 provisional
+// SauceEQ's value, frozen in the 1.0 state listing.
 pub const GAIN_SCALE_MAX: f64 = 2.0;
 
 /// Output section.
@@ -477,12 +477,12 @@ impl Default for OutputState {
         OutputState {
             // (a fresh output button reads "100%  0.0 dB")
             gain_db: 0.0,
-            // (100 %); UNVERIFIED for the range
+            // (100 %); the range is SauceEQ's value, frozen in the 1.0 state listing
             gain_scale: 1.0,
             auto_gain: false,
             phase_invert: false,
             bypass: false,
-            // UNVERIFIED (C22) — default metering state unknown; on is provisional
+            // On: SauceEQ's value, frozen in the 1.0 state listing.
             metering: true,
         }
     }
@@ -654,8 +654,7 @@ impl Default for EqSnapshot {
             output: OutputState::default(),
             analyzer: AnalyzerSettings::default(),
             display_range: DisplayRange::default(),
-            // UNVERIFIED — fresh-instance piano display state not
-            // captured; off is provisional (the manual shows the label strip)
+            // Off: SauceEQ's value, frozen in the 1.0 state listing.
             piano: false,
         }
     }

@@ -613,7 +613,7 @@ fn shape_at(i: i32) -> Shape {
 /// Stable key of a UI-only id in `SauceEqParams::ui_state`; `None` for host
 /// parameters and for Solo (not saved, module docs). Saved projects key on
 /// these strings.
-fn ui_key(p: ParamId) -> Option<String> {
+pub(crate) fn ui_key(p: ParamId) -> Option<String> {
     let key = match p {
         ParamId::Band(..) => return None,
         ParamId::Output(op) => match op {
@@ -641,7 +641,7 @@ fn ui_key(p: ParamId) -> Option<String> {
 
 /// Stable key of a Help-menu switch in `SauceEqParams::ui_state`: 1 on,
 /// 0 off; a missing key reads as on.
-const fn switch_key(s: DisplaySwitch) -> &'static str {
+pub(crate) const fn switch_key(s: DisplaySwitch) -> &'static str {
     match s {
         DisplaySwitch::AutoRange => "switch_auto_range",
         DisplaySwitch::Previews => "switch_previews",
@@ -653,7 +653,7 @@ const fn switch_key(s: DisplaySwitch) -> &'static str {
 
 /// A UI-only value as stored in the map: bools 0/1, indices as numbers,
 /// floats as is (finite only; `EqSnapshot::set` has rejected the rest).
-fn encode(v: ParamValue) -> Option<f64> {
+pub(crate) fn encode(v: ParamValue) -> Option<f64> {
     match v {
         ParamValue::Bool(x) => Some(if x { 1.0 } else { 0.0 }),
         ParamValue::Int(i) => Some(f64::from(i)),
@@ -663,7 +663,7 @@ fn encode(v: ParamValue) -> Option<f64> {
 }
 
 /// A stored number back into the value type `template` has.
-fn decode(template: ParamValue, x: f64) -> Option<ParamValue> {
+pub(crate) fn decode(template: ParamValue, x: f64) -> Option<ParamValue> {
     match template {
         ParamValue::Bool(_) => Some(ParamValue::Bool(x != 0.0)),
         ParamValue::Int(_) => Some(ParamValue::Int(x as i32)),

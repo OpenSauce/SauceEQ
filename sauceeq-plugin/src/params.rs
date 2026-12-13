@@ -814,8 +814,8 @@ mod tests {
     }
 
     // Depth is linear 0 … 2 (sauceeq_ui's
-    // GAIN_SCALE_MIN / MAX, UNVERIFIED there), default 1.0 = "100 %"
-    // (VERIFIED: host value 1.0 = 100 %), shown and typed as a
+    // GAIN_SCALE_MIN / MAX, SauceEQ's values, frozen in the 1.0 state
+    // listing), default 1.0 = "100 %" (host value 1.0 = 100 %), shown and typed as a
     // percentage; no smoother (the EQ glides). Phase Invert and Auto Gain
     // default off.
     #[test]

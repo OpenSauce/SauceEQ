@@ -37,6 +37,8 @@ pub mod params;
 pub mod screen;
 #[cfg(test)]
 mod start_tests;
+#[cfg(test)]
+mod state_tests;
 pub mod window_editor;
 
 use window_editor::WindowModel;
