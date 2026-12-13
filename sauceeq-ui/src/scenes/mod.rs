@@ -1682,6 +1682,18 @@ pub fn slope_menu_hover_12() -> Scene {
     scene
 }
 
+/// `slope-menu-open-fractional`: the slope menu of a Low Cut at 1 kHz at 21.7 dB/oct, a slope
+/// between two rows (as a drag's release, a wheel nudge or a typed `21.7` leaves it): no row
+/// current, every row its own text, the tab at rest between the 18 and the 24 rows, 3.7 / 6 of
+/// the pitch above the 18 row's centre; mouse outside.
+#[must_use]
+pub fn slope_menu_open_fractional() -> Scene {
+    use crate::panel::PanelButton::Slope as SlopeText;
+    let mut scene = menu_scene("slope-menu-open-fractional", Shape::LowCut, SlopeText);
+    scene.state.snapshot.bands[0] = band(Shape::LowCut, 21.7, 1000.0, 0.0, 1.0);
+    scene
+}
+
 /// The range button's centre the capture driver clicked (LM §2: `lib.sh` `range()`, (1119, 54)).
 pub const RANGE_BUTTON_AT: Point = Point::new(1119.0, 54.0);
 /// The "6 dB" row's point of capture session 3's Q1 (LM §12: (1125, 94)).
@@ -2169,7 +2181,7 @@ pub fn help_analyzer_colours_open() -> Scene {
 
 /// `output-panel-open`: a fresh instance with the output gain at −12 dB, the
 /// output drawer opened by a click on the bar's output value, mouse outside: the knob (its arc
-/// from 0 dB at the top to −12 dB, travel 1/3), `Output gain` and `-12.0 dB` beside it, the
+/// from 0 dB at the top to −12 dB, travel 1/3), `Output gain` and `-12 dB` beside it, the
 /// Depth slider at 100 %, Phase invert and Auto gain off, Meter on (the output drawer's design).
 #[must_use]
 pub fn output_panel_open() -> Scene {
@@ -2403,6 +2415,7 @@ pub fn all() -> Vec<Scene> {
         slope_menu_bell,
         slope_menu_lowcut,
         slope_menu_hover_12(),
+        slope_menu_open_fractional(),
         lasso_two_bands_held(),
         range_open,
         range_hover,

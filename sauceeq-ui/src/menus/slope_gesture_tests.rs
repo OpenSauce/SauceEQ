@@ -144,26 +144,116 @@ fn row_drag_dead_zone_and_position_from_the_press() {
     assert_eq!(direct.moved(254.0, pitch), Some(2.0));
 }
 
-// The current row is the row nearest the slope on the index: a list value's own row, and for a
-// slope in between the nearer row (a tie the steeper), whose text then shows the slope.
+// The row nearest the slope on the index (the row whose press starts the menu's drag): a list
+// value's own row, and for a slope in between the nearer row (a tie the steeper).
 #[test]
-fn row_current_row_follows_a_slope_in_between() {
+fn row_nearest_row_follows_a_slope_in_between() {
+    let nearest = |shape: Shape, s: Slope| {
+        let rows = slope::rows(shape, s).expect("a slope menu");
+        slope::nearest(&rows, s).map(|i| rows[i].item)
+    };
+    let row = |s: Slope| Some(Item::Slope(s));
+    assert_eq!(nearest(Bell, DB(12.0)), row(DB(12.0)));
+    assert_eq!(nearest(Bell, DB(12.3)), row(DB(12.0)));
+    assert_eq!(nearest(Bell, DB(14.3)), row(DB(12.0)));
+    assert_eq!(nearest(Bell, DB(15.0)), row(DB(18.0)), "a tie");
+    assert_eq!(nearest(Bell, DB(16.0)), row(DB(18.0)));
+    assert_eq!(nearest(LowCut, DB(21.7)), row(DB(24.0)));
+    assert_eq!(nearest(LowCut, DB(80.0)), row(DB(72.0)));
+    assert_eq!(nearest(LowCut, DB(84.0)), row(DB(96.0)), "a tie");
+    assert_eq!(nearest(LowCut, DB(90.0)), row(DB(96.0)));
+    assert_eq!(nearest(LowCut, BW), row(BW));
+    assert_eq!(nearest(Bell, DB(f32::NAN)), None);
+    assert_eq!(format_slope(DB(12.3)), "12.3 dB/oct");
+}
+
+// The design: a row is current only when the band's slope is that row's slope at the
+// menu's shown precision (12.04 shows as the 12 row's value); a slope in between marks none.
+#[test]
+fn row_current_only_on_a_listed_slope() {
     let current = |shape: Shape, s: Slope| {
         let rows = slope::rows(shape, s).expect("a slope menu");
         let marked: Vec<Item> = rows.iter().filter(|r| r.current).map(|r| r.item).collect();
         marked
     };
-    assert_eq!(current(Bell, DB(12.0)), [Item::Slope(DB(12.0))]);
-    assert_eq!(current(Bell, DB(12.3)), [Item::Slope(DB(12.0))]);
-    assert_eq!(current(Bell, DB(14.3)), [Item::Slope(DB(12.0))]);
-    assert_eq!(current(Bell, DB(15.0)), [Item::Slope(DB(18.0))], "a tie");
-    assert_eq!(current(Bell, DB(16.0)), [Item::Slope(DB(18.0))]);
-    assert_eq!(current(LowCut, DB(80.0)), [Item::Slope(DB(72.0))]);
-    assert_eq!(current(LowCut, DB(84.0)), [Item::Slope(DB(96.0))], "a tie");
-    assert_eq!(current(LowCut, DB(90.0)), [Item::Slope(DB(96.0))]);
-    assert_eq!(current(LowCut, BW), [Item::Slope(BW)]);
+    for shape in [Bell, LowCut] {
+        assert_eq!(
+            current(shape, DB(12.0)),
+            [Item::Slope(DB(12.0))],
+            "{shape:?}"
+        );
+        assert_eq!(
+            current(shape, DB(12.04)),
+            [Item::Slope(DB(12.0))],
+            "{shape:?}"
+        );
+        for s in [12.1, 14.3, 21.7] {
+            assert_eq!(current(shape, DB(s)), [], "{shape:?} {s}");
+        }
+    }
+    assert_eq!(current(LowCut, DB(48.0)), [Item::Slope(DB(48.0))]);
+    assert_eq!(
+        current(LowCut, BW),
+        [Item::Slope(BW)],
+        "Brickwall's own row"
+    );
+    assert_eq!(current(HighCut, BW), [Item::Slope(BW)]);
     assert_eq!(current(Bell, DB(f32::NAN)), []);
-    assert_eq!(format_slope(DB(12.3)), "12.3 dB/oct");
+}
+
+// The design: the tab at rest on the current row's centre, or between the two rows around a slope
+// in between, in proportion: centre(a) + (v − a) / (b − a) · (centre(b) − centre(a)). Rows 21 px
+// apart from y 100; a Low Cut's rows top down: Brickwall 0, 96 1, 72 2, 48 3, 36 4, 30 5, 24 6,
+// 18 7, 12 8, 6 9, 0 10 (the 18 row's centre 247, the 12 row's 268).
+#[test]
+fn row_tab_rest_place_on_a_row_or_between_two() {
+    let centre = |i: usize| 100.0 + 21.0 * i as f32;
+    let at = |s: Slope| {
+        let rows = slope::rows(LowCut, s).expect("a slope menu");
+        slope::rest_centre(&rows, s, centre)
+    };
+    let near = |got: Option<f32>, want: f32, what: &str| {
+        let got = got.expect(what);
+        assert!((got - want).abs() <= 0.01, "{what}: {got}, want {want}");
+    };
+    // 21.7 between 18 and 24: 3.7 / 6 of the pitch (12.95 px) up from the 18 row.
+    near(at(DB(21.7)), 247.0 - 12.95, "21.7");
+    // 12.1: 0.35 px up from the 12 row.
+    near(at(DB(12.1)), 268.0 - 0.35, "12.1");
+    // 90 between 72 and 96: 18 / 24 of the pitch (15.75 px) up from the 72 row (y 142).
+    near(at(DB(90.0)), 142.0 - 15.75, "90");
+    // A listed value: exactly on its row; 12.04 is the 12 row's.
+    assert_eq!(at(DB(48.0)), Some(163.0));
+    assert_eq!(at(DB(12.0)), Some(268.0));
+    assert_eq!(at(DB(12.04)), Some(268.0));
+    assert_eq!(at(DB(0.0)), Some(310.0));
+    assert_eq!(at(BW), Some(100.0), "Brickwall a row of its own");
+    assert_eq!(at(DB(f32::NAN)), None);
+}
+
+// The dragged tab: 29 × 17 at the menu's left − 15, centred on the pointer's y (unclamped);
+// its text the slope the drag sets, one decimal, no unit; `BW` at Brickwall.
+#[test]
+fn row_tab_dragged_form_and_text() {
+    let want = iced::Rectangle::new(iced::Point::new(185.0, 291.5), iced::Size::new(29.0, 17.0));
+    assert_eq!(slope::drag_tab(200.0, 300.0), want);
+    let far = slope::drag_tab(200.0, -40.0);
+    assert_eq!((far.x, far.y), (185.0, -48.5), "unclamped");
+    assert_eq!(slope::drag_text(DB(21.7)), "21.7");
+    assert_eq!(slope::drag_text(DB(24.0)), "24.0");
+    // At the value text's decimal (`Slope::quantised`, half away from zero, f32 noise removed).
+    assert_eq!(slope::drag_text(DB(7.75)), "7.8");
+    assert_eq!(slope::drag_text(DB(7.749_999_5)), "7.8");
+    assert_eq!(slope::drag_text(DB(12.25)), "12.3");
+    assert_eq!(slope::drag_text(BW), "BW");
+    // The value a drag of 1.5 rows up from 12 sets (SauceEQ's map), as the tab reads it.
+    let set = slope::dragged(LowCut, DB(12.0), 1.5);
+    same(set, DB(21.0), "the map");
+    assert_eq!(slope::drag_text(set), "21.0");
+    assert_eq!(
+        slope::drag_text(slope::dragged(LowCut, DB(12.0), 8.0)),
+        "BW"
+    );
 }
 
 /// One used band of `params`, selected, in a fresh app on the product layout with its mock.
@@ -208,7 +298,7 @@ fn slope_calls(mock: &MockBackend, band: BandId, from: usize) -> Vec<Call> {
 // Each wheel event over the open menu is one host gesture (begin, set, end) and one undo state
 // (the panel's slope-text wheel, `Message::PanelSlopeWheel`, is also one gesture per event, but its
 // notches group into one undo step under the 525 ms rule);
-// the menu stays open and its model carries the live slope for the current row's text.
+// the menu stays open and its model carries the live slope for the tab's place (between rows).
 #[test]
 fn row_wheel_over_the_menu_one_gesture_per_notch_menu_stays_open() {
     let (mut app, mock, band) = app_with(BandParams::default_for(Bell));
@@ -228,12 +318,9 @@ fn row_wheel_over_the_menu_one_gesture_per_notch_menu_stays_open() {
     assert_eq!(got[2], Call::End(id));
     let m = Model::of(app.state(), &Regions::PRODUCT, app.menus()).expect("open");
     same(m.slope, DB(12.3), "the model's live slope");
-    let current = m
-        .rows
-        .iter()
-        .position(|r| r.current)
-        .expect("a current row");
-    assert_eq!(m.rows[current].item, Item::Slope(DB(12.0)));
+    assert!(!m.rows.iter().any(|r| r.current), "12.3: no row current");
+    let nearest = slope::nearest(&m.rows, m.slope).expect("a nearest row");
+    assert_eq!(m.rows[nearest].item, Item::Slope(DB(12.0)));
     app.update(Message::Menu(Event::Wheel(1.0)));
     same(slope_of(&app, band), DB(12.6), "two notches");
     assert_eq!(
@@ -406,6 +493,7 @@ mod through_iced {
     use iced_test::runtime::user_interface::Cache;
 
     use super::*;
+    use crate::menus::shape;
     use crate::theme::{self, Mode};
 
     /// The product app driven one event at a time as the shell drives it.
@@ -414,13 +502,21 @@ mod through_iced {
         renderer: Renderer,
         cache: Cache,
         cursor: mouse::Cursor,
+        mode: Mode,
     }
 
     impl Shell {
         /// A Low Cut at 12 dB/oct, selected, its panel's slope menu opened with a click on the
         /// slope text.
         fn open() -> (Self, MockBackend, BandId) {
-            let (app, mock, band) = app_with(BandParams::default_for(LowCut));
+            Self::open_with(BandParams::default_for(LowCut), Mode::Dark)
+        }
+
+        /// One band of `params`, selected, in `mode`, its panel's slope menu opened with a click
+        /// on the slope text.
+        fn open_with(params: BandParams, mode: Mode) -> (Self, MockBackend, BandId) {
+            let (app, mock, band) = app_with(params);
+            let app = app.with_mode(mode);
             let renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
                 theme::FONT,
                 Pixels(16.0),
@@ -432,6 +528,7 @@ mod through_iced {
                 renderer,
                 cache: Cache::default(),
                 cursor: mouse::Cursor::Unavailable,
+                mode,
             };
             let m = crate::panel::Model::of(sh.app.state()).expect("a panel");
             let o = crate::panel::widget::origin(&m, WINDOW, &Regions::PRODUCT).expect("fits");
@@ -451,7 +548,7 @@ mod through_iced {
             }
             let (cache, cursor) = (std::mem::take(&mut self.cache), self.cursor);
             let mut messages = Vec::new();
-            theme::in_mode(Mode::Dark, || {
+            theme::in_mode(self.mode, || {
                 let r = &mut self.renderer;
                 let mut ui = UserInterface::build(self.app.view(), WINDOW, cache, r);
                 let _ = ui.update(&[event], cursor, r, &mut clipboard::Null, &mut messages);
@@ -495,13 +592,17 @@ mod through_iced {
         /// The frame at `t`, drawn: RGBA rows.
         fn frame(&mut self, t: Instant) -> Vec<u8> {
             let (cache, cursor) = (std::mem::take(&mut self.cache), self.cursor);
-            theme::in_mode(Mode::Dark, || {
+            theme::in_mode(self.mode, || {
                 let r = &mut self.renderer;
                 let mut ui = UserInterface::build(self.app.view(), WINDOW, cache, r);
                 let redraw = [IcedEvent::Window(window::Event::RedrawRequested(t))];
                 let mut messages: Vec<Message> = Vec::new();
                 let _ = ui.update(&redraw, cursor, r, &mut clipboard::Null, &mut messages);
-                let (theme, base) = (Theme::Dark, Theme::Dark.base());
+                let theme = match self.mode {
+                    Mode::Dark => Theme::Dark,
+                    Mode::Light => Theme::Light,
+                };
+                let base = theme.base();
                 let style = Style {
                     text_color: base.text_color,
                 };
@@ -513,18 +614,97 @@ mod through_iced {
             })
         }
 
-        /// The open menu's row `i` (`None`: the current row) in the window, and the row pitch.
+        /// The open menu's row `i` (`None`: the row nearest the slope, the current row on a
+        /// listed slope) in the window, and the row pitch.
         fn row(&self, i: Option<usize>) -> (Rectangle, f32) {
             let state = self.app.state();
             let m = Model::of(state, &Regions::PRODUCT, self.app.menus()).expect("a menu");
             let pl = m.place(WINDOW).expect("placed");
-            let current = m.rows.iter().position(|r| r.current);
-            let i = i.or(current).expect("a current row");
+            let nearest = slope::nearest(&m.rows, m.slope);
+            let i = i.or(nearest).expect("a nearest row");
             (
                 pl.frame.row(i).rect(pl.origin.x, pl.origin.y),
                 pl.frame.pitch,
             )
         }
+
+        /// The open menu's model and place.
+        fn menu(&self) -> (Model, crate::menus::Place) {
+            let state = self.app.state();
+            let m = Model::of(state, &Regions::PRODUCT, self.app.menus()).expect("a menu");
+            let pl = m.place(WINDOW).expect("placed");
+            (m, pl)
+        }
+
+        /// The open menu's block (its outline) in the window.
+        fn block(&self) -> Rectangle {
+            let (_, pl) = self.menu();
+            pl.frame.outline_box().rect(pl.origin.x, pl.origin.y)
+        }
+
+        /// The tab at rest of the open menu, from the layout.
+        fn tab(&self) -> Rectangle {
+            let (m, pl) = self.menu();
+            slope::rest_tab(&m, pl.origin).expect("a tab")
+        }
+
+        /// Row `r`'s box, its marker's right part clear of either tab (row x 10 … 18; the tab
+        /// reaches row x 8 dragged) and its text's span (row x 24 … 74, y 4 … 17).
+        fn row_parts(&self, r: Rectangle) -> (Rectangle, Rectangle, Rectangle) {
+            let text = Rectangle::new(Point::new(r.x + 24.0, r.y + 4.0), Size::new(50.0, 13.0));
+            let m = slope::marker_box(r);
+            let marker = Rectangle::new(
+                Point::new(m.x + 6.0, m.y),
+                Size::new(m.width - 6.0, m.height),
+            );
+            (r, marker, text)
+        }
+
+        /// The band colour the open menu draws in (`--b-line`), in the shell's mode.
+        fn accent(&self) -> iced::Color {
+            theme::in_mode(self.mode, || shape::accent(&self.menu().0))
+        }
+
+        fn palette(&self) -> &'static theme::Palette {
+            match self.mode {
+                Mode::Dark => &theme::DARK,
+                Mode::Light => &theme::LIGHT,
+            }
+        }
+    }
+
+    fn rgb(c: iced::Color) -> [u8; 3] {
+        let [r, g, b, _] = c.into_rgba8();
+        [r, g, b]
+    }
+
+    fn px(img: &[u8], (x, y): (f32, f32)) -> [u8; 3] {
+        let i = (y as usize * WINDOW.width as usize + x as usize) * 4;
+        [img[i], img[i + 1], img[i + 2]]
+    }
+
+    /// The largest channel difference between two pixels.
+    fn dist(a: [u8; 3], b: [u8; 3]) -> u8 {
+        (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+    }
+
+    /// How close the pixel of `img` in `r` nearest to `c` comes to it (0: exactly `c`).
+    fn nearest_to(img: &[u8], r: Rectangle, c: iced::Color) -> u8 {
+        let (x0, y0) = (r.x.floor() as u32, r.y.floor() as u32);
+        let (x1, y1) = (
+            (r.x + r.width).ceil() as u32,
+            (r.y + r.height).ceil() as u32,
+        );
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x as f32, y as f32)))
+            .map(|q| dist(px(img, q), rgb(c)))
+            .min()
+            .unwrap_or(u8::MAX)
+    }
+
+    /// Whether `img` at `q` is the band colour `b` (± 2 a channel).
+    fn is_band(img: &[u8], q: (f32, f32), b: iced::Color) -> bool {
+        dist(px(img, q), rgb(b)) <= 2
     }
 
     /// Pixels inside `r` that differ between frames `a` and `b`.
@@ -538,17 +718,18 @@ mod through_iced {
             .count()
     }
 
-    // The wheel over the open menu: a notch up, the menu open, the current row's text redrawn
-    // (12 → 12.3 on the same row); a click on another row then chooses its fixed slope and
-    // closes the menu, as before.
+    // The wheel over the open menu: a notch up, the menu open, 12.3 marks no row: the
+    // 12 row (the nearest) drawn at rest, the tab 0.3 / 6 of the pitch (1.05 px) up off it; a
+    // click on another row then chooses its fixed slope and closes the menu, as before.
     #[test]
-    fn row_wheel_live_text_and_other_rows_through_iced() {
+    fn row_wheel_moves_the_tab_off_the_row_and_other_rows_through_iced() {
         let (mut sh, _mock, band) = Shell::open();
         let t0 = Instant::now();
         let (row, _) = sh.row(None);
-        sh.to(row.center());
+        sh.to(Point::new(row.x + row.width - 4.0, row.center_y()));
         let _ = sh.frame(t0);
         let before = sh.frame(t0 + Duration::from_millis(300));
+        let tab_before = sh.tab();
         sh.wheel(1.0);
         same(slope_of(&sh.app, band), DB(12.3), "a notch over the menu");
         assert_eq!(
@@ -557,10 +738,27 @@ mod through_iced {
             "open after the wheel"
         );
         let after = sh.frame(t0 + Duration::from_millis(600));
-        assert_eq!(sh.row(None).0, row, "the 12 row stays current");
+        assert_eq!(sh.row(None).0, row, "the 12 row stays the nearest");
+        let (m, _) = sh.menu();
+        assert!(!m.rows.iter().any(|r| r.current), "no row current");
+        let tab = sh.tab();
         assert!(
-            changed_in(&before, &after, row) > 20,
-            "the current row's text follows"
+            (tab_before.center_y() - tab.center_y() - 1.05).abs() <= 0.01,
+            "{tab_before:?} → {tab:?}"
+        );
+        assert!(changed_in(&before, &after, tab) > 0, "the tab moved");
+        // The pointer moved off the row (the wheel is not a move): the 12 row drawn at rest.
+        sh.to(Point::new(row.x + row.width + 40.0, row.center_y()));
+        let away = sh.frame(t0 + Duration::from_millis(900));
+        let (_, marker, text) = sh.row_parts(row);
+        let (p, b) = (sh.palette(), sh.accent());
+        assert!(
+            nearest_to(&away, marker, b) > 24,
+            "the 12 row's marker at rest"
+        );
+        assert!(
+            nearest_to(&away, text, p.menu_text) > 24,
+            "its text at rest"
         );
         let (top, _) = sh.row(Some(1));
         sh.to(top.center());
@@ -693,5 +891,437 @@ mod through_iced {
         assert_eq!(sh.app.state().undo.past.len(), states + 1, "one undo state");
         sh.release();
         assert_eq!(begins_ends(&mock, band, calls), (1, 1), "ended once");
+    }
+
+    /// A band of `shape` at `db` dB/oct (Brickwall for `None`).
+    fn at_slope(shape: Shape, db: f32) -> BandParams {
+        BandParams {
+            slope: DB(db),
+            ..BandParams::default_for(shape)
+        }
+    }
+
+    // The dragged tab (dark and light): a live drag two pitches up from the 12 row sets 24
+    // (SauceEQ's map); meanwhile the tab is 29 × 17 at the menu's left − 15 centred on the
+    // pointer's y, reading `24.0` (`--b-on` on `--b-line`), no rest tab on the 12 row, and no row
+    // marked — not the 24 row, whose slope it is and which is under the pointer. On the
+    // release the tab takes its rest form on the 24 row, which is current, in the release's frame.
+    #[test]
+    fn row_tab_dragged_follows_the_pointer_and_rests_on_release_through_iced() {
+        theme::load_fonts();
+        for mode in [Mode::Dark, Mode::Light] {
+            let what = |s: &str| format!("{mode:?}: {s}");
+            let (mut sh, _mock, band) = Shell::open_with(BandParams::default_for(LowCut), mode);
+            let t0 = Instant::now();
+            let (p, block) = (sh.palette(), sh.block());
+            let (r12, pitch) = sh.row(None);
+            let (r24, _) = sh.row(Some(6));
+            let rest12 = sh.tab();
+            let press = Point::new(r12.x + r12.width - 20.0, r12.center_y());
+            sh.to(press);
+            sh.press();
+            let y = press.y - 4.0 - 2.0 * pitch;
+            sh.to(Point::new(press.x, y));
+            let want = slope::dragged(LowCut, DB(12.0), 2.0);
+            same(want, DB(24.0), "the map: two rows up from 12");
+            same(slope_of(&sh.app, band), want, "the drag sets it");
+            assert!(
+                r24.contains(Point::new(press.x, y)),
+                "the pointer on the 24 row"
+            );
+            let _ = sh.frame(t0);
+            let img = sh.frame(t0 + Duration::from_millis(300));
+            let (m, _) = sh.menu();
+            let b = sh.accent();
+            let tab = Rectangle::new(Point::new(block.x - 15.0, y - 8.5), Size::new(29.0, 17.0));
+            assert_eq!(slope::drag_tab(block.x, y), tab, "{}", what("the rect"));
+            for q in [
+                (tab.x + 1.5, tab.center_y()),
+                (tab.x + tab.width - 1.5, tab.center_y()),
+                (tab.center_x(), tab.y + 1.5),
+                (tab.center_x(), tab.y + tab.height - 1.5),
+            ] {
+                assert!(is_band(&img, q, b), "{}: {q:?}", what("the dragged tab"));
+            }
+            for q in [
+                (tab.x - 1.5, tab.center_y()),
+                (tab.center_x(), tab.y - 1.5),
+                (tab.center_x(), tab.y + tab.height + 1.5),
+            ] {
+                assert!(!is_band(&img, q, b), "{}: {q:?}", what("its edge"));
+            }
+            assert!(
+                !is_band(&img, (rest12.x + 2.0, rest12.center_y()), b),
+                "{}",
+                what("no rest tab on the 12 row")
+            );
+            // The value in `--b-on`, one decimal, centred: the tab's inside as a tab drawn alone
+            // with the text `24.0` at --fs-hint / --fw-value.
+            assert_eq!(slope::drag_text(m.slope), "24.0");
+            let inner = Rectangle::new(
+                Point::new(tab.x + 4.0, tab.y + 3.0),
+                Size::new(tab.width - 8.0, tab.height - 6.0),
+            );
+            assert!(
+                nearest_to(&img, inner, p.display_bg_mid) <= 24,
+                "{}",
+                what("the value's ink")
+            );
+            let alone = tab_alone(sh.mode, tab, b, p.display_bg_mid, "24.0");
+            let w = WINDOW.width as usize;
+            let off = (y_range(inner).flat_map(|yy| x_range(inner).map(move |xx| (xx, yy))))
+                .filter(|&(xx, yy)| {
+                    let i = 4 * (yy * w + xx);
+                    img[i..i + 3] != alone[i..i + 3]
+                })
+                .count();
+            assert_eq!(off, 0, "{}", what("the value `24.0`, centred"));
+            // No row marked.
+            for r in [r24, r12] {
+                let (_, marker, text) = sh.row_parts(r);
+                assert!(
+                    nearest_to(&img, marker, b) > 24,
+                    "{}",
+                    what("a marker at rest")
+                );
+                assert!(
+                    nearest_to(&img, text, p.menu_text) > 24,
+                    "{}",
+                    what("a text at rest")
+                );
+            }
+            // The release's frame: the rest form on the 24 row, current.
+            sh.release();
+            let (m, _) = sh.menu();
+            assert_eq!(
+                m.rows.iter().position(|r| r.current),
+                Some(6),
+                "{}",
+                what("24 current")
+            );
+            let rested = sh.frame(t0 + Duration::from_millis(400));
+            let rest = sh.tab();
+            let on_row = Rectangle::new(
+                Point::new(block.x - 11.0, r24.center_y() - 8.5),
+                Size::new(22.0, 17.0),
+            );
+            assert_eq!(rest, on_row, "{}", what("the rest place"));
+            assert!(
+                is_band(&rested, (rest.x + 2.0, rest.center_y()), b),
+                "{}",
+                what("the rest tab")
+            );
+            assert!(
+                !is_band(&rested, (tab.x + 1.5, tab.center_y()), b),
+                "{}",
+                what("the dragged form gone")
+            );
+            for g in slope::grips(rest) {
+                assert!(
+                    nearest_to(&rested, g, p.display_bg_mid) <= 24,
+                    "{}",
+                    what("the grips back")
+                );
+            }
+            let (_, marker, _) = sh.row_parts(r24);
+            assert!(nearest_to(&rested, marker, b) <= 8, "{}", what("24 marked"));
+        }
+    }
+
+    fn x_range(r: Rectangle) -> std::ops::Range<usize> {
+        r.x.floor() as usize..(r.x + r.width).ceil() as usize
+    }
+
+    fn y_range(r: Rectangle) -> std::ops::Range<usize> {
+        r.y.floor() as usize..(r.y + r.height).ceil() as usize
+    }
+
+    /// A canvas drawing `0` over the whole window, for [`tab_alone`].
+    struct Alone<F>(F);
+
+    impl<F: Fn(&mut iced::widget::canvas::Frame)> iced::widget::canvas::Program<()> for Alone<F> {
+        type State = ();
+
+        fn draw(
+            &self,
+            _: &(),
+            renderer: &Renderer,
+            _: &Theme,
+            bounds: Rectangle,
+            _: mouse::Cursor,
+        ) -> Vec<iced::widget::canvas::Geometry> {
+            let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
+            (self.0)(&mut frame);
+            vec![frame.into_geometry()]
+        }
+    }
+
+    /// The dragged tab of the clause drawn alone: `tab` filled `fill` at corner 5, `text` in `ink`
+    /// at `--fs-hint` 10 / `--fw-value`, centred.
+    fn tab_alone(
+        mode: Mode,
+        tab: Rectangle,
+        fill: iced::Color,
+        ink: iced::Color,
+        text: &str,
+    ) -> Vec<u8> {
+        use iced::widget::canvas::{Path, Text};
+        let draw = |f: &mut iced::widget::canvas::Frame| {
+            f.fill(
+                &Path::rounded_rectangle(tab.position(), tab.size(), 5.0.into()),
+                fill,
+            );
+            f.fill_text(Text {
+                content: text.to_owned(),
+                position: tab.center(),
+                color: ink,
+                size: Pixels(10.0),
+                font: theme::FONT_VALUE,
+                align_x: iced::widget::text::Alignment::Center,
+                align_y: iced::alignment::Vertical::Center,
+                ..Text::default()
+            });
+        };
+        theme::in_mode(mode, || {
+            let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(
+                theme::FONT,
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ))
+            .expect("headless renderer");
+            let canvas = iced::widget::Canvas::new(Alone(draw))
+                .width(iced::Length::Fill)
+                .height(iced::Length::Fill);
+            let root = iced::Element::<()>::from(canvas);
+            let mut ui = UserInterface::build(root, WINDOW, Cache::default(), &mut r);
+            let base = Theme::Dark.base();
+            let style = Style {
+                text_color: base.text_color,
+            };
+            ui.draw(&mut r, &Theme::Dark, &style, mouse::Cursor::Unavailable);
+            let size = Size::new(WINDOW.width as u32, WINDOW.height as u32);
+            r.screenshot(size, 1.0, base.background_color)
+        })
+    }
+
+    // A drag released between two rows (1.5 pitches up from 12: 21.0): the tab rests 3 / 6 of the
+    // pitch (10.5 px) up from the 18 row in the release's frame, no row current; the row under
+    // the pointer (24) is not drawn pointed at until the pointer moves, then is.
+    #[test]
+    fn row_tab_released_between_rows_and_rows_mark_after_a_move_through_iced() {
+        theme::load_fonts();
+        let (mut sh, _mock, band) = Shell::open();
+        let t0 = Instant::now();
+        let (p, block) = (sh.palette(), sh.block());
+        let (r12, pitch) = sh.row(None);
+        let (r18, _) = sh.row(Some(7));
+        let (r24, _) = sh.row(Some(6));
+        let press = Point::new(r12.x + r12.width - 20.0, r12.center_y());
+        sh.to(press);
+        sh.press();
+        let at = Point::new(press.x, press.y - 4.0 - 1.5 * pitch);
+        sh.to(at);
+        same(slope_of(&sh.app, band), DB(21.0), "1.5 rows up from 12");
+        assert!(r24.contains(at), "the pointer on the 24 row");
+        let _ = sh.frame(t0);
+        sh.release();
+        let img = sh.frame(t0 + Duration::from_millis(300));
+        let (m, _) = sh.menu();
+        let b = sh.accent();
+        assert!(!m.rows.iter().any(|r| r.current), "21.0: no row current");
+        let rest = sh.tab();
+        let want = Rectangle::new(
+            Point::new(block.x - 11.0, r18.center_y() - 10.5 - 8.5),
+            Size::new(22.0, 17.0),
+        );
+        assert!(
+            (rest.y - want.y).abs() <= 0.01 && rest.x == want.x && rest.size() == want.size(),
+            "{rest:?}, want {want:?}"
+        );
+        assert!(
+            is_band(&img, (rest.x + 2.0, rest.center_y()), b),
+            "the rest tab"
+        );
+        assert!(
+            !is_band(&img, (block.x - 13.5, at.y), b),
+            "the dragged form gone"
+        );
+        let (_, marker, text) = sh.row_parts(r24);
+        assert!(nearest_to(&img, marker, b) > 24, "24 not pointed at");
+        assert!(nearest_to(&img, text, p.menu_text) > 24, "nor its text");
+        sh.to(Point::new(at.x - 1.0, at.y));
+        let moved = sh.frame(t0 + Duration::from_millis(600));
+        assert!(
+            nearest_to(&moved, marker, b) <= 8,
+            "pointed at after a move"
+        );
+        assert!(nearest_to(&moved, text, p.menu_text) <= 8, "its text too");
+    }
+
+    // The tab between rows (dark and light): a Low Cut at 21.7 — no row current, the tab at rest
+    // 22 × 17 at the menu's left − 11, centred 3.7 / 6 of the pitch (12.95 px) up from the 18
+    // row's centre, its grips; the 18 and 24 rows at rest. Every row its own text: at 12.04 the
+    // 12 row (current) reads as at 12 (`12 dB/oct`, not the band's `12.0 dB/oct`).
+    #[test]
+    fn row_tab_rest_between_rows_render_through_iced() {
+        theme::load_fonts();
+        for mode in [Mode::Dark, Mode::Light] {
+            let what = |s: &str| format!("{mode:?}: {s}");
+            let (mut sh, _mock, _band) = Shell::open_with(at_slope(LowCut, 21.7), mode);
+            let t0 = Instant::now();
+            let _ = sh.frame(t0);
+            let img = sh.frame(t0 + Duration::from_millis(300));
+            let (p, block) = (sh.palette(), sh.block());
+            let (m, _) = sh.menu();
+            let b = sh.accent();
+            assert!(
+                !m.rows.iter().any(|r| r.current),
+                "{}",
+                what("no row current")
+            );
+            let (r18, _) = sh.row(Some(7));
+            let tab = sh.tab();
+            let centre = r18.center_y() - 12.95;
+            assert!(
+                (tab.center_y() - centre).abs() <= 0.01,
+                "{}: {tab:?}",
+                what("between 18 and 24")
+            );
+            assert_eq!((tab.x, tab.size()), (block.x - 11.0, Size::new(22.0, 17.0)));
+            for q in [
+                (tab.x + 2.0, tab.center_y()),
+                (tab.x + 19.0, tab.center_y()),
+            ] {
+                assert!(is_band(&img, q, b), "{}: {q:?}", what("the tab"));
+            }
+            for g in slope::grips(tab) {
+                assert!(
+                    nearest_to(&img, g, p.display_bg_mid) <= 24,
+                    "{}",
+                    what("its grips")
+                );
+            }
+            for i in [6, 7] {
+                let (r, _) = sh.row(Some(i));
+                let (_, marker, text) = sh.row_parts(r);
+                assert!(
+                    nearest_to(&img, marker, b) > 24,
+                    "{}",
+                    what("a marker at rest")
+                );
+                assert!(
+                    nearest_to(&img, text, p.menu_text) > 24,
+                    "{}",
+                    what("a text at rest")
+                );
+            }
+            // Every row its own text: 12.04 draws the menu as 12 does.
+            let menu = |db: f32| {
+                let (mut sh, _, _) = Shell::open_with(at_slope(LowCut, db), mode);
+                let _ = sh.frame(t0);
+                let img = sh.frame(t0 + Duration::from_millis(300));
+                let (r12, _) = sh.row(Some(8));
+                (img, sh.row_parts(r12).2)
+            };
+            let ((exact, text), (near, _)) = (menu(12.0), menu(12.04));
+            assert!(
+                nearest_to(&exact, text, p.menu_text) <= 8,
+                "{}",
+                what("current")
+            );
+            assert_eq!(
+                changed_in(&exact, &near, text),
+                0,
+                "{}",
+                what("its own text")
+            );
+        }
+    }
+
+    // The press that starts the drag on a slope in between (21.7 on a Low Cut, the 24 row the
+    // nearest on the host index): on the tab's outer part, on its inner part over the 18 row, and
+    // on the 24 row, each a drag (a pitch up past the dead zone: 27.7 by SauceEQ's map), one host
+    // gesture, the menu kept; a click on the 18 row (not the nearest) still chooses 18.
+    #[test]
+    fn row_press_on_the_tab_or_the_nearest_row_starts_the_drag_through_iced() {
+        let want = slope::dragged(LowCut, DB(21.7), 1.0);
+        same(want, DB(27.7), "the map: a row up from 21.7");
+        type Pick = fn(&Shell) -> Point;
+        let picks: [(&str, Pick); 3] = [
+            ("the tab's outer part", |sh| {
+                let t = sh.tab();
+                Point::new(t.x + 2.0, t.center_y())
+            }),
+            ("the tab's inner part over the 18 row", |sh| {
+                let (t, block) = (sh.tab(), sh.block());
+                let (r18, _) = sh.row(Some(7));
+                let q = Point::new(r18.x + 2.0, r18.y + 3.0);
+                assert!(q.x < block.x + 11.0, "{q:?} left of the tab's right edge");
+                assert!(
+                    t.contains(q) && r18.contains(q),
+                    "{q:?} on the tab and the row"
+                );
+                q
+            }),
+            ("the nearest row (24)", |sh| {
+                let (r24, _) = sh.row(Some(6));
+                Point::new(r24.x + r24.width - 20.0, r24.center_y())
+            }),
+        ];
+        for (what, pick) in picks {
+            let (mut sh, mock, band) = Shell::open_with(at_slope(LowCut, 21.7), Mode::Dark);
+            let (m, pl) = sh.menu();
+            assert_eq!(slope::nearest(&m.rows, m.slope), Some(6), "24 the nearest");
+            let (_, pitch) = sh.row(Some(6));
+            let calls = mock.calls().len();
+            let press = pick(&sh);
+            if what.contains("inner") {
+                assert_eq!(
+                    pl.spot(press),
+                    crate::menus::Spot::Row(7),
+                    "on the 18 row's cell"
+                );
+            }
+            sh.to(press);
+            sh.press();
+            sh.to(Point::new(press.x, press.y - 4.0 - pitch));
+            same(slope_of(&sh.app, band), want, what);
+            sh.release();
+            same(slope_of(&sh.app, band), want, &format!("{what}: kept"));
+            assert_eq!(sh.app.menus().kind(), Some(MenuKind::Slope), "{what}: open");
+            assert_eq!(
+                begins_ends(&mock, band, calls),
+                (1, 1),
+                "{what}: one gesture"
+            );
+            // A click there (no move) chooses nothing and keeps the menu.
+            let (mut sh, _, band) = Shell::open_with(at_slope(LowCut, 21.7), Mode::Dark);
+            let press = pick(&sh);
+            sh.to(press);
+            sh.press();
+            sh.release();
+            if what.contains("row (24)") {
+                same(
+                    slope_of(&sh.app, band),
+                    DB(24.0),
+                    "a click on the 24 row chooses it",
+                );
+                assert_eq!(sh.app.menus().kind(), None, "and closes the menu");
+            } else {
+                same(
+                    slope_of(&sh.app, band),
+                    DB(21.7),
+                    &format!("{what}: a click"),
+                );
+                assert_eq!(sh.app.menus().kind(), Some(MenuKind::Slope), "{what}: open");
+            }
+        }
+        let (mut sh, _, band) = Shell::open_with(at_slope(LowCut, 21.7), Mode::Dark);
+        let (r18, _) = sh.row(Some(7));
+        sh.to(Point::new(r18.x + r18.width - 20.0, r18.center_y()));
+        sh.press();
+        sh.release();
+        same(slope_of(&sh.app, band), DB(18.0), "the 18 row chosen");
+        assert_eq!(sh.app.menus().kind(), None, "closed");
     }
 }
