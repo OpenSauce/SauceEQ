@@ -1998,3 +1998,101 @@ fn s3_the_readout_is_heard_the_designed_move_stays_asked() {
     }
     assert!((p.dynamic_state(SLOT).unwrap().move_db + 12.0).abs() < 1e-9);
 }
+
+/// #73's Even Tilt (1 kHz, Q 1) at `slope` dB/oct and static `db`: its design reads frequency
+/// and gain only.
+fn even_tilt(slope: f32, db: f64) -> BandParams {
+    BandParams {
+        shape: Shape::FlatTilt,
+        slope: Slope::DbPerOct(slope),
+        ..bell(db)
+    }
+}
+
+/// #73: runs `input` from `at` in 8-sample blocks until the band's coefficient ramp is running
+/// with `0 < pos < len`; returns the next unread sample.
+fn until_mid_ramp(p: &mut EqProcessor, input: &[f32], mut at: usize) -> usize {
+    while at + 8 <= input.len() {
+        let r = p.bands[SLOT].active.ramp;
+        if r.len > 0 && r.pos > 0 && r.pos < r.len {
+            return at;
+        }
+        let mut buf = input[at..at + 8].to_vec();
+        p.process(&mut [&mut buf]);
+        at += 8;
+    }
+    panic!("no running ramp by sample {at}");
+}
+
+#[test]
+fn a_slope_toggle_on_a_moving_even_tilt_keeps_its_ramp() {
+    let mut p = processor(
+        Tuning::DEFAULT,
+        even_tilt(6.0, 0.0),
+        dynamics(-60.0, 12.0, 0.0, 50.0),
+        1,
+    );
+    let input = zipper_signal();
+    let mut at = until_mid_ramp(&mut p, &input, 0);
+    for slope in [12.0, 6.0] {
+        let band = &p.bands[SLOT];
+        let (sections, ramp) = (band.active.sections, band.active.ramp);
+        assert!(
+            ramp.len > 0 && ramp.pos > 0 && ramp.pos < ramp.len,
+            "{ramp:?}"
+        );
+        assert_eq!(band.fade_left, 0);
+        p.set_band(SLOT, Some(even_tilt(slope, 0.0)));
+        let band = &p.bands[SLOT];
+        assert_eq!(band.fade_left, 0, "slope {slope}: no fade starts");
+        assert_eq!(band.active.sections, sections, "slope {slope}");
+        assert_eq!(
+            (band.active.ramp.pos, band.active.ramp.len),
+            (ramp.pos, ramp.len),
+            "slope {slope}: the ramp runs on"
+        );
+        assert_eq!(band.active.ramp.from, ramp.from, "slope {slope}");
+        // Ramps start only on stride ticks and last one stride, and the off-stride tick
+        // between designs nothing: in one more block no new ramp can start.
+        let mut buf = input[at..at + 8].to_vec();
+        p.process(&mut [&mut buf]);
+        at += 8;
+        let band = &p.bands[SLOT];
+        if ramp.pos + 8 >= ramp.len {
+            assert_eq!(band.active.ramp.len, 0, "slope {slope}: the ramp ended");
+        } else {
+            assert_eq!(
+                (band.active.ramp.pos, band.active.ramp.len),
+                (ramp.pos + 8, ramp.len),
+                "slope {slope}"
+            );
+        }
+        assert_eq!(band.active.sections, sections, "slope {slope}");
+        assert_eq!(band.fade_left, 0, "slope {slope}");
+        at = until_mid_ramp(&mut p, &input, at);
+    }
+}
+
+#[test]
+fn a_real_re_design_during_a_ramp_still_steps() {
+    let mut p = processor(
+        Tuning::DEFAULT,
+        even_tilt(6.0, 0.0),
+        dynamics(-60.0, 12.0, 0.0, 50.0),
+        1,
+    );
+    let input = zipper_signal();
+    until_mid_ramp(&mut p, &input, 0);
+    let fade_len = p.fade_len;
+    let band = &mut p.bands[SLOT];
+    // `follow` designs `now` as given (the move is not added).
+    let now = BandParams {
+        gain_db: 3.0,
+        ..band.glide.unwrap()
+    };
+    let design = filter::design(&now, DESIGN, FS).unwrap();
+    assert_ne!(design, band.active.sections, "another design");
+    assert!(band.follow(&now, None, FS, fade_len, 0));
+    assert_eq!(band.active.ramp.len, 0, "the ramp ended");
+    assert_eq!(band.active.sections, design);
+}

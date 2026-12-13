@@ -40,6 +40,9 @@
 //! (`the_slope_map_is_the_bands_bit_for_bit`, process tests); the import above reads
 //! `slope_from_index as slope_at`, the copy below is unchanged.
 //!
+//! **Re-frozen a third time, on purpose (#73):** an Even Tilt never jumps (`jumps`), as the
+//! live one.
+//!
 //! Pins the processor's logic: delete or re-freeze in any task that changes the processor's
 //! logic on purpose (not its designs).
 // Not every item of the verbatim copy is called by the tests.
@@ -392,9 +395,10 @@ impl Band {
         matches!(
             (self.active.topology, self.target),
             (Topology::On(..), Some(p))
-                if slope_index(p.slope) <= self.smoother.cur[3] - JUMP_INDEX
-                    || (p.shape == Shape::Bell
-                        && slope_index(p.slope) >= self.smoother.cur[3] + JUMP_INDEX)
+                if p.shape != Shape::FlatTilt
+                    && (slope_index(p.slope) <= self.smoother.cur[3] - JUMP_INDEX
+                        || (p.shape == Shape::Bell
+                            && slope_index(p.slope) >= self.smoother.cur[3] + JUMP_INDEX))
         )
     }
 

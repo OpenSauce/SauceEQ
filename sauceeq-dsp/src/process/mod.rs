@@ -22,8 +22,8 @@
 //!   where the sections themselves change (the ladders' end, a Notch / Band
 //!   Pass birth with bw ≥ 2, a Bell's regrouped ζ = 1 crossing) the glide
 //!   crossfades from the last design to the new one and goes on gliding;
-//! - a slope jump towards a gentler slope ([`JUMP_INDEX`]) crossfades instead, except while a
-//!   slope drag is live ([`EqProcessor::set_slope_drag`]): then the slope glides no faster than
+//! - a slope jump towards a gentler slope ([`JUMP_INDEX`]) crossfades instead (never on an Even
+//!   Tilt, which has no slope: its slope changes re-design in place), except while a slope drag is live ([`EqProcessor::set_slope_drag`]): then the slope glides no faster than
 //!   [`DRAG_SLEW`]` · f0 / 100` index/s and never crossfades (#40);
 //! - topology changes (shape, used, enabled, supported, Brickwall ↔ a slope)
 //!   crossfade the band's old output to the new one, linear and equal-gain
@@ -118,7 +118,7 @@ const SNAP: [f64; 4] = [1e-4, 1e-3, 1e-4, 1e-2];
 pub const SLOPE_NODES: [f64; 10] = SLOPE_INDEX_DB;
 
 /// The smallest slope jump towards a gentler slope (either way on a Bell; in index) that
-/// crossfades instead of gliding (`Band::jumps`). Measured on picks from 96 dB/oct at 48 kHz, Q 1, the
+/// crossfades instead of gliding (`Band::jumps`; never on an Even Tilt: it has no slope). Measured on picks from 96 dB/oct at 48 kHz, Q 1, the
 /// glide's swell over both static levels: 0.5 index (96 → 84) 0.58 / 0.84 dB (Low Cut / Band
 /// Pass) at 100 Hz, 1.34 / 2.07 dB at 30 Hz; 1 index (96 → 72) 1.39 / 2.23 dB at 100 Hz.
 pub const JUMP_INDEX: f64 = 0.5;
@@ -984,14 +984,17 @@ impl Band {
     /// static levels (a 100 Hz Band Pass pick 96 → 6: +6.7 dB gliding, ≤ 0.44 dB
     /// crossfading); a +12 dB Bell picked 12 → 96 swells over its gain (+4.1 dB at 100 Hz).
     /// Small and continuous moves, and a cut's or a shelf's move towards a steeper slope, glide.
+    /// An Even Tilt never jumps: its design has no slope (as `retarget` forces it), so a jump
+    /// would crossfade between two identical sets and cut a running gain move (#73).
     fn jumps(&self) -> bool {
         !self.slewing
             && matches!(
                 (self.active.topology, self.target),
                 (Topology::On(..), Some(p))
-                    if slope_index(p.slope) <= self.smoother.cur[3] - JUMP_INDEX
-                        || (p.shape == Shape::Bell
-                            && slope_index(p.slope) >= self.smoother.cur[3] + JUMP_INDEX)
+                    if p.shape != Shape::FlatTilt
+                        && (slope_index(p.slope) <= self.smoother.cur[3] - JUMP_INDEX
+                            || (p.shape == Shape::Bell
+                                && slope_index(p.slope) >= self.smoother.cur[3] + JUMP_INDEX))
             )
     }
 
@@ -1217,7 +1220,8 @@ impl Band {
     /// state kept or re-derived ([`Change`]); a structure change crossfades
     /// from the last design, or waits while a fade runs.
     /// `ramp` > 0: a `Keep` ramps its coefficients over that many samples; any other change
-    /// steps (and ends a running ramp). `designed`: `now`'s design when the caller has it.
+    /// steps (and ends a running ramp), except a re-design onto the running ramp's own target,
+    /// which lets it run on. `designed`: `now`'s design when the caller has it.
     /// Returns whether it designed.
     fn follow(
         &mut self,
@@ -1250,6 +1254,10 @@ impl Band {
         }
         if change == Change::Keep && ramp > 0 {
             self.active.ramp_to(s, ramp);
+        } else if change == Change::Keep && self.active.ramp.len > 0 && s == self.active.sections {
+            // While `ramp.len > 0`, `sections` is the ramp's target (only `ramp_to` starts a
+            // ramp; `advance`, `replace`, `begin_fade` and `reset` end it): the set already is
+            // this design, its ramp runs on to it (#73).
         } else {
             self.active.replace(s, change);
         }
