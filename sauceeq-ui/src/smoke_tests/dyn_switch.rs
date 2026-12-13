@@ -29,6 +29,12 @@ fn click_block(rig: &mut Rig, x: f32, y: f32) {
     click(rig, p);
 }
 
+/// A move from the Dynamic switch to block (350, 50), below it on the block as drawn now.
+fn leave_switch(rig: &mut Rig) {
+    let (x, y) = at_block(rig, 350.5, 50.5);
+    rig.move_to(x, y);
+}
+
 fn click(rig: &mut Rig, (x, y): (f32, f32)) {
     rig.move_to(x, y);
     rig.press();
@@ -63,6 +69,8 @@ fn the_section_takes_its_presses_only_while_open() {
     let mut rig = selected_bell();
     let band = rig.app.state().used_bands()[0];
     click_block(&mut rig, 350.5, 20.5);
+    // At the right clamp the block is held at the press until the pointer leaves the switch.
+    leave_switch(&mut rig);
     // The widened block settles before it takes a press.
     let t0 = Instant::now();
     tick(&mut rig, t0, 0);
@@ -117,8 +125,8 @@ fn a_press_on_the_switch_takes_a_held_bypass_back() {
     rig.mock.assert_bracketed();
 }
 
-/// The block widened or narrowed by the switch at the right clamp (the 1 kHz band) moves its
-/// controls under the pointer, so for 400 ms on the app's frame clock a press on the block does
+/// The block widened or narrowed by the switch at the right clamp (the 1 kHz band), once the
+/// pointer has left the switch, moves its controls under the pointer, so for 400 ms on the app's frame clock a press on the block does
 /// nothing. Widened: a click on ⏻ at its new place 100 ms later — no call, no undo state, the
 /// band kept on; at 450 ms the same click bypasses it. Narrowed: a second click at the switch's
 /// point, now on the slope text, 100 ms later opens nothing; at 450 ms it opens the slope menu.
@@ -131,6 +139,8 @@ fn a_press_on_the_moved_block_waits_400_ms() {
         click(&mut rig, p);
         let band = rig.app.state().used_bands()[0];
         assert!(rig.app.state().snapshot.dynamics[band.index()].on);
+        // Held at the press: the block moves once the pointer leaves the switch.
+        leave_switch(&mut rig);
         let t0 = Instant::now();
         tick(&mut rig, t0, 0);
         (rig, band, p, t0)
@@ -156,6 +166,7 @@ fn a_press_on_the_moved_block_waits_400_ms() {
     let p = at_block(&rig, 350.5, 20.5);
     click(&mut rig, p);
     assert!(!rig.app.state().snapshot.dynamics[band.index()].on);
+    leave_switch(&mut rig);
     assert_ne!(p, at_block(&rig, 350.5, 20.5), "the block moved back");
     let calls = rig.mock.calls().len();
     tick(&mut rig, t0, 500);

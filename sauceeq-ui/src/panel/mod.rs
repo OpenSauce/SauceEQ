@@ -140,6 +140,10 @@ pub struct Model {
     /// The shown band's dynamics settings: the Dynamic switch and, while it is on, the
     /// section ([`dynamics`]).
     pub dynamics: crate::backend::params::BandDynamics,
+    /// The shown band's switch before a press that holds the block
+    /// ([`crate::model::state::BlockHold`]), while the switch is still the other way: the block
+    /// is 441 wide, placed as at that width ([`dynamics::place_width`]).
+    pub held_was_on: Option<bool>,
 }
 
 impl Model {
@@ -181,6 +185,9 @@ impl Model {
             menu: None,
             gain_q: eq.gain_q,
             dynamics: eq.snapshot.dynamics[band.index()],
+            held_was_on: (eq.block_hold)
+                .filter(|h| h.band == band && eq.snapshot.dynamics[band.index()].on != h.was_on)
+                .map(|h| h.was_on),
         })
     }
 

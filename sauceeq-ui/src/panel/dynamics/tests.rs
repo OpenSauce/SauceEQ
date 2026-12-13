@@ -842,3 +842,43 @@ mod source_pixels {
         }
     }
 }
+
+/// The block's hold at the Dynamic switch's press (band 0 at 1 kHz, at the right clamp) belongs
+/// to the band pressed: band 1 (dynamic) shown with the hold still set is not held, 793 wide. A
+/// new window size ends the hold, and so does the second press.
+#[test]
+fn the_hold_belongs_to_its_band_and_window() {
+    let held = |app: &SauceApp| app.state().block_hold;
+    let bands = [(0, Shape::Bell), (1, Shape::Bell)];
+    let (mut app, _) = app_with(&bands, |s| s.dynamics[1].on = true);
+    press(&mut app, PanelButton::Dynamic);
+    let hold = crate::model::state::BlockHold {
+        band: id(0),
+        was_on: false,
+    };
+    assert_eq!(held(&app), Some(hold), "held at the press");
+    let m = Model::of(app.state()).expect("shown");
+    assert_eq!(
+        (m.held_was_on, block_width(&m, &Regions::PRODUCT)),
+        (Some(false), 441.0)
+    );
+    app.state_mut().select_only(id(1));
+    let other = Model::of(app.state()).expect("shown");
+    assert_eq!(other.held_was_on, None, "band 1's model");
+    assert_eq!(block_width(&other, &Regions::PRODUCT), 793.0);
+    let o = widget::origin(&other, SIZE, &Regions::PRODUCT).expect("fits");
+    assert_eq!(o.x, 473.0, "band 1's place");
+
+    let (mut app, _) = app_with(&[(0, Shape::Bell)], |_| {});
+    press(&mut app, PanelButton::Dynamic);
+    assert!(held(&app).is_some());
+    app.update(Message::Resized(Size::new(1200.0, 668.0)));
+    assert_eq!(held(&app), None, "a new size ends it");
+
+    let (mut app, _) = app_with(&[(0, Shape::Bell)], |_| {});
+    press(&mut app, PanelButton::Dynamic);
+    assert!(held(&app).is_some());
+    press(&mut app, PanelButton::Dynamic);
+    assert_eq!(held(&app), None, "the second press ends it");
+    assert!(!dynamics(&app, 0).on);
+}

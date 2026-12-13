@@ -93,8 +93,9 @@ pub const SOURCE_WORDS: [&str; 2] = ["Input", "Sidechain"];
 /// The live line's left and rows: x 449, y 100 … 118.
 pub const LIVE_LINE: (f32, f32, f32) = (449.0, 100.0, 118.0);
 
-/// After the block widens or narrows for the shown band (its controls move under the pointer),
-/// a press on the block does nothing for this long, ms, on the app's frame clock.
+/// After the block widens or narrows for the shown band and its left edge moves (its controls
+/// move under the pointer), a press on the block does nothing for this long, ms,
+/// on the app's frame clock.
 pub const SETTLE_MS: u64 = 400;
 const _: () = assert!(SETTLE_MS == 400);
 
@@ -119,21 +120,38 @@ pub const CELLS: [(PanelButton, Cells); 5] = [
 ];
 
 /// Whether the shown band of `m` opens the section on `regions`: it is dynamic, on a layout
-/// whose block widens ([`Regions::panel_wing`]).
+/// whose block widens ([`Regions::panel_wing`]), and the block is not held at a press of the
+/// switch ([`Model::held_was_on`]).
 #[must_use]
 pub fn open_on(m: &Model, regions: &Regions) -> bool {
-    m.dynamics.on && regions.panel_body == PanelBody::Block && regions.panel_wing > 0.0
+    m.held_was_on.is_none() && opens(m.dynamics.on, regions)
+}
+
+/// Whether a band whose switch is `on` opens the section on `regions`.
+fn opens(on: bool, regions: &Regions) -> bool {
+    on && regions.panel_body == PanelBody::Block && regions.panel_wing > 0.0
 }
 
 /// The block's width for `m` on `regions`: 441, or 793 while the section is open.
 #[must_use]
 pub fn block_width(m: &Model, regions: &Regions) -> f32 {
-    BLOCK_SIZE.0
-        + if open_on(m, regions) {
-            regions.panel_wing
-        } else {
-            0.0
-        }
+    width(open_on(m, regions), regions)
+}
+
+/// The width the block of `m` is placed by on `regions`: while it is held at a
+/// press of the switch, the width it had before the press, so the switch and the 441
+/// part stay where they were; otherwise its width ([`block_width`]).
+#[must_use]
+pub fn place_width(m: &Model, regions: &Regions) -> f32 {
+    m.held_was_on.map_or_else(
+        || block_width(m, regions),
+        |on| width(opens(on, regions), regions),
+    )
+}
+
+/// 441, or 793 with the section `open` on `regions`.
+fn width(open: bool, regions: &Regions) -> f32 {
+    BLOCK_SIZE.0 + if open { regions.panel_wing } else { 0.0 }
 }
 
 /// Whether the section of `m` is inactive: the shown band on a shape without gain, or

@@ -518,6 +518,9 @@ pub enum Message {
     /// A press of such a button ended off it (released elsewhere, the pointer left the window, a
     /// new press elsewhere): its change is taken back with no undo state.
     PanelCancel { button: panel::PanelButton },
+    /// The pointer left the Dynamic switch's cell or the window while the block is held at the
+    /// switch's press (`EqState::block_hold`): the block takes its width and place.
+    PanelSwitchLeft,
     /// A wheel turn on the panel's slope text: its notches (up positive), Shift
     /// (`panel::widget::slope_wheel`) and its time, whole ms on the panel's own clock.
     PanelSlopeWheel { notches: f32, fine: bool, t_ms: u64 },
@@ -2070,10 +2073,41 @@ impl SauceApp {
             || self.block_moved.is_some()
     }
 
-    /// The shown band and its block's width, if a block is shown.
-    fn block_now(&self) -> Option<(BandId, f32)> {
+    /// The shown band, the width its block is placed by and its left edge (if it fits), if a
+    /// block is shown.
+    fn block_now(&self) -> Option<(BandId, f32, Option<f32>)> {
         let m = panel::Model::of(&self.state)?;
-        Some((m.band, panel::dynamics::block_width(&m, self.regions())))
+        let regions = self.regions();
+        let left = panel::widget::origin(&m, self.window, regions).map(|o| o.x);
+        Some((m.band, panel::dynamics::place_width(&m, regions), left))
+    }
+
+    /// After the Dynamic switch's press, the block held at its place when the press
+    /// switched the shown band (`shown`: it and its switch before) and moved the block's left
+    /// edge from `before`; otherwise no hold.
+    fn hold_block(&mut self, shown: Option<(BandId, bool)>, before: Option<Option<f32>>) {
+        self.state.block_hold = None;
+        let Some((band, was_on)) = shown else {
+            return;
+        };
+        let switched = self.state.snapshot.dynamics[band.index()].on != was_on;
+        if switched && self.block_now().map(|(_, _, left)| left) != before {
+            let hold = crate::model::state::BlockHold { band, was_on };
+            self.state.block_hold = Some(hold);
+        }
+    }
+
+    /// Ends the block's hold once the shown band's switch is back where it was before the press
+    /// (the second press, Undo, the host) or the shown band changed.
+    fn refresh_block_hold(&mut self) {
+        let Some(hold) = self.state.block_hold else {
+            return;
+        };
+        let shown = panel::Model::of(&self.state).map(|m| m.band);
+        let on = self.state.snapshot.dynamics[hold.band.index()].on;
+        if shown != Some(hold.band) || on == hold.was_on {
+            self.state.block_hold = None;
+        }
     }
 
     /// The settle after the block widened or narrowed, moved on by the frame tick at `now`.
@@ -2138,10 +2172,13 @@ impl SauceApp {
         self.observe_fades(input);
         self.block_fade.observe(&self.state, input, double);
         // The shown band's block widened or narrowed (its Dynamic switch by the switch, the band
-        // menu, Undo or Redo): it settles before it takes a press.
-        if let (Some((band, was)), Some((now_band, now))) = (block, self.block_now())
+        // menu, Undo or Redo, or its hold ended) and its left edge moved: it settles before it
+        // takes a press. A width change at the same left does not.
+        if let (Some((band, was, was_left)), Some((now_band, now, left))) =
+            (block, self.block_now())
             && band == now_band
             && was != now
+            && was_left != left
         {
             self.block_moved = Some(None);
         }
@@ -2392,10 +2429,17 @@ impl SauceApp {
                     );
                 } else {
                     // The dynamics section's switches act on their press, one undo state each.
+                    // The Dynamic switch's press holds the block when it would move it.
+                    let dynamic = button == panel::PanelButton::Dynamic;
+                    let shown = panel::Model::of(&self.state).map(|m| (m.band, m.dynamics.on));
+                    let before = self.block_now().map(|(_, _, left)| left);
                     let actions = panel::buttons::on_press(&self.state, button);
                     let backend = self.backend.as_ref();
                     self.undo
                         .apply(Owner::OneShot, &actions, &mut self.state, backend);
+                    if dynamic {
+                        self.hold_block(shown, before);
+                    }
                 }
             }
             // A drag is one gesture across its messages, a wheel turn or a reset one of its own
@@ -2420,6 +2464,7 @@ impl SauceApp {
                     self.cancel_bypass(false);
                 }
             }
+            Message::PanelSwitchLeft => self.state.block_hold = None,
             // One host gesture per wheel event; its notches up to 525 ms apart on the same
             // slopes are one undo state, on the panel's own clock (as the box's and the dot's).
             Message::PanelSlopeWheel {
@@ -2455,7 +2500,11 @@ impl SauceApp {
                 // Caches re-run by themselves when the bounds change. The
                 // resize→draw timing starts in `graph/widget` on the window
                 // event itself; this message arrives up to a poll tick later.
-                // The analyzer's canvas bottom follows (`sync_analyzer_settings` below).
+                // The analyzer's canvas bottom follows (`sync_analyzer_settings` below). A new
+                // size ends the block's hold at the Dynamic switch.
+                if size != self.window {
+                    self.state.block_hold = None;
+                }
                 self.window = size;
             }
             // Undo / Redo with the range drop-down open close it first. A gesture
@@ -2646,6 +2695,7 @@ impl SauceApp {
         let pressed = self.box_edit.band().or(self.solo).filter(|&b| used(b));
         self.param_display.observe(pressed.or(hovered), used);
         self.refresh_drawn_range();
+        self.refresh_block_hold();
         // Any message may have changed the analyzer range or resolution.
         self.sync_analyzer_settings();
     }

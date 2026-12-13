@@ -205,9 +205,10 @@ pub fn centre(m: &Model, size: Size, regions: &'static Regions) -> Option<f32> {
         PanelXFrom::ShownBand => m.shown.freq_hz,
     };
     let x = DisplayLayout::new(size, regions, m.range, m.view).x_of_freq(hz);
-    // The wider block keeps its right edge W − clamp: the right clamp moves left by the wing.
+    // The wider block keeps its right edge W − clamp: the right clamp moves left by the wing
+    // of the width it is placed by (held at the switch's press: the width before it).
     let (lo, hi) = regions.panel_x_clamps;
-    let wing = dynamics::block_width(m, regions) - BLOCK_SIZE.0;
+    let wing = dynamics::place_width(m, regions) - BLOCK_SIZE.0;
     Some(placement::centre_x_in(x, size.width, (lo, hi + wing)))
 }
 
@@ -831,7 +832,7 @@ type Face = (
     Option<MenuKind>,
     Option<Lit>,
     bool,
-    (bool, bool, bool),
+    (bool, bool, bool, bool),
     &'static theme::Palette,
 );
 
@@ -1061,12 +1062,23 @@ impl Widget<Message, Theme, Renderer> for Panel {
                 let inside = centre
                     .zip(at)
                     .is_some_and(|(c, p)| state.takes((h, w), regions, c, p, on));
+                // The block held at a press of the Dynamic switch and the pointer off
+                // the switch's cell or out of the window: the hold ends, and a press in this same
+                // pass, on the block as it is drawn now, is taken and does nothing too.
+                let holding = self.model.is_some_and(|m| m.held_was_on.is_some());
+                let off_switch = holding && on != Some(PanelButton::Dynamic);
+                if off_switch {
+                    shell.publish(Message::PanelSwitchLeft);
+                }
                 // The block just widened or narrowed: a press on it is taken and does nothing. It
                 // is still the panel's press, on no button: its moves and release stay here, a
                 // button left pressed by a lost release is cleared, and a held ⏻ whose release
                 // was lost is taken back (routing rule 1), and so is a value well's press (its drag
                 // ends: with no section the wells only end a held press).
-                if self.settling && inside && matches!(e, mouse::Event::ButtonPressed(_)) {
+                if (self.settling || off_switch)
+                    && inside
+                    && matches!(e, mouse::Event::ButtonPressed(_))
+                {
                     let (_, button) = state.buttons.route_button(e, inside, None);
                     if let Some(button) = button {
                         shell.publish(button.message(size));
@@ -1268,7 +1280,12 @@ impl Widget<Message, Theme, Renderer> for Panel {
             m.menu,
             lit,
             m.gain_q,
-            (m.dynamics.on, m.dynamics.auto, m.dynamics.free),
+            (
+                m.dynamics.on,
+                dynamics::open_on(&m, regions),
+                m.dynamics.auto,
+                m.dynamics.free,
+            ),
             theme::palette(),
         );
         if state.drawn.replace(Some(face)) != Some(face) {

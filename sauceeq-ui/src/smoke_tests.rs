@@ -45,6 +45,7 @@ mod curve_drag;
 mod curve_moments;
 mod depth_curve;
 mod dyn_display;
+mod dyn_stay;
 mod dyn_switch;
 mod dyn_wells;
 mod editor_close;

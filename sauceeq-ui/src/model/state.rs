@@ -115,6 +115,16 @@ pub enum Preview {
     Curve { x: f64 },
 }
 
+/// The band block held at the Dynamic switch's press ([`EqState::block_hold`]): `band`'s switch
+/// was `was_on` before the press. UI-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockHold {
+    /// The shown band whose switch was pressed.
+    pub band: BandId,
+    /// Its switch before the press.
+    pub was_on: bool,
+}
+
 /// The lasso rectangle while a background drag is held: from the
 /// press point (`x0`, `y0`) to the pointer (`x1`, `y1`), display pixel-index coordinates
 /// (`graph/layout`), both clamped to the plot. `graph::interaction::lasso` sets and clears it;
@@ -171,6 +181,12 @@ pub struct EqState {
     /// (`graph::geometry::drag_range`); `None` otherwise. The app refreshes it after every message.
     /// UI-only: no parameter, no host call, no undo state.
     pub expanded_range: Option<DisplayRange>,
+    /// A press on the Dynamic switch that would have moved the band block (at the right clamp)
+    /// holds it 441 wide at its place until the pointer leaves the switch's cell or the window
+    /// (`panel::dynamics::place_width`). The app sets it at the press and clears it after any
+    /// message once the switch is back, the shown band changed or the window resized.
+    /// UI-only: no parameter, no host call, no undo state.
+    pub block_hold: Option<BlockHold>,
     /// The Help menu's switches (`crate::menus::help`), as the backend keeps
     /// them with the session. UI-only: no parameter, no undo state, not in a preset; all on by
     /// default.
@@ -206,6 +222,7 @@ impl EqState {
             undo: UndoStack::default(),
             lasso: None,
             expanded_range: None,
+            block_hold: None,
             switches: DisplaySwitches::default(),
             gain_q: false,
             ab: AbSlots::default(),
