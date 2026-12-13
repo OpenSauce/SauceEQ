@@ -694,3 +694,90 @@ mod pixels {
         }
     }
 }
+
+/// The ghost's shape mark through the app (`SauceApp::view` hands `graph::view_held` the band
+/// whose box is drawn, at any strength above 0): B1 (a Bell at 1 kHz, +6 dB) hovered on its dot,
+/// its box above the node; the pointer then 40 columns right of the node and 6 px above the summed
+/// curve — inside the curve's ghost reach (`COMPOSITE_HIT_PX`), beyond B1's own-curve reach
+/// (`CURVE_HIT_PX`) and outside its area, so no band is hovered — where a ghost shows on the
+/// curve's row, below the box's middle row. While the left box
+/// holds (α 1) and while it fades (α ½) the mark's block is drawn below the ghost — the ghost's
+/// centre as drawn + (9, +7), 28 × 18, its shape mark in `ink_2` at + (13, +10), 20 × 12 — and
+/// nothing of the mark's ink at + (13, −22); once the box is gone, the mark is above
+/// (+ (9, −25)), none of its ink below. The times are the box's hold and fade
+/// (`param_display::constants`), from the first frame after the leave.
+#[test]
+fn ghost_mark_below_while_the_left_box_holds_and_fades_through_the_app() {
+    use crate::graph::draw::preview::{Look, ghost_centre};
+    use crate::param_display::constants::{FADE_OUT_MS, HOLD_MS};
+    use crate::smoke_tests::{rgb, shown};
+    let mut rig = bell1();
+    run_out(&mut rig.app);
+    let b1 = rig.only();
+    let id = BandId::new(0).expect("B1");
+    let dot = spot(&rig, 1000.0, 6.0);
+    rig.move_to(dot.0, dot.1);
+    assert_eq!(shown(&rig), Some((id, 1.0)), "B1's box on its dot");
+    let ((_, top), (_, bottom)) = param_box(&rig, &b1);
+    let l = rig.layout();
+    let x = l.x_of_freq(1000.0).round() + 40.0;
+    let db = crate::graph::geometry::BandResponse::new(&b1).db(l.freq_of_x(x));
+    let lift = 6.0;
+    use crate::graph::interaction::constants::{COMPOSITE_HIT_PX, CURVE_HIT_PX};
+    assert!(CURVE_HIT_PX + 1.0 <= lift && lift + 1.0 <= COMPOSITE_HIT_PX);
+    rig.move_to(x as f32, (l.y_of_db(db) - lift) as f32);
+    let hover = rig.app.state().hover.expect("a hover");
+    assert_eq!(hover.band, None, "off B1's hover");
+    let state = rig.app.state();
+    let bands = super::draw::Bands::new(&state.snapshot, &state.selection);
+    let look = super::interaction::hover::look(&bands, &l, state.hover);
+    let Some(Look::Ghost { centre, .. }) = look else {
+        panic!("a ghost on the curve: {look:?}");
+    };
+    let g = ghost_centre(centre);
+    let middle = (top + bottom) as f32 / 2.0;
+    assert!(
+        g.y > middle,
+        "the ghost's row {} below the box's {middle}",
+        g.y
+    );
+    // The pixels of the 20 × 12 mark at the ghost + (13, dy) with the mark's ink.
+    let ink_at = |frame: &[u8], dy: f32| {
+        let ink = crate::theme::palette().ink_2.into_rgba8();
+        let ink = [ink[0], ink[1], ink[2]].map(i32::from);
+        let (x0, y0) = ((g.x + 13.0) as u32, (g.y + dy) as u32);
+        (y0..y0 + 12)
+            .flat_map(|y| (x0..x0 + 20).map(move |x| (x, y)))
+            .filter(|&p| rgb(frame, p) == ink)
+            .count()
+    };
+    let (below, above) = (10.0, -22.0);
+    let t0 = Instant::now();
+    // (ms after the first frame after the leave, the box's α, the mark below).
+    let clock = [
+        (0, Some(1.0), true),
+        (HOLD_MS / 2, Some(1.0), true),
+        (HOLD_MS + FADE_OUT_MS / 2, Some(0.5), true),
+        (HOLD_MS + FADE_OUT_MS + 100, None, false),
+    ];
+    for (ms, alpha, mark_below) in clock {
+        rig.app
+            .update(Message::Tick(t0 + Duration::from_millis(ms)));
+        match (shown(&rig), alpha) {
+            (Some((band, a)), Some(want)) => {
+                assert_eq!(band, id, "{ms} ms");
+                assert!((a - want).abs() < 1e-3, "{ms} ms: α {a}");
+            }
+            (None, None) => {}
+            other => panic!("{ms} ms: {other:?}"),
+        }
+        let frame = rig.frame();
+        let (on, off) = match mark_below {
+            true => (below, above),
+            false => (above, below),
+        };
+        let (here, there) = (ink_at(&frame, on), ink_at(&frame, off));
+        assert!(here > 0, "{ms} ms: the mark at + {on} ({here} px)");
+        assert_eq!(there, 0, "{ms} ms: none of it at + {off}");
+    }
+}
